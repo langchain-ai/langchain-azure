@@ -97,6 +97,21 @@ class TestConstruction:
         with pytest.raises(ValidationError, match="Invalid visual feature"):
             _make_tool(visual_features=["unknown"])
 
+    def test_api_version_is_not_shared(self) -> None:
+        _make_tool(api_version="2023-10-01")
+        tool, _ = _make_tool()
+        assert "api_version" not in tool.client_kwargs
+
+    def test_client_kwargs_argument_is_not_changed(self) -> None:
+        client_kwargs = {"logging_enable": True}
+        tool, _ = _make_tool(api_version="2023-10-01", client_kwargs=client_kwargs)
+        assert client_kwargs == {"logging_enable": True}
+        assert tool.client_kwargs == {
+            "logging_enable": True,
+            "api_version": "2023-10-01",
+            "user_agent": "langchain-azure-ai",
+        }
+
 
 class TestRun:
     def test_url_source(self) -> None:
