@@ -1018,6 +1018,38 @@ class TestAgentServiceFactory:
         factory = AgentServiceFactory(project_endpoint="https://explicit.endpoint.com")
         assert factory.project_endpoint == "https://explicit.endpoint.com"
 
+    def test_api_version_is_not_shared(self) -> None:
+        """The ``api_version`` of a factory isn't used by later factories."""
+        from langchain_azure_ai.agents._v2.prebuilt.factory import (
+            AgentServiceFactory,
+        )
+
+        AgentServiceFactory(
+            project_endpoint="https://test.endpoint.com",
+            api_version="2025-05-15-preview",
+        )
+        factory = AgentServiceFactory(project_endpoint="https://test.endpoint.com")
+        assert "api_version" not in factory.client_kwargs
+
+    def test_client_kwargs_argument_is_not_changed(self) -> None:
+        """The ``client_kwargs`` dict passed in is copied, not changed."""
+        from langchain_azure_ai.agents._v2.prebuilt.factory import (
+            AgentServiceFactory,
+        )
+
+        client_kwargs = {"logging_enable": True}
+        factory = AgentServiceFactory(
+            project_endpoint="https://test.endpoint.com",
+            api_version="2025-05-15-preview",
+            client_kwargs=client_kwargs,
+        )
+        assert client_kwargs == {"logging_enable": True}
+        assert factory.client_kwargs == {
+            "logging_enable": True,
+            "api_version": "2025-05-15-preview",
+            "user_agent": "langchain-azure-ai",
+        }
+
     def test_get_agents_id_from_graph(self) -> None:
         """Test extraction of agent IDs from graph metadata."""
         from langchain_azure_ai.agents._v2.prebuilt.factory import (

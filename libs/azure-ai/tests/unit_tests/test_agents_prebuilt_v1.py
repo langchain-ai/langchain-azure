@@ -350,3 +350,41 @@ class TestGetThreadInputFromState:
 
         with pytest.raises(ValueError, match="at least one message"):
             _get_thread_input_from_state({"messages": []})  # type: ignore[type-var]
+
+
+# ---------------------------------------------------------------------------
+# AgentServiceFactory
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.filterwarnings("ignore:.*azure-ai-agents.*:DeprecationWarning")
+class TestAgentServiceFactory:
+    """Tests for the v1 AgentServiceFactory."""
+
+    def test_api_version_is_not_shared(self) -> None:
+        """The ``api_version`` of a factory isn't used by later factories."""
+        from langchain_azure_ai.agents._v1.agent_service import AgentServiceFactory
+
+        AgentServiceFactory(
+            project_endpoint="https://test.endpoint.com",
+            api_version="2025-05-15-preview",
+        )
+        factory = AgentServiceFactory(project_endpoint="https://test.endpoint.com")
+        assert "api_version" not in factory.client_kwargs
+
+    def test_client_kwargs_argument_is_not_changed(self) -> None:
+        """The ``client_kwargs`` dict passed in is copied, not changed."""
+        from langchain_azure_ai.agents._v1.agent_service import AgentServiceFactory
+
+        client_kwargs = {"logging_enable": True}
+        factory = AgentServiceFactory(
+            project_endpoint="https://test.endpoint.com",
+            api_version="2025-05-15-preview",
+            client_kwargs=client_kwargs,
+        )
+        assert client_kwargs == {"logging_enable": True}
+        assert factory.client_kwargs == {
+            "logging_enable": True,
+            "api_version": "2025-05-15-preview",
+            "user_agent": "langchain-azure-ai",
+        }
