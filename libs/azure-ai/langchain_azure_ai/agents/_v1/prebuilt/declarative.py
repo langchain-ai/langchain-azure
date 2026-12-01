@@ -755,6 +755,10 @@ class PromptBasedAgentNode(RunnableCallable):
             time.sleep(self._polling_interval)
             run = self._client.runs.get(thread_id=self._thread_id, run_id=run.id)
 
+        # Only a run that requires action can be continued by the next message.
+        if run.status != "requires_action":
+            self._pending_run_id = None
+
         agent_chat_model = _PromptBasedAgentModel(
             client=self._client,
             agent=self._agent,

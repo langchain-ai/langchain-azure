@@ -7,18 +7,26 @@ from unittest.mock import MagicMock
 import pytest
 
 try:
+    from azure.ai.agents import AgentsClient
     from azure.ai.agents.models import (
+        Agent,
         CodeInterpreterToolDefinition,
         FilePurpose,
         FunctionToolDefinition,
+        RequiredFunctionToolCall,
+        RequiredFunctionToolCallDetails,
+        SubmitToolOutputsAction,
+        SubmitToolOutputsDetails,
+        ThreadRun,
     )
 except ImportError:
     pytest.skip("Agents V1 not available", allow_module_level=True)
 
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 
 from langchain_azure_ai.agents._v1.prebuilt.declarative import (
+    PromptBasedAgentNode,
     _agent_has_code_interpreter,
     _upload_file_blocks,
 )
@@ -388,3 +396,75 @@ class TestAgentServiceFactory:
             "api_version": "2025-05-15-preview",
             "user_agent": "langchain-azure-ai",
         }
+
+
+# ---------------------------------------------------------------------------
+# PromptBasedAgentNode
+# ---------------------------------------------------------------------------
+
+
+def _make_run(status: str, required_action: Any = None) -> MagicMock:
+    """Return a mock ThreadRun with the given status."""
+    run = MagicMock(spec=ThreadRun)
+    run.id = "run-1"
+    run.thread_id = "thread-1"
+    run.status = status
+    run.required_action = required_action
+    run.last_error = None
+    run.usage = None
+    return run
+
+
+@pytest.mark.filterwarnings("ignore:.*azure-ai-agents.*:DeprecationWarning")
+class TestPromptBasedAgentNode:
+    """Tests for the v1 PromptBasedAgentNode."""
+
+    @pytest.mark.parametrize("status", ["failed", "cancelled", "expired"])
+    def test_new_run_after_tool_output_run_ends(self, status: str) -> None:
+        """A run that ends after tool outputs doesn't block the next message."""
+        tool_call = RequiredFunctionToolCall(
+            id="call-1",
+            function=RequiredFunctionToolCallDetails(name="add", arguments="{}"),
+        )
+        tool_run = _make_run(
+            "requires_action",
+            SubmitToolOutputsAction(
+                submit_tool_outputs=SubmitToolOutputsDetails(tool_calls=[tool_call])
+            ),
+        )
+        new_run = _make_run("completed")
+        new_run.id = "run-2"
+
+        client = MagicMock(spec=AgentsClient)
+        client.threads = MagicMock()
+        client.threads.create.return_value = MagicMock(id="thread-1")
+        client.messages = MagicMock()
+        thread_message = MagicMock()
+        thread_message.text_messages = [MagicMock(**{"text.value": "3"})]
+        thread_message.file_path_annotations = []
+        thread_message.image_contents = []
+        client.messages.list.return_value = [thread_message]
+        client.runs = MagicMock()
+        client.runs.create.side_effect = [tool_run, new_run]
+        client.runs.get.return_value = tool_run
+
+        def submit_tool_outputs(**kwargs: Any) -> None:
+            client.runs.get.return_value = _make_run(status)
+
+        client.runs.submit_tool_outputs.side_effect = submit_tool_outputs
+
+        agent = MagicMock(spec=Agent)
+        agent.id = "agent-1"
+        agent.name = "agent"
+        agent.model = "gpt-4.1"
+        agent.tools = []
+        agent.tool_resources = None
+        node = PromptBasedAgentNode(client=client, agent=agent, name="agent")
+
+        node.invoke({"messages": [HumanMessage("Add 1 and 2")]})
+        with pytest.raises(RuntimeError, match=status):
+            node.invoke({"messages": [ToolMessage("3", tool_call_id="call-1")]})
+        result = node.invoke({"messages": [HumanMessage("Try again")]})
+
+        assert client.runs.create.call_count == 2
+        assert result["messages"].content == "3"
