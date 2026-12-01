@@ -310,6 +310,11 @@ The **sync** client releases its resources on garbage collection, so closing it 
 
 ## Changelog
 
+- **1.2.2**:
+
+  - We fixed `AzureBlobBackend.grep` and `agrep` returning no matches when the search path named a single file instead of a directory. [#1342](https://github.com/langchain-ai/langchain-azure/pull/1342)
+  - We relaxed the upper version limits on `azure-identity` and `azure-storage-blob` while retaining their minimum versions, allowing installation alongside newer Azure SDK releases. [#1222](https://github.com/langchain-ai/langchain-azure/pull/1222)
+
 - **1.2.1**:
 
   - We raised the minimum supported Python version from 3.10 to 3.11 in accordance with the repository's Python support policy. Users running Python 3.10 must upgrade their runtime to install this release. [#1021](https://github.com/langchain-ai/langchain-azure/pull/1021)
