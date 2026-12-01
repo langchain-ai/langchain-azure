@@ -1601,7 +1601,7 @@ wheels = [
 
 [[package]]
 name = "langchain-azure-ai"
-version = "1.4.1"
+version = "1.4.2"
 source = { editable = "." }
 default-groups = ["dev", "lint", "test"]
 dependencies = [

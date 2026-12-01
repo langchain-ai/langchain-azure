@@ -612,6 +612,14 @@ Azure AI Content Understanding is also available as a document loader via `Azure
 
 ## Changelog
 
+- **1.4.2**:
+
+  - We fixed v1 prompt agents to start a new run after a pending run finishes instead of trying to continue the ended run. [#1413](https://github.com/langchain-ai/langchain-azure/pull/1413)
+  - We fixed v2 agents to return an empty assistant message for responses without content and to handle streaming responses that end with `response.incomplete`. [#1407](https://github.com/langchain-ai/langchain-azure/pull/1407)
+  - We fixed client configuration to stay isolated between instances without modifying the caller's `client_kwargs` dictionary. [#1411](https://github.com/langchain-ai/langchain-azure/pull/1411)
+  - We clarified the graph state schema required by v2 agent nodes and improved the error message when pending tool outputs cannot be submitted. [#1406](https://github.com/langchain-ai/langchain-azure/pull/1406)
+  - We clarified Anthropic authentication, Memory retriever credentials, and Toolbox skill usage, and updated the Microsoft Decision models quick start. [#1405](https://github.com/langchain-ai/langchain-azure/pull/1405) [#1404](https://github.com/langchain-ai/langchain-azure/pull/1404)
+
 - **1.4.1**:
 
   - **[NEW]** We added `AzureAIMicrosoftDecisionsClassifier` for compatible Microsoft Decision deployments on Foundry's System One API, supporting `Noul`, `Choice`, and `Score` questions, Foundry project or direct resource endpoints, API key or Microsoft Entra ID authentication, and synchronous or asynchronous calls. [#1386](https://github.com/langchain-ai/langchain-azure/pull/1386)
