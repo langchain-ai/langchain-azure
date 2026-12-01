@@ -494,10 +494,13 @@ class FDPResourceService(BaseModel):
                 values, "endpoint", "AZURE_AI_INFERENCE_ENDPOINT"
             )
 
+        # Copy so that neither the shared default nor the caller's dict changes.
+        client_kwargs = dict(values["client_kwargs"])
         if values["api_version"]:
-            values["client_kwargs"]["api_version"] = values["api_version"]
+            client_kwargs["api_version"] = values["api_version"]
 
-        values["client_kwargs"]["user_agent"] = "langchain-azure-ai"
+        client_kwargs["user_agent"] = "langchain-azure-ai"
+        values["client_kwargs"] = client_kwargs
 
         return values
 

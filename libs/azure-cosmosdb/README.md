@@ -314,6 +314,12 @@ requirements.
 
 ## Changelog
 
+### 1.1.0
+
+- We introduced bulk delta-channel history loading for synchronous and asynchronous LangGraph checkpointers, replacing per-ancestor reads with two bulk queries while preserving history reconstruction behavior. **[NEW]** [#840](https://github.com/langchain-ai/langchain-azure/pull/840)
+- We raised the minimum supported dependency versions to `langgraph-checkpoint>=4.1.0,<5.0.0`, `langgraph>=1.0.0`, `langchain-core>=1.3.3,<2.0`, `azure-identity>=1.15.0`, and `numpy>=1.26.2`. Existing environments must upgrade these dependencies to install this release. [#840](https://github.com/langchain-ai/langchain-azure/pull/840) [#1316](https://github.com/langchain-ai/langchain-azure/pull/1316)
+- We removed the precautionary NumPy upper bound to allow newer compatible releases. [#1222](https://github.com/langchain-ai/langchain-azure/pull/1222)
+
 ### 1.0.1
 
 We raised the minimum supported Python version from 3.10 to 3.11 in accordance with the repository's Python support policy. Users running Python 3.10 must upgrade their runtime to install this release. [#1021](https://github.com/langchain-ai/langchain-azure/pull/1021)

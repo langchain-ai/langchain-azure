@@ -124,6 +124,10 @@ check the output of `pytest --help`.
 
 ## Changelog
 
+- **1.1.1**:
+
+  - We relaxed the upper bounds on third-party dependencies, including `aiohttp`, `azure-identity`, `numpy`, `pgvector`, `psycopg`, `pydantic`, `simsimd`, and `typing-extensions`, so the package can be installed alongside newer major versions. [#1222](https://github.com/langchain-ai/langchain-azure/pull/1222)
+
 - **1.0.2**:
 
   - We raised the minimum supported Python version from 3.10 to 3.11 in accordance with the repository's Python support policy. Users running Python 3.10 must upgrade their runtime to install this release. [#1021](https://github.com/langchain-ai/langchain-azure/pull/1021)

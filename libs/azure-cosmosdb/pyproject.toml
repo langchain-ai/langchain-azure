@@ -1,6 +1,6 @@
 [project]
 name = "langchain-azure-cosmosdb"
-version = "1.0.1"
+version = "1.1.0"
 description = "Azure CosmosDB integrations for LangChain and LangGraph, including vector store, cache, chat history, and checkpoint."
 license = "MIT"
 license-files = ["LICENSE"]
