@@ -1262,6 +1262,11 @@ def _is_model_operation(operation: str) -> bool:
     return operation in _MODEL_OPERATIONS
 
 
+def _span_existing_attributes(span: Any) -> Mapping[str, Any]:
+    existing = getattr(span, "attributes", None)
+    return existing if isinstance(existing, Mapping) else {}
+
+
 def _build_gen_ai_metric_attributes(
     attributes: Mapping[str, Any],
 ) -> Optional[dict[str, Any]]:
@@ -1614,11 +1619,18 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         parent_key: Optional[str],
         attr: str,
         value: Any,
+        *,
+        overwrite: bool = True,
     ) -> None:
         if not parent_key or value is None:
             return
         parent_record = self._spans.get(parent_key)
         if not parent_record:
+            return
+        if not overwrite and (
+            attr in parent_record.attributes
+            or attr in _span_existing_attributes(parent_record.span)
+        ):
             return
         parent_record.span.set_attribute(attr, value)
         parent_record.attributes[attr] = value
@@ -2014,9 +2026,17 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             self._update_parent_attribute(
                 resolved_parent, Attrs.SYSTEM_INSTRUCTIONS, system_instr
             )
-        if thread_key:
+        resolved_conv_id = (
+            new_record.attributes.get(Attrs.CONVERSATION_ID)
+            if new_record
+            else attributes.get(Attrs.CONVERSATION_ID)
+        )
+        if resolved_conv_id:
             self._update_parent_attribute(
-                resolved_parent, Attrs.CONVERSATION_ID, thread_key
+                resolved_parent,
+                Attrs.CONVERSATION_ID,
+                resolved_conv_id,
+                overwrite=False,
             )
 
     def on_chain_end(
@@ -2509,6 +2529,9 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             attributes[Attrs.PROVIDER_NAME] = parent_provider
         elif self._default_provider_name:
             attributes[Attrs.PROVIDER_NAME] = self._default_provider_name
+        explicit_conv_id = metadata.get(Attrs.CONVERSATION_ID)
+        if explicit_conv_id is not None and explicit_conv_id != "":
+            attributes[Attrs.CONVERSATION_ID] = explicit_conv_id
 
         self._start_span(
             run_id,
@@ -2703,6 +2726,9 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             )
         if parent_provider:
             attributes[Attrs.PROVIDER_NAME] = parent_provider
+        explicit_conv_id = metadata.get(Attrs.CONVERSATION_ID)
+        if explicit_conv_id is not None and explicit_conv_id != "":
+            attributes[Attrs.CONVERSATION_ID] = explicit_conv_id
         self._start_span(
             run_id,
             name=f"execute_tool {retriever_name}",
@@ -2935,6 +2961,9 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         service_tier = invocation_params.get("service_tier")
         if service_tier:
             attributes[Attrs.OPENAI_REQUEST_SERVICE_TIER] = service_tier
+        explicit_conv_id = metadata.get(Attrs.CONVERSATION_ID)
+        if explicit_conv_id is not None and explicit_conv_id != "":
+            attributes[Attrs.CONVERSATION_ID] = explicit_conv_id
 
         operation_name = attributes[Attrs.OPERATION_NAME]
         span_name = f"{operation_name} {model_name}" if model_name else operation_name
@@ -3073,14 +3102,21 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             kind=kind,
             attributes=resolved_attrs,
         )
+        existing_attrs = _span_existing_attributes(span)
         for attr_key, attr_val in resolved_attrs.items():
-            span.set_attribute(attr_key, attr_val)
+            if attr_key not in existing_attrs:
+                span.set_attribute(attr_key, attr_val)
+        recorded_attrs = dict(resolved_attrs)
+        if Attrs.CONVERSATION_ID in existing_attrs:
+            recorded_attrs[Attrs.CONVERSATION_ID] = existing_attrs[
+                Attrs.CONVERSATION_ID
+            ]
         span_record = _SpanRecord(
             run_id=run_key,
             span=span,
             operation=operation,
             parent_run_id=resolved_parent_key,
-            attributes=attributes or {},
+            attributes=recorded_attrs,
         )
         if _is_model_operation(operation):
             span_record.stash["started_at"] = time.perf_counter()
@@ -3107,7 +3143,11 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             conv_id = self._spans[resolved_parent_key].attributes.get(
                 Attrs.CONVERSATION_ID
             )
-            if conv_id and Attrs.CONVERSATION_ID not in (attributes or {}):
+            if (
+                conv_id
+                and Attrs.CONVERSATION_ID not in recorded_attrs
+                and Attrs.CONVERSATION_ID not in existing_attrs
+            ):
                 span.set_attribute(Attrs.CONVERSATION_ID, conv_id)
                 self._spans[run_key].attributes[Attrs.CONVERSATION_ID] = conv_id
         if _DEBUG_THREAD_STACK:
