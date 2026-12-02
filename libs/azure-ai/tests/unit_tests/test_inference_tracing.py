@@ -1700,6 +1700,65 @@ def test_llm_and_tool_attach_to_latest_agent() -> None:
     assert tracer._agent_stack_by_thread.get(thread_id) in (None, [])
 
 
+def test_parallel_agents_keep_their_own_llm_spans() -> None:
+    """Agents running in parallel nodes of one thread don't share LLM spans."""
+    tracer = tracing.AzureAIOpenTelemetryTracer()
+    thread_id = "parallel-thread"
+    root_run = uuid4()
+    tracer.on_chain_start(
+        {},
+        {"messages": []},
+        run_id=root_run,
+        name="LangGraph",
+        metadata={"thread_id": thread_id},
+    )
+    agent_runs = {}
+    for name in ("research", "writer"):
+        agent_runs[name] = uuid4()
+        tracer.on_chain_start(
+            {},
+            {"messages": []},
+            run_id=agent_runs[name],
+            parent_run_id=root_run,
+            name=name,
+            metadata={"thread_id": thread_id, "langgraph_node": f"{name}_node"},
+        )
+    agent_spans = {
+        name: tracer._spans[str(run_id)].span for name, run_id in agent_runs.items()
+    }
+
+    for name, input_tokens in (("research", 100), ("writer", 1)):
+        llm_run = uuid4()
+        tracer.on_chat_model_start(
+            {"kwargs": {"model": "gpt-test"}},
+            [[HumanMessage(content=f"hi {name}")]],
+            run_id=llm_run,
+            parent_run_id=agent_runs[name],
+            metadata={"thread_id": thread_id, "langgraph_node": "model"},
+        )
+        assert tracer._spans[str(llm_run)].parent_run_id == str(agent_runs[name])
+        tracer.on_llm_end(
+            LLMResult(
+                generations=[[ChatGeneration(message=AIMessage(content="ok"))]],
+                llm_output={
+                    "token_usage": {
+                        "prompt_tokens": input_tokens,
+                        "completion_tokens": 1,
+                    }
+                },
+            ),
+            run_id=llm_run,
+        )
+
+    tracer.on_chain_end({}, run_id=agent_runs["research"])
+    tracer.on_chain_end({}, run_id=agent_runs["writer"])
+    tracer.on_chain_end({}, run_id=root_run)
+
+    assert agent_spans["research"].attributes[tracing.Attrs.USAGE_INPUT_TOKENS] == 100
+    assert agent_spans["writer"].attributes[tracing.Attrs.USAGE_INPUT_TOKENS] == 1
+    assert thread_id not in tracer._agent_stack_by_thread
+
+
 def test_invoke_agent_records_tool_definitions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

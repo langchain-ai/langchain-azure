@@ -3045,12 +3045,14 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
                         parent_source = "current"
                     else:
                         parent_source = "none"
+        # Use the thread's latest agent only when the parent span isn't open.
+        # Agents in parallel nodes share the thread's stack.
         if (
             operation != "invoke_agent"
             and stack
             and stack[-1] != run_key
             and stack[-1] in self._spans
-            and stack[-1] != resolved_parent_key
+            and resolved_parent_key not in self._spans
         ):
             resolved_parent_key = stack[-1]
             parent_record = self._spans[resolved_parent_key]
@@ -3148,8 +3150,9 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         if record.operation == "invoke_agent" and thread_key:
             stack = self._agent_stack_by_thread.get(str(thread_key))
             if stack:
-                if stack[-1] == record.run_id:
-                    stack.pop()
+                # Agents in parallel nodes don't end in reverse order.
+                if record.run_id in stack:
+                    stack.remove(record.run_id)
                 if not stack:
                     self._agent_stack_by_thread.pop(str(thread_key), None)
             if _DEBUG_THREAD_STACK:
