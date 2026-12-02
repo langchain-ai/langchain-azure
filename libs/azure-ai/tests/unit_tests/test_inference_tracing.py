@@ -4414,3 +4414,60 @@ def test_suppressed_child_preserves_processor_conversation_id() -> None:
     assert (spans_by_name["invoke_agent nested"].attributes or {}).get(
         tracing.Attrs.CONVERSATION_ID
     ) == "processor-child-id"
+
+
+def test_start_span_subclass_override_preserves_signature_and_suppression() -> None:
+    class _LegacyStartSpanSubclass(tracing.AzureAIOpenTelemetryTracer):
+        def _start_span(  # type: ignore[override]
+            self,
+            run_id: Any,
+            name: str,
+            *,
+            operation: str,
+            kind: Any,
+            parent_run_id: Any,
+            attributes: Optional[Dict[str, Any]] = None,
+            thread_key: Optional[str] = None,
+        ) -> None:
+            super()._start_span(
+                run_id,
+                name,
+                operation=operation,
+                kind=kind,
+                parent_run_id=parent_run_id,
+                attributes=attributes,
+                thread_key=thread_key,
+            )
+
+    tracer = _LegacyStartSpanSubclass(enable_content_recording=False)
+    mock_tracer = MockTracer()
+    tracer._tracer = mock_tracer
+
+    root_id = uuid4()
+    child_id = uuid4()
+    tracer.on_chain_start(
+        {"name": "LangGraph"},
+        {"messages": [HumanMessage(content="hi")]},
+        run_id=root_id,
+        metadata={"thread_id": "parent-thread"},
+    )
+    tracer.on_chain_start(
+        {"name": "nested"},
+        {"messages": [HumanMessage(content="hi")]},
+        run_id=child_id,
+        parent_run_id=root_id,
+        metadata={
+            "thread_id": "parent-thread",
+            "langgraph_node": "nested",
+            tracing.Attrs.CONVERSATION_ID: None,
+        },
+    )
+    tracer.on_chain_end({}, run_id=child_id, parent_run_id=root_id)
+    tracer.on_chain_end({}, run_id=root_id)
+
+    assert (
+        mock_tracer.spans[0].attributes[tracing.Attrs.CONVERSATION_ID]
+        == "parent-thread"
+    )
+    assert tracing.Attrs.CONVERSATION_ID not in mock_tracer.spans[1].attributes
+    assert tracer._suppressed_conversation_runs == set()
