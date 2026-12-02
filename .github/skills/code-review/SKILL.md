@@ -105,9 +105,9 @@ specific to this repository and override any general instinct.
   contradicts the version being shipped. Do not ask for that marker on a
   support-policy change — see
   [release-notes](../release-notes/SKILL.md) for the classification rules.
-- **CI only runs Python 3.11 and 3.14, but the support range is 3.11–3.14.**
+- **CI tests every SDK on Python 3.11 and 3.14, plus 3.15 for Azure PostgreSQL.**
   A construct that breaks only on 3.12–3.13 passes CI. Reason about the whole
-  range rather than trusting a green build.
+  supported range rather than trusting a green build.
 - **`langchain-azure-compute` enforces 100% coverage** (`fail_under = 100`).
   A new uncovered branch there fails CI, so a new `if` or `except` without a
   test is a real finding in that package only.

@@ -60,7 +60,7 @@ uv lock              # regenerate uv.lock after changing dependencies
 
 ### CI/CD
 
-CI is path-aware — it runs lint/test for packages with changed files (via `.github/scripts/check_diff.py`, which lists all seven packages). Tests run on Python 3.11 and 3.14. Relevant infrastructure changes trigger all packages.
+CI is path-aware — it runs lint/test for packages with changed files (via `.github/scripts/check_diff.py`, which lists all seven packages). Tests run on Python 3.11 and 3.14 for all SDKs, plus Python 3.15 for Azure PostgreSQL. Relevant infrastructure changes trigger all packages.
 
 The main CI workflow (`.github/workflows/check_diffs.yml`) fans out into:
 - `_lint.yml` — `uv lock --check`, `make lint_package`, `make lint_tests`
