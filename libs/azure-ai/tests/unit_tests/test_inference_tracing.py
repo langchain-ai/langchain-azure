@@ -37,7 +37,7 @@ from langchain_core.runnables import RunnableConfig  # noqa: E402
 from langchain_core.tools import StructuredTool, ToolException  # noqa: E402
 from opentelemetry import trace as otel_trace  # noqa: E402
 from opentelemetry.sdk.resources import Resource  # noqa: E402
-from opentelemetry.sdk.trace import TracerProvider  # noqa: E402
+from opentelemetry.sdk.trace import SpanProcessor, TracerProvider  # noqa: E402
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: E402
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E402
     InMemorySpanExporter,
@@ -142,6 +142,7 @@ class _MockProxyTracerProvider:
 @pytest.fixture(autouse=True)
 def patch_otel(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     original = tracing.AzureAIOpenTelemetryTracer._azure_monitor_configured
+    inherited_token = tracing._inherited_agent_context.set(None)
     tracing.AzureAIOpenTelemetryTracer._azure_monitor_configured = False
     mock = SimpleNamespace(
         get_tracer=lambda *_, **__: MockTracer(),
@@ -154,6 +155,7 @@ def patch_otel(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(tracing, "set_span_in_context", lambda span: None)
     monkeypatch.setattr(tracing, "get_current_span", lambda: None)
     yield
+    tracing._inherited_agent_context.reset(inherited_token)
     tracing.AzureAIOpenTelemetryTracer._azure_monitor_configured = original
 
 
@@ -4100,3 +4102,197 @@ def test_span_processor_attribute_override_synced_to_span_record_and_metrics(
     assert len(token_histogram.records) == 2
     for _, metric_attrs in token_histogram.records:
         assert metric_attrs.get(tracing.Attrs.REQUEST_MODEL) == "gpt-4o-actual"
+
+
+@pytest.mark.parametrize("suppressed_value", [None, ""])
+def test_explicit_empty_conversation_id_suppresses_thread_id_fallback(
+    suppressed_value: Any,
+) -> None:
+    mock_tracer = MockTracer()
+    tracer = tracing.AzureAIOpenTelemetryTracer(enable_content_recording=False)
+    tracer._tracer = mock_tracer
+
+    root_id = uuid4()
+    child_chain_id = uuid4()
+    llm_id = uuid4()
+    tool_id = uuid4()
+    metadata = {
+        "thread_id": "caresp_internal_fallback",
+        tracing.Attrs.CONVERSATION_ID: suppressed_value,
+    }
+
+    tracer.on_chain_start(
+        {"name": "LangGraph"},
+        {"messages": [HumanMessage(content="hi")]},
+        run_id=root_id,
+        metadata=metadata,
+    )
+    tracer.on_chain_start(
+        {"name": "model"},
+        {"messages": [HumanMessage(content="hi")]},
+        run_id=child_chain_id,
+        parent_run_id=root_id,
+        metadata={**metadata, "langgraph_node": "model"},
+    )
+    tracer.on_chat_model_start(
+        {"name": "ChatOpenAI"},
+        [[HumanMessage(content="hi")]],
+        run_id=llm_id,
+        parent_run_id=child_chain_id,
+        metadata=metadata,
+    )
+    tracer.on_llm_end(
+        LLMResult(generations=[[ChatGeneration(message=AIMessage(content="ok"))]]),
+        run_id=llm_id,
+        parent_run_id=child_chain_id,
+    )
+    tracer.on_tool_start(
+        {"name": "lookup"},
+        "{}",
+        run_id=tool_id,
+        parent_run_id=root_id,
+        metadata=metadata,
+    )
+    tracer.on_tool_end("done", run_id=tool_id, parent_run_id=root_id)
+    tracer.on_chain_end({}, run_id=child_chain_id, parent_run_id=root_id)
+    tracer.on_chain_end({}, run_id=root_id)
+
+    assert len(mock_tracer.spans) == 4
+    for span in mock_tracer.spans:
+        assert tracing.Attrs.CONVERSATION_ID not in span.attributes
+
+
+def test_explicit_conversation_id_not_overwritten_by_scoped_thread_id() -> None:
+    mock_tracer = MockTracer()
+    tracer = tracing.AzureAIOpenTelemetryTracer(enable_content_recording=False)
+    tracer._tracer = mock_tracer
+
+    root_id = uuid4()
+    child_chain_id = uuid4()
+    llm_id = uuid4()
+    metadata = {
+        "thread_id": "user-abcdef:conv-real",
+        tracing.Attrs.CONVERSATION_ID: "conv-real",
+    }
+
+    tracer.on_chain_start(
+        {"name": "LangGraph"},
+        {"messages": [HumanMessage(content="hi")]},
+        run_id=root_id,
+        metadata=metadata,
+    )
+    tracer.on_chain_start(
+        {"name": "model"},
+        {"messages": [HumanMessage(content="hi")]},
+        run_id=child_chain_id,
+        parent_run_id=root_id,
+        metadata={**metadata, "langgraph_node": "model"},
+    )
+    tracer.on_chat_model_start(
+        {"name": "ChatOpenAI"},
+        [[HumanMessage(content="hi")]],
+        run_id=llm_id,
+        parent_run_id=child_chain_id,
+        metadata=metadata,
+    )
+    tracer.on_llm_end(
+        LLMResult(generations=[[ChatGeneration(message=AIMessage(content="ok"))]]),
+        run_id=llm_id,
+        parent_run_id=child_chain_id,
+    )
+    tracer.on_chain_end({}, run_id=child_chain_id, parent_run_id=root_id)
+    tracer.on_chain_end({}, run_id=root_id)
+
+    assert len(mock_tracer.spans) == 3
+    for span in mock_tracer.spans:
+        assert span.attributes[tracing.Attrs.CONVERSATION_ID] == "conv-real"
+
+
+def test_absent_conversation_id_metadata_keeps_thread_id_fallback() -> None:
+    mock_tracer = MockTracer()
+    tracer = tracing.AzureAIOpenTelemetryTracer(enable_content_recording=False)
+    tracer._tracer = mock_tracer
+
+    root_id = uuid4()
+    tracer.on_chain_start(
+        {"name": "LangGraph"},
+        {"messages": [HumanMessage(content="hi")]},
+        run_id=root_id,
+        metadata={"thread_id": "thread-123"},
+    )
+    tracer.on_chain_end({}, run_id=root_id)
+
+    assert len(mock_tracer.spans) == 1
+    assert (
+        mock_tracer.spans[0].attributes[tracing.Attrs.CONVERSATION_ID] == "thread-123"
+    )
+
+
+def test_suppressed_conversation_id_preserves_span_processor_baggage_attributes() -> (
+    None
+):
+    class _BaggageStampingProcessor(SpanProcessor):
+        def on_start(self, span: Any, parent_context: Any = None) -> None:
+            del parent_context
+            span.set_attribute(tracing.Attrs.CONVERSATION_ID, "baggage-conv-1")
+            span.set_attribute("microsoft.session.id", "public-session-1")
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(_BaggageStampingProcessor())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    tracer = tracing.AzureAIOpenTelemetryTracer(enable_content_recording=False)
+    tracer._tracer = provider.get_tracer("test")
+
+    root_id = uuid4()
+    child_chain_id = uuid4()
+    llm_id = uuid4()
+    tool_id = uuid4()
+    metadata = {
+        "thread_id": "session-hashed-internal",
+        tracing.Attrs.CONVERSATION_ID: None,
+    }
+
+    tracer.on_chain_start(
+        {"name": "LangGraph"},
+        {"messages": [HumanMessage(content="hi")]},
+        run_id=root_id,
+        metadata=metadata,
+    )
+    tracer.on_chain_start(
+        {"name": "model"},
+        {"messages": [HumanMessage(content="hi")]},
+        run_id=child_chain_id,
+        parent_run_id=root_id,
+        metadata={**metadata, "langgraph_node": "model"},
+    )
+    tracer.on_chat_model_start(
+        {"name": "ChatOpenAI"},
+        [[HumanMessage(content="hi")]],
+        run_id=llm_id,
+        parent_run_id=child_chain_id,
+        metadata=metadata,
+    )
+    tracer.on_llm_end(
+        LLMResult(generations=[[ChatGeneration(message=AIMessage(content="ok"))]]),
+        run_id=llm_id,
+        parent_run_id=child_chain_id,
+    )
+    tracer.on_tool_start(
+        {"name": "lookup"},
+        "{}",
+        run_id=tool_id,
+        parent_run_id=root_id,
+        metadata=metadata,
+    )
+    tracer.on_tool_end("done", run_id=tool_id, parent_run_id=root_id)
+    tracer.on_chain_end({}, run_id=child_chain_id, parent_run_id=root_id)
+    tracer.on_chain_end({}, run_id=root_id)
+
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 4
+    for span in spans:
+        assert span.attributes is not None
+        assert span.attributes[tracing.Attrs.CONVERSATION_ID] == "baggage-conv-1"
+        assert span.attributes["microsoft.session.id"] == "public-session-1"

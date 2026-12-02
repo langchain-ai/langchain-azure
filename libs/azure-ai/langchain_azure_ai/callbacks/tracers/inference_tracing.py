@@ -1847,7 +1847,11 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             tags: Optional tags attached to this run.
             metadata: LangGraph/LangChain metadata dict.  Key fields include
                 ``langgraph_node``, ``agent_name``, ``agent_id``,
-                ``thread_id``, ``otel_trace``, and ``otel_agent_span``.
+                ``thread_id``, ``gen_ai.conversation.id`` (overrides
+                ``thread_id`` when non-empty; pass ``None`` or ``""`` to omit
+                ``gen_ai.conversation.id`` instead of falling back to
+                ``thread_id`` while preserving any value stamped by a
+                ``SpanProcessor``), ``otel_trace``, and ``otel_agent_span``.
             **kwargs: Additional LangChain callback keyword arguments
                 (e.g. ``name``).
         """
@@ -1892,7 +1896,11 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             metadata.get("conversation_id"),
         )
         thread_key = str(thread_identifier) if thread_identifier else None
-        if thread_key:
+        if Attrs.CONVERSATION_ID in metadata:
+            explicit_conv_id = metadata.get(Attrs.CONVERSATION_ID)
+            if explicit_conv_id is not None and explicit_conv_id != "":
+                attributes[Attrs.CONVERSATION_ID] = explicit_conv_id
+        elif thread_key:
             attributes[Attrs.CONVERSATION_ID] = thread_key
         path = metadata.get("langgraph_path")
         if path:
@@ -1908,6 +1916,8 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
                 attributes[key] = value
         for meta_key, meta_value in metadata.items():
             if meta_key.startswith("gen_ai."):
+                if meta_key == Attrs.CONVERSATION_ID:
+                    continue
                 attributes[meta_key] = meta_value
         if Attrs.PROVIDER_NAME not in attributes and self._default_provider_name:
             attributes[Attrs.PROVIDER_NAME] = self._default_provider_name
