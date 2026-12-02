@@ -4296,3 +4296,121 @@ def test_suppressed_conversation_id_preserves_span_processor_baggage_attributes(
         assert span.attributes is not None
         assert span.attributes[tracing.Attrs.CONVERSATION_ID] == "baggage-conv-1"
         assert span.attributes["microsoft.session.id"] == "public-session-1"
+
+
+@pytest.mark.parametrize("suppressed_value", [None, ""])
+def test_suppressed_child_does_not_inherit_parent_conversation_id(
+    suppressed_value: Any,
+) -> None:
+    mock_tracer = MockTracer()
+    tracer = tracing.AzureAIOpenTelemetryTracer(enable_content_recording=False)
+    tracer._tracer = mock_tracer
+
+    root_id = uuid4()
+    child_chain_id = uuid4()
+    llm_id = uuid4()
+    tool_id = uuid4()
+    retriever_id = uuid4()
+
+    parent_metadata = {"thread_id": "parent-thread"}
+    suppressed_metadata = {
+        "thread_id": "parent-thread",
+        tracing.Attrs.CONVERSATION_ID: suppressed_value,
+    }
+
+    tracer.on_chain_start(
+        {"name": "LangGraph"},
+        {"messages": [HumanMessage(content="hi")]},
+        run_id=root_id,
+        metadata=parent_metadata,
+    )
+    tracer.on_chain_start(
+        {"name": "nested"},
+        {"messages": [HumanMessage(content="hi")]},
+        run_id=child_chain_id,
+        parent_run_id=root_id,
+        metadata={**suppressed_metadata, "langgraph_node": "nested"},
+    )
+    tracer.on_chat_model_start(
+        {"name": "ChatOpenAI"},
+        [[HumanMessage(content="hi")]],
+        run_id=llm_id,
+        parent_run_id=root_id,
+        metadata=suppressed_metadata,
+    )
+    tracer.on_llm_end(
+        LLMResult(generations=[[ChatGeneration(message=AIMessage(content="ok"))]]),
+        run_id=llm_id,
+        parent_run_id=root_id,
+    )
+    tracer.on_tool_start(
+        {"name": "lookup"},
+        "{}",
+        run_id=tool_id,
+        parent_run_id=root_id,
+        metadata=suppressed_metadata,
+    )
+    tracer.on_tool_end("done", run_id=tool_id, parent_run_id=root_id)
+    tracer.on_retriever_start(
+        {"name": "docs"},
+        "query",
+        run_id=retriever_id,
+        parent_run_id=root_id,
+        metadata=suppressed_metadata,
+    )
+    tracer.on_retriever_end([], run_id=retriever_id, parent_run_id=root_id)
+    tracer.on_chain_end({}, run_id=child_chain_id, parent_run_id=root_id)
+    tracer.on_chain_end({}, run_id=root_id)
+
+    assert len(mock_tracer.spans) == 5
+    root_span = mock_tracer.spans[0]
+    assert root_span.attributes[tracing.Attrs.CONVERSATION_ID] == "parent-thread"
+    for child_span in mock_tracer.spans[1:]:
+        assert tracing.Attrs.CONVERSATION_ID not in child_span.attributes
+
+
+def test_suppressed_child_preserves_processor_conversation_id() -> None:
+    class _ChildOnlyProcessor(SpanProcessor):
+        def on_start(self, span: Any, parent_context: Any = None) -> None:
+            del parent_context
+            if span.name == "invoke_agent nested":
+                span.set_attribute(tracing.Attrs.CONVERSATION_ID, "processor-child-id")
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(_ChildOnlyProcessor())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    tracer = tracing.AzureAIOpenTelemetryTracer(enable_content_recording=False)
+    tracer._tracer = provider.get_tracer("test")
+
+    root_id = uuid4()
+    child_chain_id = uuid4()
+
+    tracer.on_chain_start(
+        {"name": "LangGraph"},
+        {"messages": [HumanMessage(content="hi")]},
+        run_id=root_id,
+        metadata={"thread_id": "parent-thread"},
+    )
+    tracer.on_chain_start(
+        {"name": "nested"},
+        {"messages": [HumanMessage(content="hi")]},
+        run_id=child_chain_id,
+        parent_run_id=root_id,
+        metadata={
+            "thread_id": "parent-thread",
+            "langgraph_node": "nested",
+            tracing.Attrs.CONVERSATION_ID: None,
+        },
+    )
+    tracer.on_chain_end({}, run_id=child_chain_id, parent_run_id=root_id)
+    tracer.on_chain_end({}, run_id=root_id)
+
+    spans_by_name = {span.name: span for span in exporter.get_finished_spans()}
+    assert (spans_by_name["invoke_agent LangGraph"].attributes or {}).get(
+        tracing.Attrs.CONVERSATION_ID
+    ) == "parent-thread"
+    assert (spans_by_name["invoke_agent nested"].attributes or {}).get(
+        tracing.Attrs.CONVERSATION_ID
+    ) == "processor-child-id"

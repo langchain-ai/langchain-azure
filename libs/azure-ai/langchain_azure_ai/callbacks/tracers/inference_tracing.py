@@ -1267,6 +1267,12 @@ def _span_existing_attributes(span: Any) -> Mapping[str, Any]:
     return existing if isinstance(existing, Mapping) else {}
 
 
+def _is_conversation_id_suppressed(metadata: Mapping[str, Any]) -> bool:
+    return Attrs.CONVERSATION_ID in metadata and metadata.get(
+        Attrs.CONVERSATION_ID
+    ) in (None, "")
+
+
 def _build_gen_ai_metric_attributes(
     attributes: Mapping[str, Any],
 ) -> Optional[dict[str, Any]]:
@@ -1896,6 +1902,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             metadata.get("conversation_id"),
         )
         thread_key = str(thread_identifier) if thread_identifier else None
+        suppress_conv_id = _is_conversation_id_suppressed(metadata)
         if Attrs.CONVERSATION_ID in metadata:
             explicit_conv_id = metadata.get(Attrs.CONVERSATION_ID)
             if explicit_conv_id is not None and explicit_conv_id != "":
@@ -2008,6 +2015,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
                 parent_run_id=effective_parent_run_id,
                 attributes=attributes,
                 thread_key=thread_key,
+                suppress_conversation_id=suppress_conv_id,
             )
         new_record = self._spans.get(run_key)
         allowed_sources = metadata.get("otel_agent_span_allowed")
@@ -2551,6 +2559,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             parent_run_id=parent_run_id,
             attributes=attributes,
             thread_key=thread_key,
+            suppress_conversation_id=_is_conversation_id_suppressed(metadata),
         )
 
     def on_tool_end(
@@ -2747,6 +2756,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             parent_run_id=parent_run_id,
             attributes=attributes,
             thread_key=thread_key,
+            suppress_conversation_id=_is_conversation_id_suppressed(metadata),
         )
 
     def on_retriever_end(
@@ -2986,6 +2996,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             parent_run_id=parent_run_id,
             attributes=attributes,
             thread_key=thread_key,
+            suppress_conversation_id=_is_conversation_id_suppressed(metadata),
         )
         span_record = self._spans.get(str(run_id))  # noqa: F841 - used for future span mutations
         if provider:
@@ -3018,6 +3029,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         parent_run_id: Optional[UUID],
         attributes: Optional[Dict[str, Any]] = None,
         thread_key: Optional[str] = None,
+        suppress_conversation_id: bool = False,
     ) -> None:
         run_key = str(run_id)
         resolved_parent_key = self._resolve_parent_id(parent_run_id)
@@ -3145,7 +3157,11 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             if operation == "invoke_agent":
                 stack = self._agent_stack_by_thread.setdefault(str(thread_key), [])
                 stack.append(run_key)
-        if resolved_parent_key and resolved_parent_key in self._spans:
+        if (
+            not suppress_conversation_id
+            and resolved_parent_key
+            and resolved_parent_key in self._spans
+        ):
             conv_id = self._spans[resolved_parent_key].attributes.get(
                 Attrs.CONVERSATION_ID
             )
