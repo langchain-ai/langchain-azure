@@ -4031,3 +4031,72 @@ def test_explicit_metadata_conversation_id_honored_on_root_and_child_spans() -> 
     assert len(mock_tracer.spans) == 7
     for span in mock_tracer.spans:
         assert span.attributes.get(key) == explicit_id
+
+
+def test_span_processor_attribute_override_synced_to_span_record_and_metrics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Processor-overridden attributes stay synced with span records and metrics."""
+    from opentelemetry.sdk.trace import SpanProcessor
+
+    class ModelRewriteProcessor(SpanProcessor):
+        def on_start(self, span: Any, parent_context: Any = None) -> None:
+            if (getattr(span, "attributes", None) or {}).get(
+                tracing.Attrs.REQUEST_MODEL
+            ) == "deployment-alias":
+                span.set_attribute(tracing.Attrs.REQUEST_MODEL, "gpt-4o-actual")
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(ModelRewriteProcessor())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    monkeypatch.setattr(tracing.otel_trace, "get_tracer", provider.get_tracer)
+    monkeypatch.setattr(tracing, "set_span_in_context", otel_trace.set_span_in_context)
+    tracer = tracing.AzureAIOpenTelemetryTracer(
+        auto_configure_azure_monitor=False,
+        provider_name="azure.ai.openai",
+    )
+
+    llm_id = uuid4()
+    inherited_token = tracing._inherited_agent_context.set(None)
+    try:
+        tracer.on_chat_model_start(
+            {"kwargs": {"model": "deployment-alias"}},
+            [[HumanMessage(content="hi")]],
+            run_id=llm_id,
+        )
+        assert (
+            tracer._spans[str(llm_id)].attributes.get(tracing.Attrs.REQUEST_MODEL)
+            == "gpt-4o-actual"
+        )
+        tracer.on_llm_end(
+            LLMResult(
+                generations=[[ChatGeneration(message=AIMessage(content="ok"))]],
+                llm_output={
+                    "token_usage": {"prompt_tokens": 5, "completion_tokens": 2}
+                },
+            ),
+            run_id=llm_id,
+        )
+    finally:
+        tracing._inherited_agent_context.reset(inherited_token)
+        provider.shutdown()
+
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert (spans[0].attributes or {}).get(
+        tracing.Attrs.REQUEST_MODEL
+    ) == "gpt-4o-actual"
+
+    duration_histogram = cast(MockHistogram, tracer._operation_duration_histogram)
+    assert len(duration_histogram.records) == 1
+    assert (
+        duration_histogram.records[0][1].get(tracing.Attrs.REQUEST_MODEL)
+        == "gpt-4o-actual"
+    )
+
+    token_histogram = cast(MockHistogram, tracer._token_usage_histogram)
+    assert len(token_histogram.records) == 2
+    for _, metric_attrs in token_histogram.records:
+        assert metric_attrs.get(tracing.Attrs.REQUEST_MODEL) == "gpt-4o-actual"

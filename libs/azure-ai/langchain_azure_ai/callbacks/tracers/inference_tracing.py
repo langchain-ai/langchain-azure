@@ -3106,11 +3106,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         for attr_key, attr_val in resolved_attrs.items():
             if attr_key not in existing_attrs:
                 span.set_attribute(attr_key, attr_val)
-        recorded_attrs = dict(resolved_attrs)
-        if Attrs.CONVERSATION_ID in existing_attrs:
-            recorded_attrs[Attrs.CONVERSATION_ID] = existing_attrs[
-                Attrs.CONVERSATION_ID
-            ]
+        recorded_attrs = {**resolved_attrs, **existing_attrs}
         span_record = _SpanRecord(
             run_id=run_key,
             span=span,
