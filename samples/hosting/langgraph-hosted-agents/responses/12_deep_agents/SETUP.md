@@ -257,12 +257,20 @@ remove this manually created report account.
 
 ## Privacy and tracing
 
-Both `AZURE_TRACING_GEN_AI_CONTENT_RECORDING_ENABLED` and
-`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` default to `false` before
-host construction. Startup uses the default Azure Monitor tracing path. See the
-[observability sample](../07_observability/README.md) for other exporters.
-Opting in can export prompts, search queries, tool results, report text and Blob
-URLs. Telemetry redaction does not disable search or checkpoint persistence.
+The sample leaves content capture to each instrumentation path's defaults and
+keeps Azure Monitor export configured. Traces can include prompts, search
+queries, tool results, report text, and Blob URLs. If that data is sensitive,
+set both variables below in the local `.env`, or set both to `'false'` under
+the service's `env` in `azure.yaml` before deployment:
+
+```dotenv
+AZURE_TRACING_GEN_AI_CONTENT_RECORDING_ENABLED=false
+OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=false
+```
+
+This opts out of content capture without disabling spans, search, or checkpoint
+persistence. See the [observability sample](../07_observability/README.md) for
+other exporters.
 
 ## Downloads and named working versions
 
