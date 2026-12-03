@@ -156,6 +156,9 @@ Microsoft Entra object ID and grant container read access:
 az role assignment create --subscription "$SUBSCRIPTION_ID" --assignee-object-id "$RECIPIENT_OBJECT_ID" --assignee-principal-type User --role "Storage Blob Data Reader" --scope "$REPORT_CONTAINER_SCOPE"
 ```
 
+This grants read access to every report in the container, not just the linked
+report. Use separate containers if readers must not see one another's reports.
+
 See [Blob data role assignments](https://learn.microsoft.com/azure/storage/blobs/assign-azure-role-data-access).
 
 ## Deploying the Agent to Foundry
