@@ -60,7 +60,7 @@ uv lock              # regenerate uv.lock after changing dependencies
 
 ### CI/CD
 
-CI is path-aware — it runs lint/test for packages with changed files (via `.github/scripts/check_diff.py`, which lists all seven packages). Tests run on Python 3.11 and 3.14. Relevant infrastructure changes trigger all packages.
+CI is path-aware — it runs lint/test for packages with changed files (via `.github/scripts/check_diff.py`, which lists all seven packages). Tests run on Python 3.11, 3.14, and 3.15 for all SDKs. Relevant infrastructure changes trigger all packages.
 
 The main CI workflow (`.github/workflows/check_diffs.yml`) fans out into:
 - `_lint.yml` — `uv lock --check`, `make lint_package`, `make lint_tests`
@@ -350,7 +350,7 @@ class PreviewClass:
 
 ### Pydantic Usage
 
-- All packages support Python 3.11 through 3.14. For Pydantic models, use the v2 API.
+- All packages support Python 3.11 through 3.15. For Pydantic models, use the v2 API.
 - Use `model_validator(mode="after")` for post-initialization logic in Pydantic models (client creation, table verification)
 - In `langchain-azure-ai` resource service classes, use `@pre_init` (from `langchain_core.utils`) for pre-initialization validation
 - Use `PrivateAttr` for SDK client instances that shouldn't be serialized
