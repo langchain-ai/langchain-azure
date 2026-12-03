@@ -35,9 +35,7 @@ jobs:
           python .github/scripts/check_diff.py ${{ steps.files.outputs.all }} >> $GITHUB_OUTPUT
     outputs:
       uv-version: "0.13.7"
-      python-versions: '["3.11", "3.14"]'
-      python-versions-with-315: '["3.11", "3.14", "3.15"]'
-      python-315-dirs: '["libs/azure-postgresql"]'
+      python-versions: '["3.11", "3.14", "3.15"]'
       dirs-to-lint: ${{ steps.set-matrix.outputs.dirs-to-lint }}
       dirs-to-test: ${{ steps.set-matrix.outputs.dirs-to-test }}
       dirs-to-test-docs-samples: ${{ steps.set-matrix.outputs.dirs-to-test-docs-samples }}
@@ -52,10 +50,7 @@ jobs:
     uses: ./.github/workflows/_lint.yml
     with:
       uv-version: ${{ needs.build.outputs.uv-version }}
-      python-versions: &sdk-python-versions >-
-        ${{ contains(fromJson(needs.build.outputs.python-315-dirs), matrix.working-directory)
-            && needs.build.outputs.python-versions-with-315
-            || needs.build.outputs.python-versions }}
+      python-versions: ${{ needs.build.outputs.python-versions }}
       working-directory: ${{ matrix.working-directory }}
     secrets: inherit
 
@@ -69,7 +64,7 @@ jobs:
     uses: ./.github/workflows/_test.yml
     with:
       uv-version: ${{ needs.build.outputs.uv-version }}
-      python-versions: *sdk-python-versions
+      python-versions: ${{ needs.build.outputs.python-versions }}
       working-directory: ${{ matrix.working-directory }}
     secrets: inherit
 
@@ -83,7 +78,7 @@ jobs:
     uses: ./.github/workflows/_compile_integration_test.yml
     with:
       uv-version: ${{ needs.build.outputs.uv-version }}
-      python-versions: *sdk-python-versions
+      python-versions: ${{ needs.build.outputs.python-versions }}
       working-directory: ${{ matrix.working-directory }}
     secrets: inherit
 

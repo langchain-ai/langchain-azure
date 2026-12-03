@@ -105,7 +105,7 @@ specific to this repository and override any general instinct.
   contradicts the version being shipped. Do not ask for that marker on a
   support-policy change — see
   [release-notes](../release-notes/SKILL.md) for the classification rules.
-- **CI tests every SDK on Python 3.11 and 3.14, plus 3.15 for Azure PostgreSQL.**
+- **CI tests every SDK on Python 3.11, 3.14, and 3.15.**
   A construct that breaks only on 3.12–3.13 passes CI. Reason about the whole
   supported range rather than trusting a green build.
 - **`langchain-azure-compute` enforces 100% coverage** (`fail_under = 100`).
