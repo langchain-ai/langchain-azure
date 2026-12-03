@@ -64,6 +64,9 @@ to the `ResponsesHostServer` constructor parameters `store` and
 The normal conversation-chain pattern is a lookup by conversation namespace and
 string key. `get(conversation_chain_id, key)` returns a dictionary or `None`;
 `set(conversation_chain_id, key, data)` atomically replaces the dictionary.
+Without `conversation` or steering, Agent Server uses each response's own ID as
+`conversation_chain_id`, so the host keys a `previous_response_id` chain by its
+root thread ID instead.
 The backend owns serialization. The hosting code defines the
 `langgraph_checkpoint` dictionary and converts it to and from `CheckpointRef` at
 the host boundary.

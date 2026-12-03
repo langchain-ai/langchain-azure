@@ -312,6 +312,17 @@ def _response_root_id(response: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _conversation_chain_key(context: ResponseContext, config: RunnableConfig) -> str:
+    thread_id = (config.get("configurable") or {}).get("thread_id")
+    # Without a conversation or steering, the chain ID is the response's own ID,
+    # so previous_response_id turns would never find the saved checkpoint.
+    if context.conversation_chain_id == context.response_id and isinstance(
+        thread_id, str
+    ):
+        return thread_id
+    return _scope_thread_id(context.conversation_chain_id, context)
+
+
 class ResponsesHostServer:
     """Host a LangGraph ``CompiledStateGraph`` as the Azure AI Responses API.
 
@@ -817,13 +828,9 @@ class ResponsesHostServer:
         ):
             return hosting_config.runnable_config
 
-        conversation_chain_id = _scope_thread_id(
-            context.conversation_chain_id,
-            context,
-        )
         checkpoint_ref = CheckpointRef.from_dict(
             await self._conversation_chain_store.get(
-                conversation_chain_id,
+                _conversation_chain_key(context, hosting_config.runnable_config),
                 CONVERSATION_CHECKPOINT_KEY,
             )
         )
@@ -1039,10 +1046,6 @@ class ResponsesHostServer:
         recovering = bool(context.is_recovery)
         stream = self._new_stream(request, context)
         task_storage = TaskStorageManager.from_stream(stream)
-        conversation_chain_id = _scope_thread_id(
-            context.conversation_chain_id,
-            context,
-        )
         yield stream.emit_created()
 
         # Shutdown and request cancellation are independent. Check shutdown
@@ -1073,6 +1076,7 @@ class ResponsesHostServer:
                 task_storage.recovery_checkpoint_ref if recovering else None
             )
             config = await self.build_runnable_config(request, context)
+            conversation_chain_id = _conversation_chain_key(context, config)
             root_response_id = HostingRunnableConfig(config).root_response_id
             if root_response_id is not None:
                 stream.internal_metadata[METADATA_LANGGRAPH_ROOT_RESPONSE_ID] = (

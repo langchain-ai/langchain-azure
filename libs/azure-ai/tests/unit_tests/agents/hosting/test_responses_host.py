@@ -2856,6 +2856,37 @@ async def test_conversation_state_store_supports_linear_response_chain(
     )
 
 
+def test_previous_response_chain_restarts_from_last_completed_turn() -> None:
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, MessagesState, StateGraph
+
+    async def reply(state: MessagesState) -> dict[str, Any]:
+        if state["messages"][-1].content == "fail":
+            raise RuntimeError("boom")
+        text = "|".join(str(message.content) for message in state["messages"])
+        return {"messages": [AIMessage(content=text)]}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("reply", reply)
+    builder.add_edge(START, "reply")
+    builder.add_edge("reply", END)
+    server = ResponsesHostServer(builder.compile(checkpointer=InMemorySaver()))
+    with _client(server) as client:
+        first = client.post("/responses", json={"input": "first"}).json()
+        failed = client.post(
+            "/responses",
+            json={"input": "fail", "previous_response_id": first["id"]},
+        ).json()
+        retry = client.post(
+            "/responses",
+            json={"input": "retry", "previous_response_id": first["id"]},
+        ).json()
+
+    assert failed["status"] == "failed"
+    assert retry["status"] == "completed", retry
+    assert retry["output"][0]["content"][0]["text"] == "first|first|retry"
+
+
 async def test_previous_response_id_thread_is_scoped_by_user() -> None:
     class _Provider:
         async def get_response(
