@@ -36,8 +36,8 @@ not imply permission to grant roles or access its Blob data.
 | Administrator: manual role assignments | **Role Based Access Control Administrator** or **Owner** at each target scope | Administrator; Foundry Project Manager cannot assign Blob roles |
 | Project managed identity: proxy inference to account model deployments | **Foundry User** on the parent Foundry account | `azd`/platform setup when the creator has role-assignment permission; verify for existing projects |
 | Deployed agent instance identity: own-project model, Toolbox and session State Store | Platform-managed own-project access | Foundry creates the identity and supplies its default project/session access; advanced explicit project grants use Foundry User on the project |
-| Local developer **and**, separately, deployed agent instance identity: upload and sign report links | **Storage Blob Data Contributor** on the dedicated report Storage **account** | Manual; `azure.yaml` does not create this account or these grants |
-| Download recipient | No Azure role while holding a valid SAS URL | The read-only URL grants access to that one Blob until expiry |
+| Local host developer **and**, separately, deployed agent instance identity: upload reports | **Storage Blob Data Contributor** on the dedicated report **container** | Manual; `azure.yaml` does not create this account or these grants |
+| Download-only recipient | **Storage Blob Data Reader** on the report **container** | The client uses the recipient's Microsoft Entra identity; no separate Reader grant is needed if it already has Blob Data Contributor |
 
 The project managed identity and the deployed agent's `instance_identity` are
 different principals. Do not grant the agent's external Blob access to the project
@@ -135,26 +135,28 @@ az storage account create --subscription "$SUBSCRIPTION_ID" --resource-group "$R
 az storage container-rm create --subscription "$SUBSCRIPTION_ID" --resource-group "$REPORT_RESOURCE_GROUP" --storage-account "$REPORT_STORAGE_ACCOUNT" --name "$REPORT_STORAGE_CONTAINER" --public-access off
 export REPORT_STORAGE_ACCOUNT_URL="$(az storage account show --subscription "$SUBSCRIPTION_ID" --resource-group "$REPORT_RESOURCE_GROUP" --name "$REPORT_STORAGE_ACCOUNT" --query primaryEndpoints.blob -o tsv)"
 export REPORT_STORAGE_ID="$(az storage account show --subscription "$SUBSCRIPTION_ID" --resource-group "$REPORT_RESOURCE_GROUP" --name "$REPORT_STORAGE_ACCOUNT" --query id -o tsv)"
+export REPORT_CONTAINER_SCOPE="$REPORT_STORAGE_ID/blobServices/default/containers/$REPORT_STORAGE_CONTAINER"
 ```
 
 **RBAC administrator:** resource creation does not grant Blob data access. Before
-the developer runs the host or client, grant upload and SAS-signing access to
-the actual developer credential:
+the developer runs the local host, grant upload access to the actual host identity:
 
 ```bash
-az role assignment create --subscription "$SUBSCRIPTION_ID" --assignee-object-id "$DEVELOPER_OBJECT_ID" --assignee-principal-type User --role "Storage Blob Data Contributor" --scope "$REPORT_STORAGE_ID"
+az role assignment create --subscription "$SUBSCRIPTION_ID" --assignee-object-id "$DEVELOPER_OBJECT_ID" --assignee-principal-type User --role "Storage Blob Data Contributor" --scope "$REPORT_CONTAINER_SCOPE"
 ```
 
 Wait for propagation; resource Contributor alone cannot make this assignment or
 upload Blob data. The hosted agent needs a separate grant after its identity is
 created in the [deployment](#deploying-the-agent-to-foundry) step.
 
-Storage's user-delegation-key operation requires **account**, resource-group or
-subscription scope. Container-only Blob Data Contributor is insufficient to sign
-links. For tighter data scope, use Blob Data Contributor on the container plus
-**Storage Blob Delegator** on the account instead. See
-[hosted agent permissions](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agent-permissions)
-and [user-delegation SAS permissions](https://learn.microsoft.com/rest/api/storageservices/create-user-delegation-sas).
+For a separate download-only user, set `RECIPIENT_OBJECT_ID` to that user's
+Microsoft Entra object ID and grant container read access:
+
+```bash
+az role assignment create --subscription "$SUBSCRIPTION_ID" --assignee-object-id "$RECIPIENT_OBJECT_ID" --assignee-principal-type User --role "Storage Blob Data Reader" --scope "$REPORT_CONTAINER_SCOPE"
+```
+
+See [Blob data role assignments](https://learn.microsoft.com/azure/storage/blobs/assign-azure-role-data-access).
 
 ## Deploying the Agent to Foundry
 
@@ -200,8 +202,8 @@ export AGENT_PRINCIPAL_ID="$(azd ai agent show deep-research --output json | pyt
 access before the developer runs the deployed client or generates a report:
 
 ```bash
-az role assignment create --subscription "$SUBSCRIPTION_ID" --assignee-object-id "$AGENT_PRINCIPAL_ID" --assignee-principal-type ServicePrincipal --role "Storage Blob Data Contributor" --scope "$REPORT_STORAGE_ID"
-az role assignment list --scope "$REPORT_STORAGE_ID" --include-inherited --query "[?principalId=='$AGENT_PRINCIPAL_ID'].{role:roleDefinitionName,scope:scope}" -o table
+az role assignment create --subscription "$SUBSCRIPTION_ID" --assignee-object-id "$AGENT_PRINCIPAL_ID" --assignee-principal-type ServicePrincipal --role "Storage Blob Data Contributor" --scope "$REPORT_CONTAINER_SCOPE"
+az role assignment list --scope "$REPORT_CONTAINER_SCOPE" --include-inherited --query "[?principalId=='$AGENT_PRINCIPAL_ID'].{role:roleDefinitionName,scope:scope}" -o table
 ```
 
 The role must be assigned to `instance_identity.principal_id`, not the project's
@@ -237,8 +239,9 @@ Blob bytes for both versions, and checks that the original link is unchanged.
 It also checks that `/report-v1.md` remains intact after creating and editing
 `/report-v2.md`, including their chosen attachment filenames.
 It deletes only the export names observed in those test tool results. The runner's
-developer identity therefore also needs the Blob role, even for deployed tests.
-Treat its local logs/report as sensitive because they contain temporary SAS URLs.
+developer identity therefore needs Storage Blob Data Contributor on the report
+container, even for deployed tests. Ordinary downloads do not need delete access.
+Treat local logs and reports according to the sensitivity of the report content.
 
 After testing, list compute sessions with `azd ai agent sessions list` and stop
 each test session with `azd ai agent sessions stop <session-id>`. Stopping compute
@@ -253,8 +256,8 @@ Both `AZURE_TRACING_GEN_AI_CONTENT_RECORDING_ENABLED` and
 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` default to `false` before
 host construction. Startup uses the default Azure Monitor tracing path. See the
 [observability sample](../07_observability/README.md) for other exporters.
-Opting in can export prompts, search queries, tool results, report text and bearer
-SAS URLs. Telemetry redaction does not disable search or checkpoint persistence.
+Opting in can export prompts, search queries, tool results, report text and Blob
+URLs. Telemetry redaction does not disable search or checkpoint persistence.
 
 ## Downloads and named working versions
 
@@ -270,13 +273,11 @@ working files remain editable in State Store, so a later request can select and
 publish either version. Each Blob is a separate snapshot (`overwrite=False`),
 not a new working-file backend.
 
-The URL grants one-hour, read-only, HTTPS access to that one Blob to anyone who
-holds it. No account key or anonymous container is used. Storage firewall/private
-endpoint restrictions still apply. The five-minute start-time backdating only
-tolerates clock skew; expiry is one hour after publication. Ask to publish the
-same saved filename again after expiry. SAS expiry does not remove Blobs; delete
-exports or configure retention separately. Keep response histories, client output
-and acceptance transcripts private because they contain bearer links.
+The HTTPS URL identifies a private Blob but does not grant access. `client.py`
+uses `DefaultAzureCredential` as the download recipient and verifies SHA256
+before saving the report. Sign in with an identity that has Blob data access
+(for example, `az login` for the local client). Storage firewall and private
+endpoint restrictions still apply. Delete exports or configure retention separately.
 
 Expected Blob service or network failures are returned as handled tool errors,
 not successful publication records. The agent can explain that the named report

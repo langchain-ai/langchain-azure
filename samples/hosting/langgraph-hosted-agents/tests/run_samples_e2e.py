@@ -62,10 +62,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import httpx
 from dotenv import load_dotenv
+
+if TYPE_CHECKING:
+    from azure.storage.blob import BlobServiceClient, StorageStreamDownloader
 
 SAMPLES_DIR = Path(__file__).resolve().parent.parent
 load_dotenv()
@@ -1606,6 +1609,8 @@ def _deep_agents_exports(
         _assert(
             url.scheme == "https"
             and url.netloc == account.netloc
+            and not url.query
+            and not url.fragment
             and url.path.startswith(f"/{container}/")
             and match is not None
             and exported.get("file_path") == f"/{match[1]}",
@@ -1615,20 +1620,29 @@ def _deep_agents_exports(
     return exports
 
 
+def _deep_agents_download(
+    storage: BlobServiceClient, download_url: str
+) -> StorageStreamDownloader:
+    from urllib.parse import urlsplit
+
+    container = os.environ["REPORT_STORAGE_CONTAINER"]
+    blob_name = urlsplit(download_url).path.removeprefix(f"/{container}/")
+    return storage.get_blob_client(container, blob_name).download_blob()
+
+
 def _deep_agents_check_export(
     response: dict[str, Any],
     report: str,
     blob_names: set[str],
+    storage: BlobServiceClient,
     report_name: str = "final_report.md",
 ) -> str:
     import hashlib
-    from urllib.parse import parse_qs, urlsplit
 
     exports = _deep_agents_exports(response, blob_names)
     _assert(bool(exports), "publish_report returned a Blob export")
     exported = exports[-1]
     download_url = exported["download_url"]
-    permissions = parse_qs(urlsplit(download_url).query)
     _assert(
         exported.get("file_path") == f"/{report_name}"
         and exported.get("sha256")
@@ -1636,29 +1650,17 @@ def _deep_agents_check_export(
         "export digest matches the complete saved report",
     )
     _assert(
-        permissions.get("sp") == ["r"]
-        and permissions.get("spr") == ["https"]
-        and permissions.get("sr") == ["b"],
-        "download SAS is read-only, HTTPS-only, and scoped to one blob",
-    )
-    expires_at = datetime.fromisoformat(exported["expires_at"])
-    _assert(
-        0 < (expires_at - datetime.now(timezone.utc)).total_seconds() <= 3600,
-        "download link expires within one hour",
-    )
-    _assert(
         _deep_agents_answer_matches(response, report, download_url),
         "final assistant answer contains the complete report and exact download URL",
     )
-    downloaded = httpx.get(download_url, timeout=30)
-    downloaded.raise_for_status()
+    downloaded = _deep_agents_download(storage, download_url)
     _assert(
-        downloaded.headers.get("content-disposition")
+        downloaded.properties.content_settings.content_disposition
         == f'attachment; filename="{report_name}"',
         "download uses the selected report filename",
     )
     _assert(
-        downloaded.content == report.encode("utf-8"),
+        downloaded.readall() == report.encode("utf-8"),
         "downloaded Blob bytes exactly match the saved and delivered report",
     )
     return download_url
@@ -1869,7 +1871,7 @@ def _check_deep_agents(*, stream: bool) -> None:
             "read_file returned the complete report written during research",
         )
         original_url = _deep_agents_check_export(
-            response, report, blob_names, "report-v1.md"
+            response, report, blob_names, storage, "report-v1.md"
         )
 
         session_options: dict[str, Any] = {}
@@ -2005,13 +2007,12 @@ def _check_deep_agents(*, stream: bool) -> None:
             "read_file returned the complete revised saved report",
         )
         revised_url = _deep_agents_check_export(
-            revised_response, revised, blob_names, "report-v2.md"
+            revised_response, revised, blob_names, storage, "report-v2.md"
         )
         _assert(revised_url != original_url, "revision has a new download snapshot")
-        original_download = httpx.get(original_url, timeout=30)
-        original_download.raise_for_status()
+        original_download = _deep_agents_download(storage, original_url)
         _assert(
-            original_download.content == report.encode("utf-8"),
+            original_download.readall() == report.encode("utf-8"),
             "the original download still contains the original report",
         )
 

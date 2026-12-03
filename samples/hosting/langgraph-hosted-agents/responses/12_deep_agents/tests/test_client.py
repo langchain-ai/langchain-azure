@@ -11,9 +11,10 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import httpx
+from azure.core.exceptions import HttpResponseError
 from openai import OpenAI, omit
 from openai.types.responses import Response
 
@@ -31,7 +32,10 @@ REVISED = REPORT + b"\n\n## Recovery limitations\nOnly saved state is restored."
 
 
 def response(
-    identifier: str, report_name: str | None = None, content: bytes = REPORT
+    identifier: str,
+    report_name: str | None = None,
+    content: bytes = REPORT,
+    download_url: str | None = None,
 ) -> Any:
     result = MagicMock(spec=Response)
     result.id = identifier
@@ -54,7 +58,7 @@ def response(
                 "output": json.dumps(
                     {
                         "file_path": f"/{report_name}",
-                        "download_url": f"https://reports.blob.core.windows.net/reports/{'a' * 32}/{report_name}?sig=test",
+                        "download_url": download_url or report_url(report_name),
                         "sha256": hashlib.sha256(content).hexdigest(),
                     }
                 ),
@@ -64,8 +68,13 @@ def response(
     return result
 
 
+def report_url(report_name: str) -> str:
+    return f"https://reports.blob.core.windows.net/reports/{'a' * 32}/{report_name}"
+
+
 class ClientTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.credential = MagicMock()
         environment = patch.dict(
             os.environ,
             {
@@ -85,19 +94,24 @@ class ClientTests(unittest.TestCase):
             response("reread", content=REVISED),
         ]
 
-        def get(url: str, **kwargs: Any) -> httpx.Response:
-            body = REVISED if "report-v2.md" in url else REPORT
-            return httpx.Response(200, content=body, request=httpx.Request("GET", url))
-
         sessions: set[str] = set()
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch.object(demo.httpx, "get", side_effect=get),
+            patch.object(demo.BlobClient, "from_blob_url") as download,
             patch("builtins.print"),
         ):
-            demo.run_demo(client, Path(directory), sessions)
+            blob = download.return_value.__enter__.return_value
+            blob.download_blob.return_value.readall.side_effect = [REPORT, REVISED]
+            demo.run_demo(client, Path(directory), sessions, self.credential)
             self.assertEqual((Path(directory) / "report-v1.md").read_bytes(), REPORT)
             self.assertEqual((Path(directory) / "report-v2.md").read_bytes(), REVISED)
+        self.assertEqual(
+            download.call_args_list,
+            [
+                call(report_url(name), credential=self.credential)
+                for name in ("report-v1.md", "report-v2.md")
+            ],
+        )
         requests = [
             invocation.kwargs for invocation in client.responses.create.call_args_list
         ]
@@ -149,10 +163,12 @@ class ClientTests(unittest.TestCase):
         }
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch.object(demo.httpx, "get") as download,
+            patch.object(demo.BlobClient, "from_blob_url") as download,
         ):
             with self.assertRaisesRegex(RuntimeError, "failed-publication"):
-                demo.download_report(result, "report-v1.md", Path(directory))
+                demo.download_report(
+                    result, "report-v1.md", Path(directory), self.credential
+                )
             download.assert_not_called()
             self.assertEqual(list(Path(directory).iterdir()), [])
 
@@ -182,30 +198,61 @@ class ClientTests(unittest.TestCase):
             patch("builtins.print"),
             self.assertRaisesRegex(RuntimeError, "No download link"),
         ):
-            demo.run_demo(client, Path(directory), set())
+            demo.run_demo(client, Path(directory), set(), self.credential)
         self.assertEqual(len(requests), 1)
         self.assertNotIn("previous_response_id", requests[0])
 
     def test_download_mismatch_creates_no_file(self) -> None:
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch.object(
-                demo.httpx,
-                "get",
-                return_value=httpx.Response(
-                    200,
-                    content=b"truncated",
-                    request=httpx.Request(
-                        "GET", "https://reports.blob.core.windows.net"
-                    ),
-                ),
-            ),
+            patch.object(demo.BlobClient, "from_blob_url") as download,
         ):
+            blob = download.return_value.__enter__.return_value
+            blob.download_blob.return_value.readall.return_value = b"truncated"
             with self.assertRaisesRegex(RuntimeError, "digest"):
                 demo.download_report(
                     response("original", "report-v1.md"),
                     "report-v1.md",
                     Path(directory),
+                    self.credential,
+                )
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_signed_or_unexpected_url_is_rejected_before_download(self) -> None:
+        url = report_url("report-v1.md")
+        for invalid_url in (
+            f"{url}?sig=test",
+            f"{url}#report",
+            url.replace("reports.blob", "other.blob"),
+            url.replace("/reports/", "/other/"),
+            report_url("report-v2.md"),
+        ):
+            with (
+                self.subTest(url=invalid_url),
+                patch.object(demo.BlobClient, "from_blob_url") as download,
+                self.assertRaisesRegex(RuntimeError, "selected report and Storage"),
+            ):
+                demo.download_report(
+                    response("original", "report-v1.md", download_url=invalid_url),
+                    "report-v1.md",
+                    Path("unused"),
+                    self.credential,
+                )
+            download.assert_not_called()
+
+    def test_unauthorized_download_creates_no_file(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(demo.BlobClient, "from_blob_url") as download,
+        ):
+            blob = download.return_value.__enter__.return_value
+            blob.download_blob.side_effect = HttpResponseError("Forbidden")
+            with self.assertRaisesRegex(HttpResponseError, "Forbidden"):
+                demo.download_report(
+                    response("original", "report-v1.md"),
+                    "report-v1.md",
+                    Path(directory),
+                    self.credential,
                 )
             self.assertEqual(list(Path(directory).iterdir()), [])
 
@@ -220,7 +267,7 @@ class ClientTests(unittest.TestCase):
             patch("builtins.print"),
             self.assertRaisesRegex(RuntimeError, "hosted session"),
         ):
-            demo.run_demo(client, Path("unused"), sessions)
+            demo.run_demo(client, Path("unused"), sessions, self.credential)
         self.assertEqual(sessions, {"session-test", "different-session"})
 
 
