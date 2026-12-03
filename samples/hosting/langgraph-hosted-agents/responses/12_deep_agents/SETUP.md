@@ -234,8 +234,10 @@ Install this sample's requirements first; the runner skips these local checks
 when Deep Agents dependencies are missing. Deployed checks keep continuation
 and new-conversation isolation in the same compute session, then stop only the
 test sessions returned by those requests, including when a check fails.
-The runner compares saved file pages, final assistant text, SHA256 and downloaded
-Blob bytes for both versions, and checks that the original link is unchanged.
+The runner verifies complete saved file pages, SHA256, downloaded Blob bytes, and
+the exact download URLs in the assistant replies for both versions. It checks
+that the original link still downloads the original bytes. It does not require
+the model to reproduce the saved Markdown byte for byte in chat.
 It also checks that `/report-v1.md` remains intact after creating and editing
 `/report-v2.md`, including their chosen attachment filenames.
 It deletes only the export names observed in those test tool results. The runner's
