@@ -149,9 +149,11 @@ the host resolves the parent's conversation or root thread. Threads are scoped
 to the platform user when that identity is available. An in-memory saver keeps
 state within one process; a persistent saver is needed across restarts.
 
-Ordinary checkpointed continuation uses the saved conversation-chain checkpoint
-when available. Without one, LangGraph selects the latest checkpoint in the
-thread. Exact selection of an older response's checkpoint requires branching.
+With `conversation` or steering, ordinary checkpointed continuation uses the
+saved conversation-chain checkpoint. With only `previous_response_id`, it uses
+the checkpoint saved with the completed parent response. When no such checkpoint
+is available, or the parent is paused on an interrupt, LangGraph selects the
+latest checkpoint in the thread. Branching rejects those parents instead.
 
 ### Storage choices
 

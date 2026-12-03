@@ -73,6 +73,11 @@ checkpointer. Without the conversation checkpoint reference, the checkpointer
 may contain dangling work that advanced beyond the last committed Responses
 boundary, and a later turn would not know which checkpoint is authoritative.
 
+Without `conversation` or steering, `previous_response_id` requests skip this
+store, including E4 below. The next turn starts from the checkpoint reference
+saved with its completed parent response; see
+[Response branching](response_branching.md#fresh-request-flow).
+
 ### State Store client lifetime
 
 Each Responses handler owns a `StateStoreClientFactory` from config resolution
