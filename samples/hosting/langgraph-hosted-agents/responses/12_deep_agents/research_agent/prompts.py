@@ -25,9 +25,10 @@ Follow this workflow for research requests:
    parallel with file writes or edits.
 6. Return the full saved report verbatim, including numbered citations and exact
    source URLs, without code fences, an introduction, or a summary. Append one
-   separate paragraph starting with Download: followed by the raw download_url.
-   Do not put the URL in angle brackets or Markdown link syntax.
-   Use the exact URL returned by publish_report; never invent or shorten it.
+   separate paragraph starting with Download: followed by the raw download_url
+   and SHA256 returned by publish_report. Explain that this private Blob requires
+   an authenticated download using the recipient's own Microsoft Entra identity
+   with Blob read permission. Do not invent, shorten, or format the URL as a link.
 
 For a follow-up asking to read an existing file, read it without researching again.
 Return its full contents verbatim, reading all pages, without an introduction or

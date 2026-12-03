@@ -1558,16 +1558,20 @@ def _deep_agents_report_matches(
     return len(covered) == len(expected)
 
 
-def _deep_agents_answer_has_download(
-    response: dict[str, Any], download_url: str
-) -> bool:
-    messages = [
-        item for item in response.get("output", []) if item.get("type") == "message"
-    ]
-    if not messages:
-        return False
-    answer = "".join(part.get("text", "") for part in messages[-1].get("content", []))
-    return download_url in re.findall(r"https://[^\s<>()\[\]`]+", answer)
+def _deep_agents_answer(response: dict[str, Any]) -> str:
+    final_message = next(
+        (
+            item
+            for item in reversed(response.get("output", []))
+            if item.get("type") == "message" and item.get("role") == "assistant"
+        ),
+        {},
+    )
+    return "".join(
+        part.get("text", "")
+        for part in final_message.get("content", [])
+        if part.get("type") == "output_text"
+    ).strip()
 
 
 def _deep_agents_exports(
@@ -1646,9 +1650,18 @@ def _deep_agents_check_export(
         == hashlib.sha256(report.encode("utf-8")).hexdigest(),
         "export digest matches the complete saved report",
     )
+    answer = _deep_agents_answer(response)
     _assert(
-        _deep_agents_answer_has_download(response, download_url),
+        download_url in re.findall(r"https://[^\s<>()\[\]`]+", answer),
         "final assistant answer contains the exact download URL",
+    )
+    _assert(
+        exported["sha256"] in answer.lower(),
+        "final assistant answer contains the download digest",
+    )
+    _assert(
+        all(term in answer.lower() for term in ("entra", "blob", "read")),
+        "final assistant answer mentions Entra identity and Blob read access",
     )
     downloaded = _deep_agents_download(storage, download_url)
     _assert(
@@ -1938,6 +1951,7 @@ def _check_deep_agents(*, stream: bool) -> None:
             _deep_agents_report_matches(continued, report, "/report-v1.md"),
             "continued read_file returned the complete saved report",
         )
+        _assert(bool(_deep_agents_answer(continued)), "continuation shows a reply")
         _step("Revise and re-export the saved report without repeating research")
         revision_marker = f"revision-{uuid.uuid4().hex}"
         revision_section = (
@@ -2032,6 +2046,7 @@ def _check_deep_agents(*, stream: bool) -> None:
             and _deep_agents_report_matches(reread, revised, "/report-v2.md"),
             "read-back matches both complete saved report versions",
         )
+        _assert(bool(_deep_agents_answer(reread)), "read-back shows a reply")
         _assert(
             not {"task", "web_search", "write_file", "edit_file", "publish_report"}
             & set(_tool_call_names(reread)),
