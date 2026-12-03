@@ -31,7 +31,7 @@ from azure.ai.agentserver.responses.models import (
     MessageContentInputTextContent,
     ResponseObject,
 )
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command, Interrupt
 from starlette.testclient import TestClient
@@ -2905,3 +2905,255 @@ async def test_conversation_management_debug_log_has_counts(
     assert "history_messages=1" in caplog.text
     assert "current_items=1" in caplog.text
     assert "current_messages=1" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("request_conversation", "context_conversation", "expected_conversation"),
+    [
+        ("conv-request", None, "conv-request"),
+        ({"id": "conv-obj"}, None, "conv-obj"),
+        (None, "conv-context", "conv-context"),
+        ("conv-request", "conv-context", "conv-request"),
+    ],
+)
+@pytest.mark.parametrize("checkpointed", [True, False])
+async def test_build_runnable_config_sets_unscoped_conversation_id_metadata(
+    request_conversation: str | dict[str, str] | None,
+    context_conversation: str | None,
+    expected_conversation: str,
+    checkpointed: bool,
+) -> None:
+    graph = make_checkpointed_echo_graph() if checkpointed else make_echo_graph()
+    server = ResponsesHostServer(graph)
+    request = (
+        _request(conversation=request_conversation)
+        if request_conversation is not None
+        else _request()
+    )
+    config = await server.build_runnable_config(
+        request,
+        _context(
+            response_id="resp-1",
+            conversation_id=context_conversation,
+            user_id_key="user-a",
+        ),
+    )
+
+    assert config["configurable"]["thread_id"] == _scope_thread_id(
+        expected_conversation, _context(user_id_key="user-a")
+    )
+    assert config["metadata"]["gen_ai.conversation.id"] == expected_conversation
+
+
+@pytest.mark.parametrize("checkpointed", [True, False])
+async def test_build_runnable_config_omits_conversation_id_without_conversation(
+    checkpointed: bool,
+) -> None:
+    graph = make_checkpointed_echo_graph() if checkpointed else make_echo_graph()
+    server = ResponsesHostServer(graph)
+    fresh_config = await server.build_runnable_config(
+        _request(),
+        _context(response_id="caresp_1", conversation_id=None, user_id_key="user-a"),
+    )
+    assert fresh_config["configurable"]["thread_id"] == _scope_thread_id(
+        "caresp_1", _context(user_id_key="user-a")
+    )
+    assert fresh_config["metadata"]["gen_ai.conversation.id"] is None
+
+    chain_config = await server.build_runnable_config(
+        _request(previous_response_id="caresp_1"),
+        _context(response_id="caresp_2", conversation_id=None, user_id_key="user-a"),
+    )
+    assert chain_config["metadata"]["gen_ai.conversation.id"] is None
+
+
+async def test_previous_response_chain_omits_conversation_metadata() -> None:
+    class _Provider:
+        async def get_response(
+            self, response_id: str, context: object = None
+        ) -> dict[str, object]:
+            del context
+            assert response_id == "resp-parent"
+            return {
+                "id": "resp-parent",
+                "conversation": {"id": "conv-ancestor"},
+            }
+
+    server = ResponsesHostServer(make_checkpointed_echo_graph())
+    config = await server.build_runnable_config(
+        _request(previous_response_id="resp-parent"),
+        _context(
+            response_id="resp-child",
+            conversation_id=None,
+            provider=_Provider(),
+            user_id_key="user-a",
+        ),
+    )
+
+    assert config["configurable"]["thread_id"] == _scope_thread_id(
+        "conv-ancestor", _context(user_id_key="user-a")
+    )
+    assert config["metadata"]["gen_ai.conversation.id"] is None
+
+
+async def test_response_branch_config_omits_conversation_id_metadata() -> None:
+    parent_response: dict[str, object] = {
+        "id": "resp-parent",
+        "conversation": {"id": "conv-branch"},
+        "metadata": {
+            "_internal_metadata": {
+                METADATA_LANGGRAPH_THREAD_ID: "user-hash:thread-parent",
+                METADATA_LANGGRAPH_CHECKPOINT_ID: "cp-parent",
+            }
+        },
+    }
+
+    class _Provider:
+        async def get_response(
+            self, response_id: str, context: object = None
+        ) -> dict[str, object]:
+            del context
+            assert response_id == "resp-parent"
+            return parent_response
+
+    server = ResponsesHostServer(
+        make_checkpointed_echo_graph(),
+        enable_response_branching=True,
+    )
+    config = await server.build_runnable_config(
+        _request(previous_response_id="resp-parent"),
+        _context(
+            response_id="resp-branch",
+            conversation_id=None,
+            provider=_Provider(),
+        ),
+    )
+
+    assert config["configurable"]["thread_id"] == "user-hash:thread-parent"
+    assert config["configurable"]["checkpoint_id"] == "cp-parent"
+    assert config["metadata"]["gen_ai.conversation.id"] is None
+
+
+@pytest.mark.parametrize(
+    ("context_conversation", "expected_conversation"),
+    [
+        (None, None),
+        ("conv-recovered", "conv-recovered"),
+    ],
+)
+async def test_response_branch_recovery_config_sets_conversation_id_metadata(
+    context_conversation: str | None,
+    expected_conversation: str | None,
+) -> None:
+    server = ResponsesHostServer(
+        make_checkpointed_echo_graph(),
+        enable_response_branching=True,
+    )
+    context = _context(
+        response_id="resp-branch",
+        conversation_id=context_conversation,
+    )
+    context.is_recovery = True
+    context.persisted_response = _response_object(
+        "resp-branch",
+        internal_metadata={
+            METADATA_LANGGRAPH_THREAD_ID: "user-hash:thread-recovered",
+            METADATA_LANGGRAPH_CHECKPOINT_ID: "cp-recovered",
+        },
+    )
+    config = await server.build_runnable_config(
+        _request(previous_response_id="resp-parent"),
+        context,
+    )
+
+    assert config["configurable"]["thread_id"] == "user-hash:thread-recovered"
+    assert config["configurable"]["checkpoint_id"] == "cp-recovered"
+    assert config["metadata"]["gen_ai.conversation.id"] == expected_conversation
+
+
+async def test_responses_host_tracer_end_to_end_conversation_id() -> None:
+    pytest.importorskip("opentelemetry.sdk.trace")
+    pytest.importorskip("azure.monitor.opentelemetry")
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from langchain_azure_ai.callbacks.tracers.inference_tracing import (
+        Attrs,
+        AzureAIOpenTelemetryTracer,
+    )
+
+    class _CustomConversationServer(ResponsesHostServer):
+        async def build_runnable_config(
+            self,
+            request: Any,
+            context: Any,
+        ) -> Any:
+            config = await super().build_runnable_config(request, context)
+            config["metadata"][Attrs.CONVERSATION_ID] = "custom-override-conv"
+            return config
+
+    async def _trace_request(
+        server: ResponsesHostServer,
+        request: Any,
+        context: Any,
+    ) -> list[Any]:
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        tracer = AzureAIOpenTelemetryTracer(enable_content_recording=False)
+        tracer._tracer = provider.get_tracer("test")
+
+        config = await server.build_runnable_config(request, context)
+        # Simulate ResponsesHostServer wrapping the returned config before astream.
+        config = (
+            HostingRunnableConfig(config)
+            .with_cancellation_signal(asyncio.Event())
+            .runnable_config
+        )
+        await server.graph.ainvoke(
+            {"messages": [HumanMessage(content="hello")]},
+            config={**config, "callbacks": [tracer]},
+        )
+        return list(exporter.get_finished_spans())
+
+    server = ResponsesHostServer(make_checkpointed_echo_graph())
+    spans_without_conv = await _trace_request(
+        server,
+        _request(),
+        _context(response_id="caresp_1", conversation_id=None, user_id_key="user-a"),
+    )
+    assert spans_without_conv
+    assert all(
+        Attrs.CONVERSATION_ID not in (span.attributes or {})
+        for span in spans_without_conv
+    )
+
+    spans_with_conv = await _trace_request(
+        server,
+        _request(conversation="conv-real"),
+        _context(
+            response_id="caresp_2",
+            conversation_id="conv-real",
+            user_id_key="user-a",
+        ),
+    )
+    assert spans_with_conv
+    assert all(
+        (span.attributes or {}).get(Attrs.CONVERSATION_ID) == "conv-real"
+        for span in spans_with_conv
+    )
+
+    custom_server = _CustomConversationServer(make_checkpointed_echo_graph())
+    spans_custom = await _trace_request(
+        custom_server,
+        _request(),
+        _context(response_id="caresp_3", conversation_id=None, user_id_key="user-a"),
+    )
+    assert spans_custom
+    assert all(
+        (span.attributes or {}).get(Attrs.CONVERSATION_ID) == "custom-override-conv"
+        for span in spans_custom
+    )
