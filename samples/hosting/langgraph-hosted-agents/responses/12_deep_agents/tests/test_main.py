@@ -43,7 +43,6 @@ class MainLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self,
         failure: str | None,
         *,
-        tracing_disabled: bool = False,
         content_setting: str | None = None,
     ) -> None:
         credential = MagicMock(spec=DefaultAzureCredential)
@@ -93,6 +92,7 @@ class MainLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         async def run_host(**options: Any) -> None:
             self.assertEqual(options, {})
+            self.assertEqual(os.environ[content_variable], content_setting or "true")
             self.assertFalse(models[0].root_client.is_closed())
             self.assertFalse(models[0].root_async_client.is_closed())
             credential.__exit__.assert_not_called()
@@ -102,12 +102,9 @@ class MainLifecycleTests(unittest.IsolatedAsyncioTestCase):
             if failure == "run":
                 raise RuntimeError("run failed")
 
-        tracing = MagicMock()
         graph = MagicMock()
         export_tool = MagicMock()
         host = MagicMock(return_value=MagicMock(run_async=run_host))
-        if failure == "tracing":
-            tracing.side_effect = RuntimeError("tracing failed")
         if failure == "endpoint":
             project.get_openai_client.side_effect = RuntimeError("endpoint failed")
         if failure == "checkpoint":
@@ -132,24 +129,18 @@ class MainLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     os.environ,
                     {
                         "FOUNDRY_PROJECT_ENDPOINT": "https://example.invalid/project",
-                        "OTEL_SDK_DISABLED": "true" if tracing_disabled else "false",
                         "PORT": "8088",
                     },
                 )
             )
-            content_variables = (
-                "AZURE_TRACING_GEN_AI_CONTENT_RECORDING_ENABLED",
-                "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT",
-            )
-            for name in content_variables:
-                if content_setting is None:
-                    os.environ.pop(name, None)
-                else:
-                    os.environ[name] = content_setting
+            content_variable = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
+            if content_setting is None:
+                os.environ.pop(content_variable, None)
+            else:
+                os.environ[content_variable] = content_setting
             for name, value in {
                 "load_dotenv": MagicMock(),
                 "DefaultAzureCredential": MagicMock(return_value=credential),
-                "enable_auto_tracing": tracing,
                 "AzureAIOpenAIApiChatModel": create_model,
                 "load_tools": load_tools,
                 "FoundryCheckpointSaver": MagicMock(return_value=saver),
@@ -175,21 +166,12 @@ class MainLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(model.output_version, "responses/v1")
                     self.assertTrue(endpoint.is_closed())
                 if failure not in {
-                    "tracing",
                     "endpoint",
                     "model",
                     "tools",
                     "checkpoint",
                 }:
                     saver.__aexit__.assert_awaited_once()
-                if tracing_disabled:
-                    tracing.assert_not_called()
-                else:
-                    tracing.assert_called_once_with(
-                        credential=credential, auto_configure_azure_monitor=True
-                    )
-                for name in content_variables:
-                    self.assertEqual(os.environ.get(name), content_setting)
             finally:
                 endpoint.close()
                 for model in models:
@@ -201,7 +183,6 @@ class MainLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_startup_and_host_failures_close_owned_resources(self) -> None:
         for failure in (
-            "tracing",
             "endpoint",
             "model",
             "tools",
@@ -218,10 +199,7 @@ class MainLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_host_cancellation_closes_owned_resources(self) -> None:
         await self.exercise("cancel")
 
-    async def test_disabled_tracing_does_not_change_resource_ownership(self) -> None:
-        await self.exercise(None, tracing_disabled=True)
-
-    async def test_content_opt_out_keeps_tracing_configured(self) -> None:
+    async def test_content_opt_out_passes_to_host(self) -> None:
         await self.exercise(None, content_setting="false")
 
 
