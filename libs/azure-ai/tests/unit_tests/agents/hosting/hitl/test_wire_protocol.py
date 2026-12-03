@@ -487,6 +487,24 @@ class TestThreadScoping:
             assert not sentinels(completed.json()), completed.text
 
     @REAL_INTERRUPT_ASYNC_XFAIL
+    def test_repeated_resume_does_not_rerun_a_consumed_pause(self) -> None:
+        """Resending an answer with the same paused parent cannot answer it twice."""
+        host = ResponsesHostServer(build_simple_interrupt_graph())
+        with client_for(host) as client:
+            paused = client.post("/responses", json={"input": "hi"}).json()
+            resume = {
+                "previous_response_id": paused["id"],
+                "input": [resume_item(sentinels(paused)[0]["call_id"], "Ada")],
+            }
+            completed = client.post("/responses", json=resume).json()
+            repeated = client.post("/responses", json=resume).json()
+
+        assert "ok:Ada" in assistant_text(completed), completed
+        assert not sentinels(completed), completed
+        assert repeated["status"] == "completed", repeated
+        assert "ok:Ada" not in assistant_text(repeated), repeated
+
+    @REAL_INTERRUPT_ASYNC_XFAIL
     def test_does_not_resume_a_pause_from_another_conversation(self) -> None:
         """An interrupt id is only meaningful on the thread that produced it.
 

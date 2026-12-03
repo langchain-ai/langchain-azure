@@ -1883,6 +1883,7 @@ async def test_custom_conversation_chain_store() -> None:
     store = CustomStore()
     server = ResponsesHostServer(
         make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(steerable_conversations=True),
         conversation_chain_store=store,
     )
 
@@ -1917,7 +1918,10 @@ async def test_recovery_replays_input_without_current_response_checkpoint(
         thread_id="resp-root",
         checkpoint_id="checkpoint-parent",
     )
-    server = ResponsesHostServer(make_checkpointed_echo_graph())
+    server = ResponsesHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(steerable_conversations=True),
+    )
     context = _context(
         conversation_id=None,
         conversation_chain_id="chain-1",
@@ -2059,7 +2063,11 @@ async def test_detect_rejection_override_remains_the_extension_point() -> None:
     }
 
 
-@pytest.mark.parametrize("enable_response_branching", [False, True])
+@pytest.mark.parametrize(
+    ("enable_response_branching", "steerable_conversations"),
+    [(False, False), (True, False), (False, True)],
+    ids=["ordinary", "branching", "steering"],
+)
 @pytest.mark.parametrize(
     "input_items",
     [
@@ -2084,10 +2092,14 @@ async def test_recovery_resumes_from_current_response_checkpoint(
     monkeypatch: pytest.MonkeyPatch,
     input_items: list[object],
     enable_response_branching: bool,
+    steerable_conversations: bool,
 ) -> None:
     server = ResponsesHostServer(
         make_checkpointed_echo_graph(),
-        options=ResponsesServerOptions(resilient_background=True),
+        options=ResponsesServerOptions(
+            resilient_background=True,
+            steerable_conversations=steerable_conversations,
+        ),
         enable_response_branching=enable_response_branching,
     )
     chain_set = AsyncMock()
@@ -2114,7 +2126,7 @@ async def test_recovery_resumes_from_current_response_checkpoint(
     assert config["configurable"]["thread_id"] == "resp-root"
     assert config["configurable"]["checkpoint_id"] == "checkpoint-current"
     context.get_input_items.assert_not_awaited()
-    if enable_response_branching:
+    if not steerable_conversations:
         chain_set.assert_not_awaited()
     else:
         chain_set.assert_awaited_once_with(
@@ -2605,7 +2617,10 @@ async def test_previous_response_uses_conversation_state_store(
         thread_id="resp-1",
         checkpoint_id="checkpoint-2",
     )
-    server = ResponsesHostServer(make_checkpointed_echo_graph())
+    server = ResponsesHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(steerable_conversations=True),
+    )
     context = _context(
         conversation_id=None,
         conversation_chain_id="chain-1",
@@ -2856,35 +2871,173 @@ async def test_conversation_state_store_supports_linear_response_chain(
     )
 
 
-def test_previous_response_chain_restarts_from_last_completed_turn() -> None:
+def _make_transcript_server(**kwargs: Any) -> ResponsesHostServer:
     from langgraph.checkpoint.memory import InMemorySaver
     from langgraph.graph import END, START, MessagesState, StateGraph
 
     async def reply(state: MessagesState) -> dict[str, Any]:
         if state["messages"][-1].content == "fail":
             raise RuntimeError("boom")
-        text = "|".join(str(message.content) for message in state["messages"])
+        text = "|".join(
+            str(message.content)
+            for message in state["messages"]
+            if message.type == "human"
+        )
         return {"messages": [AIMessage(content=text)]}
 
     builder = StateGraph(MessagesState)
     builder.add_node("reply", reply)
     builder.add_edge(START, "reply")
     builder.add_edge("reply", END)
-    server = ResponsesHostServer(builder.compile(checkpointer=InMemorySaver()))
+    return ResponsesHostServer(builder.compile(checkpointer=InMemorySaver()), **kwargs)
+
+
+def _post_turn(
+    client: TestClient, text: str, previous: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    body = {"input": text}
+    if previous is not None:
+        body["previous_response_id"] = previous["id"]
+    response = client.post("/responses", json=body)
+    assert response.status_code == 200, response.text
+    return cast(dict[str, Any], response.json())
+
+
+def _turn_text(response: dict[str, Any]) -> str:
+    assert response["status"] == "completed", response
+    return cast(str, response["output"][0]["content"][0]["text"])
+
+
+def test_previous_response_continues_from_parent_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = _make_transcript_server()
     with _client(server) as client:
-        first = client.post("/responses", json={"input": "first"}).json()
-        failed = client.post(
-            "/responses",
-            json={"input": "fail", "previous_response_id": first["id"]},
-        ).json()
-        retry = client.post(
-            "/responses",
-            json={"input": "retry", "previous_response_id": first["id"]},
-        ).json()
+        first = _post_turn(client, "first")
+        chain_get = AsyncMock(return_value=None)
+        chain_set = AsyncMock()
+        monkeypatch.setattr(server._conversation_chain_store, "get", chain_get)
+        monkeypatch.setattr(server._conversation_chain_store, "set", chain_set)
+
+        failed = _post_turn(client, "fail", first)
+        retry = _post_turn(client, "retry", first)
+        child = _post_turn(client, "child", retry)
+        sibling = _post_turn(client, "sibling", first)
 
     assert failed["status"] == "failed"
-    assert retry["status"] == "completed", retry
-    assert retry["output"][0]["content"][0]["text"] == "first|first|retry"
+    assert _turn_text(retry) == "first|retry"
+    assert _turn_text(child) == "first|retry|child"
+    assert _turn_text(sibling) == "first|sibling"
+    chain_get.assert_not_awaited()
+    chain_set.assert_not_awaited()
+
+
+def test_previous_response_continues_chain_saved_by_earlier_release(
+    foundry_state_stores: dict[str, dict[str, Any]],
+) -> None:
+    server = _make_transcript_server()
+    with _client(server) as client:
+        first = _post_turn(client, "first")
+        root_store = _state_store_name(first["id"])
+        root_reference = dict(foundry_state_stores[root_store])
+        second = _post_turn(client, "second", first)
+        # Earlier releases saved each turn under its own response ID, so the root
+        # entry still names the first turn.
+        foundry_state_stores[root_store] = root_reference
+        third = _post_turn(client, "third", second)
+
+    assert _turn_text(third) == "first|second|third"
+
+
+def test_failed_parent_falls_back_to_thread() -> None:
+    server = _make_transcript_server()
+    with _client(server) as client:
+        first = _post_turn(client, "first")
+        failed = _post_turn(client, "fail", first)
+        child = _post_turn(client, "child", failed)
+
+    assert _turn_text(child) == "first|fail|child"
+
+
+@pytest.mark.parametrize(
+    ("status", "thread_id", "checkpoint_id", "pinned"),
+    [
+        ("completed", "resp-root", "checkpoint-parent", True),
+        ("completed", "resp-root", None, False),
+        ("completed", "resp-other", "checkpoint-parent", False),
+        ("failed", "resp-root", "checkpoint-parent", False),
+        ("cancelled", "resp-root", "checkpoint-parent", False),
+        ("in_progress", "resp-root", "checkpoint-parent", False),
+    ],
+)
+@pytest.mark.parametrize("as_json", [False, True])
+async def test_previous_response_pins_only_usable_parent_checkpoint(
+    status: str,
+    thread_id: str,
+    checkpoint_id: str | None,
+    pinned: bool,
+    as_json: bool,
+) -> None:
+    metadata: dict[str, object] = {
+        METADATA_LANGGRAPH_ROOT_RESPONSE_ID: "resp-root",
+        METADATA_LANGGRAPH_THREAD_ID: thread_id,
+    }
+    if checkpoint_id is not None:
+        metadata[METADATA_LANGGRAPH_CHECKPOINT_ID] = checkpoint_id
+    parent = _response_object(
+        "resp-parent",
+        previous_response_id="resp-root",
+        internal_metadata=json.dumps(metadata) if as_json else metadata,
+    )
+    parent["status"] = cast(Any, status)
+    provider = SimpleNamespace(get_response=AsyncMock(return_value=parent))
+    server = ResponsesHostServer(make_checkpointed_echo_graph())
+
+    config = await server.build_runnable_config(
+        _request(previous_response_id="resp-parent"),
+        _context(conversation_id=None, provider=provider),
+    )
+
+    assert config["configurable"]["thread_id"] == "resp-root"
+    assert config["configurable"].get("checkpoint_id") == (
+        checkpoint_id if pinned else None
+    )
+    assert HostingRunnableConfig(config).root_response_id == "resp-root"
+    provider.get_response.assert_awaited_once()
+
+
+async def test_previous_response_never_pins_another_users_checkpoint() -> None:
+    server = ResponsesHostServer(make_checkpointed_echo_graph())
+    owner = await server.build_runnable_config(
+        _request(),
+        _context(response_id="resp-root", conversation_id=None, user_id_key="user-a"),
+    )
+    parent = _response_object(
+        "resp-root",
+        internal_metadata={
+            METADATA_LANGGRAPH_ROOT_RESPONSE_ID: "resp-root",
+            METADATA_LANGGRAPH_THREAD_ID: owner["configurable"]["thread_id"],
+            METADATA_LANGGRAPH_CHECKPOINT_ID: "checkpoint-a",
+        },
+    )
+    parent["status"] = "completed"
+    provider = SimpleNamespace(get_response=AsyncMock(return_value=parent))
+    request = _request(previous_response_id="resp-root")
+
+    configs = {
+        user: await server.build_runnable_config(
+            request,
+            _context(conversation_id=None, provider=provider, user_id_key=user),
+        )
+        for user in ("user-a", "user-b")
+    }
+
+    assert configs["user-a"]["configurable"]["checkpoint_id"] == "checkpoint-a"
+    assert "checkpoint_id" not in configs["user-b"]["configurable"]
+    assert (
+        configs["user-b"]["configurable"]["thread_id"]
+        != owner["configurable"]["thread_id"]
+    )
 
 
 async def test_previous_response_id_thread_is_scoped_by_user() -> None:

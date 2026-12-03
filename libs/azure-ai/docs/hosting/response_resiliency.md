@@ -64,9 +64,6 @@ to the `ResponsesHostServer` constructor parameters `store` and
 The normal conversation-chain pattern is a lookup by conversation namespace and
 string key. `get(conversation_chain_id, key)` returns a dictionary or `None`;
 `set(conversation_chain_id, key, data)` atomically replaces the dictionary.
-Without `conversation` or steering, Agent Server uses each response's own ID as
-`conversation_chain_id`, so the host keys a `previous_response_id` chain by its
-root thread ID instead.
 The backend owns serialization. The hosting code defines the
 `langgraph_checkpoint` dictionary and converts it to and from `CheckpointRef` at
 the host boundary.
@@ -75,6 +72,11 @@ Conversation chain storage does not replace the response store or LangGraph
 checkpointer. Without the conversation checkpoint reference, the checkpointer
 may contain dangling work that advanced beyond the last committed Responses
 boundary, and a later turn would not know which checkpoint is authoritative.
+
+Without `conversation` or steering, `previous_response_id` requests skip this
+store, including E4 below. The next turn starts from the checkpoint reference
+saved with its completed parent response; see
+[Response branching](response_branching.md#fresh-request-flow).
 
 ### State Store client lifetime
 
