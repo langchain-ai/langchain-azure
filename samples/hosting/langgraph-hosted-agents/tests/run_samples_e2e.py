@@ -1652,7 +1652,11 @@ def _deep_agents_check_export(
     )
     answer = _deep_agents_answer(response)
     _assert(
-        download_url in re.findall(r"https://[^\s<>()\[\]`]+", answer),
+        download_url
+        in [
+            token.rstrip(".,;:")
+            for token in re.findall(r"https://[^\s<>()\[\]`]+", answer)
+        ],
         "final assistant answer contains the exact download URL",
     )
     _assert(

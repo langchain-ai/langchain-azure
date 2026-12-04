@@ -257,12 +257,23 @@ remove this manually created report account.
 
 ## Privacy and tracing
 
-Both `AZURE_TRACING_GEN_AI_CONTENT_RECORDING_ENABLED` and
-`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` default to `false` before
-host construction. Startup uses the default Azure Monitor tracing path. See the
-[observability sample](../07_observability/README.md) for other exporters.
-Opting in can export prompts, search queries, tool results, report text and Blob
-URLs. Telemetry redaction does not disable search or checkpoint persistence.
+`ResponsesHostServer` owns instrumentation and export. The sample does not
+register a second LangChain tracer. Connect Application Insights to your Foundry
+project to view hosted traces; for local Azure Monitor export, set
+`APPLICATIONINSIGHTS_CONNECTION_STRING` (or `OTEL_EXPORTER_OTLP_ENDPOINT` for
+OTLP). Host traces capture user input, model output, and tool arguments and
+results by default, while INFO logs do not include report contents. For
+sensitive production workloads, decide whether to disable content capture based
+on the sensitivity of prompts, search queries, reports, and tool data. Set the
+variable below in the local `.env`, or set it to `'false'` under the service's
+`env` in `azure.yaml` before deployment:
+
+```dotenv
+OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=false
+```
+
+This keeps spans without capturing application content; it does not disable
+Foundry platform telemetry, search, or checkpoint persistence.
 
 ## Downloads and named working versions
 

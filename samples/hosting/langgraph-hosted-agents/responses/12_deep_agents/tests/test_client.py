@@ -112,6 +112,10 @@ class ClientTests(unittest.TestCase):
                 for name in ("report-v1.md", "report-v2.md")
             ],
         )
+        self.assertEqual(
+            blob.download_blob.call_args_list,
+            [call(timeout=30), call(timeout=30)],
+        )
         requests = [
             invocation.kwargs for invocation in client.responses.create.call_args_list
         ]
@@ -269,6 +273,84 @@ class ClientTests(unittest.TestCase):
         ):
             demo.run_demo(client, Path("unused"), sessions, self.credential)
         self.assertEqual(sessions, {"session-test", "different-session"})
+
+    def test_e2e_check_export_strips_trailing_punctuation_from_answer_urls(
+        self,
+    ) -> None:
+        e2e_path = SAMPLE_DIR.parents[1] / "tests" / "run_samples_e2e.py"
+        spec = importlib.util.spec_from_file_location("run_samples_e2e", e2e_path)
+        assert spec is not None and spec.loader is not None
+        e2e = importlib.util.module_from_spec(spec)
+        with patch("dotenv.load_dotenv"):
+            sys.modules[spec.name] = e2e
+            spec.loader.exec_module(e2e)
+
+        report_text = REPORT.decode("utf-8")
+        digest = hashlib.sha256(REPORT).hexdigest()
+        url = report_url("report-v1.md")
+        storage = MagicMock()
+        downloaded = storage.get_blob_client.return_value.download_blob.return_value
+        downloaded.properties.content_settings.content_disposition = (
+            'attachment; filename="report-v1.md"'
+        )
+        downloaded.readall.return_value = REPORT
+
+        def make_payload(rendered_url: str) -> dict[str, Any]:
+            return {
+                "output": [
+                    {
+                        "type": "function_call",
+                        "call_id": "call-publish",
+                        "name": "publish_report",
+                    },
+                    {
+                        "type": "function_call_output",
+                        "call_id": "call-publish",
+                        "output": json.dumps(
+                            {
+                                "download_url": url,
+                                "file_path": "/report-v1.md",
+                                "sha256": digest,
+                            }
+                        ),
+                    },
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": (
+                                    f"Published to {rendered_url} (SHA256 {digest}). "
+                                    "Use Entra identity with Storage Blob read access."
+                                ),
+                            }
+                        ],
+                    },
+                ]
+            }
+
+        with patch("builtins.print"):
+            for suffix in (".", ",", ";", ":"):
+                with self.subTest(suffix=suffix):
+                    blob_names: set[str] = set()
+                    checked = e2e._deep_agents_check_export(
+                        make_payload(f"{url}{suffix}"),
+                        report_text,
+                        blob_names,
+                        storage,
+                        "report-v1.md",
+                    )
+                    self.assertEqual(checked, url)
+
+            with self.assertRaisesRegex(AssertionError, "exact download URL"):
+                e2e._deep_agents_check_export(
+                    make_payload(f"{url}?sig=test."),
+                    report_text,
+                    set(),
+                    storage,
+                    "report-v1.md",
+                )
 
 
 if __name__ == "__main__":

@@ -87,7 +87,7 @@ def download_report(
     with BlobClient.from_blob_url(
         published["download_url"], credential=credential
     ) as blob:
-        content = blob.download_blob().readall()
+        content = blob.download_blob(timeout=30).readall()
     if hashlib.sha256(content).hexdigest() != published.get("sha256"):
         raise RuntimeError("Downloaded report does not match the publication digest.")
     directory.mkdir(parents=True, exist_ok=True)

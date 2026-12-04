@@ -66,8 +66,8 @@ and response ID, exits without claiming a download, and leaves the saved working
 report available for a later turn.
 
 Download links are unsigned. The client uses its own Microsoft Entra identity
-with Storage Blob Data Reader (or Contributor) on the report container. Both
-telemetry content flags default to `false`; see [privacy and tracing](SETUP.md#privacy-and-tracing).
+with Storage Blob Data Reader (or Contributor) on the report container. The host
+captures trace content by default; see [privacy and tracing](SETUP.md#privacy-and-tracing).
 Search still sends queries to the search service, and checkpoints retain content.
 
 ## Validation
