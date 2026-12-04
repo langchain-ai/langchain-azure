@@ -233,7 +233,7 @@ SDK unit tests and release checks. Changes under `libs/<sdk>/docs/`, top-level
 `docs/`, or `samples/` trigger the corresponding checks. SDK changes also check
 that SDK's docs and all samples; changes to shared CI infrastructure check all
 docs and samples. Deleted directories are omitted from the test matrix. These
-checks run on Python 3.14 only. SDK CI tests all seven SDKs on Python 3.11,
+checks run on Python 3.14 and 3.15. SDK CI tests all seven SDKs on Python 3.11,
 3.14, and 3.15.
 
 The workflow runs registered offline smoke tests under

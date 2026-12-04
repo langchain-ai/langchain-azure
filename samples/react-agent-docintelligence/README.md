@@ -27,7 +27,7 @@ A lightweight **bridging node** (`prepare_analysis`) converts the parser's outpu
 
 ## Prerequisites
 
-- Python 3.11 through 3.14
+- Python 3.11 through 3.15
 - Azure subscription with access to:
   - Microsoft Foundry project
   - Azure OpenAI Service (with GPT-4 deployment)

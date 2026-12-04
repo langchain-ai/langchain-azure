@@ -92,7 +92,7 @@ jobs:
     uses: ./.github/workflows/_test_docs_samples.yml
     with:
       uv-version: ${{ needs.build.outputs.uv-version }}
-      python-versions: '["3.14"]'
+      python-versions: '["3.14", "3.15"]'
       working-directory: ${{ matrix.working-directory }}
 
   ci_success:
