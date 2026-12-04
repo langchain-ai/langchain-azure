@@ -11,27 +11,31 @@ from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import httpx
 from azure.ai.projects import AIProjectClient
+from azure.core.credentials import TokenCredential
 from azure.core.exceptions import AzureError
 from azure.identity import DefaultAzureCredential
+from azure.storage.blob import BlobClient
 from dotenv import load_dotenv
 from openai import OpenAI, omit
 from openai.types.responses import Response
 
 
-def download_report(response: Response, report_name: str, directory: Path) -> None:
+def download_report(
+    response: Response, report_name: str, directory: Path, credential: TokenCredential
+) -> None:
     """Download a successful named publication and verify its digest.
 
     Args:
         response: Completed response containing publish_report tool output.
         report_name: Name selected for this demo turn.
         directory: Local destination for the downloaded Markdown file.
+        credential: The download recipient's Microsoft Entra credential.
 
     Raises:
         RuntimeError: Publication is missing, targets another location, or fails
             digest verification. A handled tool failure never creates a file.
-        httpx.HTTPError: Download request fails.
+        AzureError: The authenticated download fails.
     """
     items = response.model_dump()["output"]
     call_ids = {
@@ -67,6 +71,10 @@ def download_report(response: Response, report_name: str, directory: Path) -> No
         published.get("file_path") != f"/{report_name}"
         or url.scheme != "https"
         or url.netloc != account.netloc
+        or not url.hostname
+        or url.username is not None
+        or url.query
+        or url.fragment
         or re.fullmatch(
             rf"/{re.escape(container)}/[0-9a-f]{{32}}/{re.escape(report_name)}",
             url.path,
@@ -76,23 +84,28 @@ def download_report(response: Response, report_name: str, directory: Path) -> No
         raise RuntimeError(
             "Publication does not match the selected report and Storage."
         )
-    downloaded = httpx.get(published["download_url"], timeout=30)
-    downloaded.raise_for_status()
-    if hashlib.sha256(downloaded.content).hexdigest() != published.get("sha256"):
+    with BlobClient.from_blob_url(
+        published["download_url"], credential=credential
+    ) as blob:
+        content = blob.download_blob(timeout=30).readall()
+    if hashlib.sha256(content).hexdigest() != published.get("sha256"):
         raise RuntimeError("Downloaded report does not match the publication digest.")
     directory.mkdir(parents=True, exist_ok=True)
     destination = directory / report_name
-    destination.write_bytes(downloaded.content)
+    destination.write_bytes(content)
     print(f"Downloaded {destination}")
 
 
-def run_demo(client: OpenAI, directory: Path, sessions: set[str]) -> None:
+def run_demo(
+    client: OpenAI, directory: Path, sessions: set[str], credential: TokenCredential
+) -> None:
     """Generate, read and revise named reports using the latest response ID.
 
     Args:
         client: Caller-owned local or Foundry agent OpenAI client.
         directory: Destination for report-v1.md and report-v2.md.
         sessions: Updated with returned hosted session IDs for caller cleanup.
+        credential: The download recipient's Microsoft Entra credential.
 
     Raises:
         RuntimeError: A turn fails, the hosted session changes, or publishing fails.
@@ -126,7 +139,7 @@ def run_demo(client: OpenAI, directory: Path, sessions: set[str]) -> None:
         "Research how LangGraph checkpoints support multi-turn agents. Cite primary "
         "sources, save the report as report-v1.md, and give me a download link."
     )
-    download_report(original, "report-v1.md", directory)
+    download_report(original, "report-v1.md", directory, credential)
     ask(
         "Show me the full saved report-v1.md exactly as it is, without new research "
         "or another download link."
@@ -137,7 +150,7 @@ def run_demo(client: OpenAI, directory: Path, sessions: set[str]) -> None:
         "citations, save it as report-v2.md without changing report-v1.md, and "
         "give me a download link."
     )
-    download_report(revised, "report-v2.md", directory)
+    download_report(revised, "report-v2.md", directory, credential)
     ask(
         "Show me the full saved report-v2.md exactly as it is, without new research, "
         "changes or another download link."
@@ -156,9 +169,9 @@ def main() -> None:
     args = parser.parse_args()
     sessions: set[str] = set()
     with ExitStack() as resources:
+        credential = resources.enter_context(DefaultAzureCredential())
         client: OpenAI
         if args.agent_name:
-            credential = resources.enter_context(DefaultAzureCredential())
             project = resources.enter_context(
                 AIProjectClient(
                     endpoint=os.environ["FOUNDRY_PROJECT_ENDPOINT"],
@@ -177,7 +190,7 @@ def main() -> None:
                 )
             )
         try:
-            run_demo(client, args.output_dir, sessions)
+            run_demo(client, args.output_dir, sessions, credential)
         finally:
             if args.agent_name:
                 failures = []

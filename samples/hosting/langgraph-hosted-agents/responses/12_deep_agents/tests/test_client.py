@@ -11,9 +11,10 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import httpx
+from azure.core.exceptions import HttpResponseError
 from openai import OpenAI, omit
 from openai.types.responses import Response
 
@@ -31,7 +32,10 @@ REVISED = REPORT + b"\n\n## Recovery limitations\nOnly saved state is restored."
 
 
 def response(
-    identifier: str, report_name: str | None = None, content: bytes = REPORT
+    identifier: str,
+    report_name: str | None = None,
+    content: bytes = REPORT,
+    download_url: str | None = None,
 ) -> Any:
     result = MagicMock(spec=Response)
     result.id = identifier
@@ -54,7 +58,7 @@ def response(
                 "output": json.dumps(
                     {
                         "file_path": f"/{report_name}",
-                        "download_url": f"https://reports.blob.core.windows.net/reports/{'a' * 32}/{report_name}?sig=test",
+                        "download_url": download_url or report_url(report_name),
                         "sha256": hashlib.sha256(content).hexdigest(),
                     }
                 ),
@@ -64,8 +68,13 @@ def response(
     return result
 
 
+def report_url(report_name: str) -> str:
+    return f"https://reports.blob.core.windows.net/reports/{'a' * 32}/{report_name}"
+
+
 class ClientTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.credential = MagicMock()
         environment = patch.dict(
             os.environ,
             {
@@ -85,19 +94,28 @@ class ClientTests(unittest.TestCase):
             response("reread", content=REVISED),
         ]
 
-        def get(url: str, **kwargs: Any) -> httpx.Response:
-            body = REVISED if "report-v2.md" in url else REPORT
-            return httpx.Response(200, content=body, request=httpx.Request("GET", url))
-
         sessions: set[str] = set()
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch.object(demo.httpx, "get", side_effect=get),
+            patch.object(demo.BlobClient, "from_blob_url") as download,
             patch("builtins.print"),
         ):
-            demo.run_demo(client, Path(directory), sessions)
+            blob = download.return_value.__enter__.return_value
+            blob.download_blob.return_value.readall.side_effect = [REPORT, REVISED]
+            demo.run_demo(client, Path(directory), sessions, self.credential)
             self.assertEqual((Path(directory) / "report-v1.md").read_bytes(), REPORT)
             self.assertEqual((Path(directory) / "report-v2.md").read_bytes(), REVISED)
+        self.assertEqual(
+            download.call_args_list,
+            [
+                call(report_url(name), credential=self.credential)
+                for name in ("report-v1.md", "report-v2.md")
+            ],
+        )
+        self.assertEqual(
+            blob.download_blob.call_args_list,
+            [call(timeout=30), call(timeout=30)],
+        )
         requests = [
             invocation.kwargs for invocation in client.responses.create.call_args_list
         ]
@@ -149,10 +167,12 @@ class ClientTests(unittest.TestCase):
         }
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch.object(demo.httpx, "get") as download,
+            patch.object(demo.BlobClient, "from_blob_url") as download,
         ):
             with self.assertRaisesRegex(RuntimeError, "failed-publication"):
-                demo.download_report(result, "report-v1.md", Path(directory))
+                demo.download_report(
+                    result, "report-v1.md", Path(directory), self.credential
+                )
             download.assert_not_called()
             self.assertEqual(list(Path(directory).iterdir()), [])
 
@@ -182,30 +202,61 @@ class ClientTests(unittest.TestCase):
             patch("builtins.print"),
             self.assertRaisesRegex(RuntimeError, "No download link"),
         ):
-            demo.run_demo(client, Path(directory), set())
+            demo.run_demo(client, Path(directory), set(), self.credential)
         self.assertEqual(len(requests), 1)
         self.assertNotIn("previous_response_id", requests[0])
 
     def test_download_mismatch_creates_no_file(self) -> None:
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch.object(
-                demo.httpx,
-                "get",
-                return_value=httpx.Response(
-                    200,
-                    content=b"truncated",
-                    request=httpx.Request(
-                        "GET", "https://reports.blob.core.windows.net"
-                    ),
-                ),
-            ),
+            patch.object(demo.BlobClient, "from_blob_url") as download,
         ):
+            blob = download.return_value.__enter__.return_value
+            blob.download_blob.return_value.readall.return_value = b"truncated"
             with self.assertRaisesRegex(RuntimeError, "digest"):
                 demo.download_report(
                     response("original", "report-v1.md"),
                     "report-v1.md",
                     Path(directory),
+                    self.credential,
+                )
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_signed_or_unexpected_url_is_rejected_before_download(self) -> None:
+        url = report_url("report-v1.md")
+        for invalid_url in (
+            f"{url}?sig=test",
+            f"{url}#report",
+            url.replace("reports.blob", "other.blob"),
+            url.replace("/reports/", "/other/"),
+            report_url("report-v2.md"),
+        ):
+            with (
+                self.subTest(url=invalid_url),
+                patch.object(demo.BlobClient, "from_blob_url") as download,
+                self.assertRaisesRegex(RuntimeError, "selected report and Storage"),
+            ):
+                demo.download_report(
+                    response("original", "report-v1.md", download_url=invalid_url),
+                    "report-v1.md",
+                    Path("unused"),
+                    self.credential,
+                )
+            download.assert_not_called()
+
+    def test_unauthorized_download_creates_no_file(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(demo.BlobClient, "from_blob_url") as download,
+        ):
+            blob = download.return_value.__enter__.return_value
+            blob.download_blob.side_effect = HttpResponseError("Forbidden")
+            with self.assertRaisesRegex(HttpResponseError, "Forbidden"):
+                demo.download_report(
+                    response("original", "report-v1.md"),
+                    "report-v1.md",
+                    Path(directory),
+                    self.credential,
                 )
             self.assertEqual(list(Path(directory).iterdir()), [])
 
@@ -220,8 +271,86 @@ class ClientTests(unittest.TestCase):
             patch("builtins.print"),
             self.assertRaisesRegex(RuntimeError, "hosted session"),
         ):
-            demo.run_demo(client, Path("unused"), sessions)
+            demo.run_demo(client, Path("unused"), sessions, self.credential)
         self.assertEqual(sessions, {"session-test", "different-session"})
+
+    def test_e2e_check_export_strips_trailing_punctuation_from_answer_urls(
+        self,
+    ) -> None:
+        e2e_path = SAMPLE_DIR.parents[1] / "tests" / "run_samples_e2e.py"
+        spec = importlib.util.spec_from_file_location("run_samples_e2e", e2e_path)
+        assert spec is not None and spec.loader is not None
+        e2e = importlib.util.module_from_spec(spec)
+        with patch("dotenv.load_dotenv"):
+            sys.modules[spec.name] = e2e
+            spec.loader.exec_module(e2e)
+
+        report_text = REPORT.decode("utf-8")
+        digest = hashlib.sha256(REPORT).hexdigest()
+        url = report_url("report-v1.md")
+        storage = MagicMock()
+        downloaded = storage.get_blob_client.return_value.download_blob.return_value
+        downloaded.properties.content_settings.content_disposition = (
+            'attachment; filename="report-v1.md"'
+        )
+        downloaded.readall.return_value = REPORT
+
+        def make_payload(rendered_url: str) -> dict[str, Any]:
+            return {
+                "output": [
+                    {
+                        "type": "function_call",
+                        "call_id": "call-publish",
+                        "name": "publish_report",
+                    },
+                    {
+                        "type": "function_call_output",
+                        "call_id": "call-publish",
+                        "output": json.dumps(
+                            {
+                                "download_url": url,
+                                "file_path": "/report-v1.md",
+                                "sha256": digest,
+                            }
+                        ),
+                    },
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": (
+                                    f"Published to {rendered_url} (SHA256 {digest}). "
+                                    "Use Entra identity with Storage Blob read access."
+                                ),
+                            }
+                        ],
+                    },
+                ]
+            }
+
+        with patch("builtins.print"):
+            for suffix in (".", ",", ";", ":"):
+                with self.subTest(suffix=suffix):
+                    blob_names: set[str] = set()
+                    checked = e2e._deep_agents_check_export(
+                        make_payload(f"{url}{suffix}"),
+                        report_text,
+                        blob_names,
+                        storage,
+                        "report-v1.md",
+                    )
+                    self.assertEqual(checked, url)
+
+            with self.assertRaisesRegex(AssertionError, "exact download URL"):
+                e2e._deep_agents_check_export(
+                    make_payload(f"{url}?sig=test."),
+                    report_text,
+                    set(),
+                    storage,
+                    "report-v1.md",
+                )
 
 
 if __name__ == "__main__":
