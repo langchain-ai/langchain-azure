@@ -4,6 +4,7 @@ from typing import Any
 from unittest import mock
 
 import pytest
+from langchain_core.documents import Document
 
 from langchain_sqlserver.vectorstores import SQLServerVectorStore
 from tests.utils.fake_embeddings import DeterministicFakeEmbedding
@@ -169,3 +170,35 @@ async def test_aadd_texts_upsert_deletes_existing_ids_like_add_texts() -> None:
 
     assert _describe(sync_statements) == ["delete ['id-1', 'id-2']", "insert"]
     assert _describe(async_statements) == _describe(sync_statements)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["afrom_texts", "afrom_documents"])
+async def test_afrom_methods_forward_upsert_to_aadd_texts(method: str) -> None:
+    """``afrom_texts`` / ``afrom_documents`` take ``upsert`` like their sync
+    counterparts and pass it to ``aadd_texts`` instead of to ``__init__``."""
+    texts, ids = ["first", "second"], ["id-1", "id-2"]
+    data: Any = (
+        texts
+        if method == "afrom_texts"
+        else [Document(page_content=text) for text in texts]
+    )
+    with (
+        mock.patch("langchain_sqlserver.vectorstores.create_engine"),
+        mock.patch.object(SQLServerVectorStore, "_prepare_json_data_type"),
+        mock.patch.object(SQLServerVectorStore, "_create_table_if_not_exists"),
+        mock.patch.object(
+            SQLServerVectorStore, "aadd_texts", mock.AsyncMock()
+        ) as aadd_texts,
+    ):
+        await getattr(SQLServerVectorStore, method)(
+            data,
+            DeterministicFakeEmbedding(size=EMBEDDING_LENGTH),
+            connection_string=_CONNECTION_STRING,
+            embedding_length=EMBEDDING_LENGTH,
+            ids=ids,
+            upsert=True,
+        )
+
+    assert aadd_texts.await_args is not None
+    assert aadd_texts.await_args.kwargs["upsert"] is True

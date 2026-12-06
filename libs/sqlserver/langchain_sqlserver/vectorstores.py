@@ -1766,6 +1766,7 @@ class SQLServerVectorStore(VectorStore):
         distance_strategy: DistanceStrategy = DEFAULT_DISTANCE_STRATEGY,
         ids: Optional[List[str]] = None,
         batch_size: int = DEFAULT_BATCH_SIZE,
+        upsert: bool = False,
         **kwargs: Any,
     ) -> SQLServerVectorStore:
         """Async counterpart to :meth:`from_texts`.
@@ -1784,7 +1785,7 @@ class SQLServerVectorStore(VectorStore):
             batch_size=batch_size,
             **kwargs,
         )
-        await store.aadd_texts(texts, metadatas, ids, **kwargs)
+        await store.aadd_texts(texts, metadatas, ids, upsert=upsert, **kwargs)
         return store
 
     @classmethod
@@ -1799,6 +1800,7 @@ class SQLServerVectorStore(VectorStore):
         distance_strategy: DistanceStrategy = DEFAULT_DISTANCE_STRATEGY,
         ids: Optional[List[str]] = None,
         batch_size: int = DEFAULT_BATCH_SIZE,
+        upsert: bool = False,
         **kwargs: Any,
     ) -> SQLServerVectorStore:
         """Async counterpart to :meth:`from_documents`."""
@@ -1821,7 +1823,7 @@ class SQLServerVectorStore(VectorStore):
             batch_size=batch_size,
             **kwargs,
         )
-        await store.aadd_texts(texts, metadatas, ids, **kwargs)
+        await store.aadd_texts(texts, metadatas, ids, upsert=upsert, **kwargs)
         return store
 
     def _provide_token(
