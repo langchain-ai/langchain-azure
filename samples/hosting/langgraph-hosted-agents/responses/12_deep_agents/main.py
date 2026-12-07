@@ -14,6 +14,7 @@ from langchain_azure_ai.agents.hosting import (
     FoundryCheckpointSaver,
     ResponsesHostServer,
 )
+from langchain_azure_ai.callbacks.tracers import enable_auto_tracing
 from langchain_azure_ai.chat_models import AzureAIOpenAIApiChatModel
 from report_export import create_report_export_tool
 from research_agent.tools import load_tools
@@ -24,6 +25,10 @@ async def main() -> None:
     load_dotenv(Path(__file__).with_name(".env"))
     logging.basicConfig(level=logging.INFO)
     with DefaultAzureCredential() as credential:
+        if os.environ.get("OTEL_SDK_DISABLED", "").lower() != "true":
+            enable_auto_tracing(
+                credential=credential, auto_configure_azure_monitor=True
+            )
         model = AzureAIOpenAIApiChatModel(
             project_endpoint=os.environ["FOUNDRY_PROJECT_ENDPOINT"],
             credential=credential,

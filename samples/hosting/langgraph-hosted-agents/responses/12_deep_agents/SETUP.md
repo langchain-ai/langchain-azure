@@ -257,23 +257,8 @@ remove this manually created report account.
 
 ## Privacy and tracing
 
-`ResponsesHostServer` owns instrumentation and export. The sample does not
-register a second LangChain tracer. Connect Application Insights to your Foundry
-project to view hosted traces; for local Azure Monitor export, set
-`APPLICATIONINSIGHTS_CONNECTION_STRING` (or `OTEL_EXPORTER_OTLP_ENDPOINT` for
-OTLP). Host traces capture user input, model output, and tool arguments and
-results by default, while INFO logs do not include report contents. For
-sensitive production workloads, decide whether to disable content capture based
-on the sensitivity of prompts, search queries, reports, and tool data. Set the
-variable below in the local `.env`, or set it to `'false'` under the service's
-`env` in `azure.yaml` before deployment:
-
-```dotenv
-OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=false
-```
-
-This keeps spans without capturing application content; it does not disable
-Foundry platform telemetry, search, or checkpoint persistence.
+Traces may include sensitive prompts, search queries, tool results, and report
+text. See the [shared tracing guide](../../README.md#tracing) for configuration.
 
 ## Downloads and named working versions
 
