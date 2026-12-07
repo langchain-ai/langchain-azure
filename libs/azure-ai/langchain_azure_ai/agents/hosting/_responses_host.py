@@ -413,13 +413,16 @@ class ResponsesHostServer:
             atomic replacement, and explicit failures. Defaults to
             :class:`FoundryConversationChainStore`, which uses one
             :class:`FoundryStateStore` namespace per conversation chain.
-        enable_response_branching: Start ``previous_response_id`` requests from
-            the specified completed response's checkpoint instead of the
-            conversation head. Defaults to ``False``. Requires a
+        enable_response_branching: Require ``previous_response_id`` requests to
+            start from the specified response's checkpoint. Without branching,
+            requests without ``conversation`` or steering already start from a
+            completed parent's checkpoint, but use the thread's latest
+            checkpoint when the parent is paused, did not complete, or has no
+            saved checkpoint. With branching, those parents are rejected with
+            HTTP 400 or 404 instead. Defaults to ``False``. Requires a
             history-preserving checkpointer with asynchronous ``aget_tuple``,
             ``aput``, and ``aput_writes`` implementations, steering disabled,
             and ``app=None``.
-            Branching from paused graphs is not supported.
             Experimental; enabling it emits an ``ExperimentalWarning``.
         prefix: URL prefix for response routes (e.g. ``"/v1"``).
             Used only when ``app=None``. Otherwise, configure this setting when

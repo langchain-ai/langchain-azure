@@ -205,9 +205,6 @@ The remaining work is:
   for `previous_response_id` without `conversation` or steering, to
   `steerable_conversations=True`, and skip `conversation_chain_store` there too.
   Requests using `conversation` continue to use the conversation-chain checkpoint.
-- Select an exact checkpoint for ordinary continuation from paused or unfinished
-  parents, which currently uses the thread's latest checkpoint. Restoring a
-  paused checkpoint again would let a repeated answer rerun an approved action.
 - Validate parent outputs for unanswered tool calls as well as checking graph
   completion.
 - Reject requests combining `previous_response_id` and `conversation` with
