@@ -28,6 +28,8 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Interrupt
 from typing_extensions import TypedDict
 
+from langchain_azure_ai.agents.hosting._invocation_store import _should_replace
+
 
 @pytest.fixture(autouse=True)
 def foundry_state_stores(monkeypatch: pytest.MonkeyPatch) -> dict[str, dict[str, Any]]:
@@ -108,11 +110,7 @@ def invocation_state_store(
         async def set(self, envelope: dict[str, Any]) -> None:
             invocation_id = str(envelope["id"])
             key = (get_request_context().user_id, invocation_id)
-            current = records.get(key)
-            current_sequence = (
-                current.get("sequence_number", -1) if current is not None else -1
-            )
-            if current_sequence >= envelope.get("sequence_number", -1):
+            if not _should_replace(records.get(key), envelope):
                 return
             records[key] = deepcopy(envelope)
             if envelope.get("status") in {"completed", "failed", "cancelled"}:
