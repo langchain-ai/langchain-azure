@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from inspect import signature
 from types import TracebackType
@@ -240,27 +242,56 @@ async def _fetch_require_approval_tools(
 # ── OAuth consent-error helpers ────────────────────────────────────────────────
 
 
+def _consent_url_candidates(message: str) -> Iterator[str]:
+    """Read consent links from a gateway error's JSON payload or plain text."""
+    _, json_start, details = message.partition("{")
+    if json_start:
+        try:
+            payload = json.loads(json_start + details)
+        except json.JSONDecodeError:
+            return
+        errors = payload.get("errors") if isinstance(payload, dict) else None
+        if not isinstance(errors, list):
+            return
+        for entry in errors:
+            error = entry.get("error") if isinstance(entry, dict) else None
+            if isinstance(error, dict) and error.get("code") == "CONSENT_REQUIRED":
+                url = error.get("message")
+                if isinstance(url, str):
+                    yield url
+        return
+
+    for opening, url in re.findall(r"(['(])?(https://[^\s\"<>]+)", message):
+        if opening:
+            closing = ")" if opening == "(" else opening
+            url = re.sub(rf"{re.escape(closing)}[.,;:!?]*$", "", url)
+        yield url
+
+
 def _extract_consent_url(exc: BaseException) -> str | None:
     """Find an HTTPS URL in a structured consent error, including nested errors."""
     error_data = getattr(exc, "error", None)
     if getattr(error_data, "code", None) == _CONSENT_ERROR_CODE:
         message = getattr(error_data, "message", "")
         if isinstance(message, str):
-            for opening, url in re.findall(r"(\()?(https://[^\s'\"<>]+)", message):
-                if opening:
-                    url = re.sub(r"\)[.,;:!?]*$", "", url)
+            for url in _consent_url_candidates(message):
+                if re.search(r'[\x00-\x20\x7f\s"<>\\]', url):
+                    continue
                 try:
                     parsed = urlparse(url)
                     _ = parsed.port
-                    if parsed.hostname and parsed.username is None and "\\" not in url:
+                    if (
+                        parsed.scheme == "https"
+                        and parsed.hostname
+                        and parsed.username is None
+                    ):
                         return url
                 except ValueError:
                     continue
     if isinstance(exc, BaseExceptionGroup):
         for sub in exc.exceptions:
-            url = _extract_consent_url(sub)
-            if url:
-                return url
+            if consent_url := _extract_consent_url(sub):
+                return consent_url
     return None
 
 

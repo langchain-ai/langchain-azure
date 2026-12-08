@@ -215,14 +215,20 @@ class TestAzureAIProjectToolboxTools:
     @pytest.mark.parametrize(
         ("domain", "message_format"),
         [
-            ("azure-apim.net", 'tools/list failed: {{"message":"{url}"}}'),
+            (
+                "azure-apim.net",
+                'tools/list failed: {{"errors":['
+                '{{"error":{{"code":"OTHER","message":"https://example.test"}}}},'
+                '{{"error":{{"code":"CONSENT_REQUIRED","message":"{url}"}}}}]}}',
+            ),
             ("azure-apihub.net", "Consent required ({url})."),
+            ("azure-apihub.net", "Consent required '{url}'."),
         ],
     )
     async def test_loading_finds_consent_in_nested_error(
         self, domain: str, message_format: str
     ) -> None:
-        url = f"https://logic-region.consent.{domain}/login?state=(opaque)&code=abc"
+        url = f"https://logic-region.consent.{domain}/login?state=O'Reilly(opaque)&code=abc"
         consent = RuntimeError("Consent required")
         consent.error = SimpleNamespace(  # type: ignore[attr-defined]
             code=-32006,
@@ -287,7 +293,9 @@ class TestAzureAIProjectToolboxTools:
     async def test_nested_consent_survives_tool_execution(self) -> None:
         from langchain_core.tools import StructuredTool
 
-        url = "https://logic-region.consent.azure-apihub.net/login?state=(opaque)"
+        url = (
+            "https://logic-region.consent.azure-apihub.net/login?state=O'Reilly(opaque)"
+        )
         consent = RuntimeError("Consent required")
         consent.error = SimpleNamespace(  # type: ignore[attr-defined]
             code=-32006, message=url
