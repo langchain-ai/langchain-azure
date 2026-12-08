@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
@@ -211,6 +212,90 @@ class TestAzureAIProjectToolboxApproval:
 
 
 class TestAzureAIProjectToolboxTools:
+    @pytest.mark.parametrize("domain", ["azure-apim.net", "azure-apihub.net"])
+    async def test_loading_finds_consent_in_nested_error(self, domain: str) -> None:
+        url = f"https://logic-region.consent.{domain}/login?data=test"
+        consent = RuntimeError("Consent required")
+        consent.error = SimpleNamespace(  # type: ignore[attr-defined]
+            code=-32006,
+            message=f'tools/list failed: {{"message":"{url}"}}',
+        )
+        error = ExceptionGroup(
+            "outer", [RuntimeError("unrelated"), ExceptionGroup("inner", [consent])]
+        )
+        toolbox = AzureAIProjectToolbox(
+            project_endpoint="https://example.test/api/projects/p", toolbox_name="tb"
+        )
+        client = SimpleNamespace(get_tools=AsyncMock(side_effect=error))
+
+        tools = await toolbox._fetch_tools(client)
+
+        assert [tool.name for tool in tools] == ["oauth_consent_required"]
+        result = await tools[0].ainvoke({"query": "authorize"})
+        assert result.splitlines()[-1].strip() == url
+
+    @pytest.mark.parametrize("code", [None, -32007])
+    async def test_loading_does_not_infer_consent_from_url(
+        self, code: int | None
+    ) -> None:
+        url = "https://logic-region.consent.azure-apim.net/login?data=test"
+        error = RuntimeError(url)
+        if code is not None:
+            error.error = SimpleNamespace(code=code)  # type: ignore[attr-defined]
+        toolbox = AzureAIProjectToolbox(
+            project_endpoint="https://example.test/api/projects/p", toolbox_name="tb"
+        )
+        client = SimpleNamespace(get_tools=AsyncMock(side_effect=error))
+
+        with pytest.raises(RuntimeError) as raised:
+            await toolbox._fetch_tools(client)
+
+        assert raised.value is error
+
+    @pytest.mark.parametrize(
+        "url",
+        ["http://example.test/login", "https://user@example.test/login"],
+    )
+    async def test_loading_rejects_invalid_consent_url(self, url: str) -> None:
+        error = RuntimeError("Consent required")
+        error.error = SimpleNamespace(  # type: ignore[attr-defined]
+            code=-32006, message=url
+        )
+        toolbox = AzureAIProjectToolbox(
+            project_endpoint="https://example.test/api/projects/p", toolbox_name="tb"
+        )
+        client = SimpleNamespace(get_tools=AsyncMock(side_effect=error))
+
+        with pytest.raises(RuntimeError) as raised:
+            await toolbox._fetch_tools(client)
+
+        assert raised.value is error
+
+    async def test_nested_consent_survives_tool_execution(self) -> None:
+        from langchain_core.tools import StructuredTool
+
+        url = "https://logic-region.consent.azure-apihub.net/login?data=test"
+        consent = RuntimeError("Consent required")
+        consent.error = SimpleNamespace(  # type: ignore[attr-defined]
+            code=-32006, message=url
+        )
+
+        def fail() -> str:
+            raise ExceptionGroup("tool call failed", [consent])
+
+        async def afail() -> str:
+            return fail()
+
+        tool = StructuredTool.from_function(
+            func=fail, coroutine=afail, description="Tool requiring OAuth."
+        )
+        wrapped = _ToolboxToolErrorWrapper(tool)
+        call = {"type": "tool_call", "name": tool.name, "args": {}, "id": "call_test"}
+
+        for result in (wrapped.invoke(call), await wrapped.ainvoke(call)):
+            assert result.status == "error"
+            assert result.content == url
+
     def test_tool_wrapper_excludes_wrapped_tool_from_dump_and_repr(self) -> None:
         from langchain_core.tools import tool
 
