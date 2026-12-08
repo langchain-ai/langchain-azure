@@ -1618,6 +1618,52 @@ def test_use_propagated_context_attaches_and_detaches(
     assert detached == ["token"]
 
 
+@pytest.mark.parametrize(
+    ("local_parent", "valid_header", "expect_remote"),
+    [
+        pytest.param("inherited", True, True, id="overrides-inherited"),
+        pytest.param("stack", True, True, id="overrides-thread-stack"),
+        pytest.param("explicit", True, False, id="keeps-langchain-parent"),
+        pytest.param("inherited", False, False, id="ignores-invalid-header"),
+    ],
+)
+def test_agent_traceparent_precedence(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    local_parent: str,
+    valid_header: bool,
+    expect_remote: bool,
+) -> None:
+    monkeypatch.setattr(tracing, "get_current_span", otel_trace.get_current_span)
+    monkeypatch.setattr(tracing, "set_span_in_context", otel_trace.set_span_in_context)
+    tracer = tracing.AzureAIOpenTelemetryTracer(
+        auto_configure_azure_monitor=False, trace_all_langgraph_nodes=True
+    )
+    parent_id, child_id = uuid4(), uuid4()
+    metadata = {"thread_id": "shared"} if local_parent == "stack" else {}
+    tracer.on_chain_start({"name": "parent"}, {}, run_id=parent_id, metadata=metadata)
+
+    trace_id, span_id = 1, 2
+    traceparent = f"00-{trace_id:032x}-{span_id:016x}-01" if valid_header else "invalid"
+    tracer.on_chain_start(
+        {"name": "child"},
+        {},
+        run_id=child_id,
+        parent_run_id=parent_id if local_parent == "explicit" else None,
+        metadata={**metadata, "traceparent": traceparent},
+    )
+    tracer.on_chain_end({}, run_id=child_id)
+    tracer.on_chain_end({}, run_id=parent_id)
+
+    child, parent = span_exporter.get_finished_spans()
+    assert child.parent is not None
+    if expect_remote:
+        assert child.parent.trace_id == trace_id
+        assert child.parent.span_id == span_id
+    else:
+        assert child.parent == parent.context
+
+
 def test_thread_root_parent_resolution() -> None:
     tracer = tracing.AzureAIOpenTelemetryTracer()
     thread_id = "thread-123"
@@ -4994,6 +5040,43 @@ async def test_async_detached_child_links_after_parent_ends_on_py312_plus(
     assert worker_span.parent is not None
     assert worker_span.parent.span_id == planner_span.context.span_id
     assert worker_span.context.trace_id == planner_span.context.trace_id
+
+
+async def test_late_unwind_does_not_revive_ended_agent(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tracing, "set_span_in_context", otel_trace.set_span_in_context)
+    tracer = tracing.AzureAIOpenTelemetryTracer(auto_configure_azure_monitor=False)
+    config = RunnableConfig(callbacks=[tracer], metadata={"otel_agent_span": True})
+    start_worker = asyncio.Event()
+
+    async def noop(_: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    async def run_worker() -> None:
+        await start_worker.wait()
+        await RunnableLambda(noop, name="worker").ainvoke({}, config=config)
+
+    outer_id = uuid4()
+    tracer.on_chain_start(
+        {"name": "outer"},
+        {},
+        run_id=outer_id,
+        metadata={"otel_agent_span": True},
+    )
+    await RunnableLambda(noop, name="inner").ainvoke({}, config=config)
+    task = asyncio.create_task(run_worker())
+    tracer.on_chain_end({}, run_id=outer_id)
+    start_worker.set()
+    await task
+
+    spans = {span.name: span for span in span_exporter.get_finished_spans()}
+    outer = spans["invoke_agent outer"]
+    worker = spans["invoke_agent worker"]
+    assert worker.parent is not None
+    assert outer.context is not None
+    assert worker.parent.span_id == outer.context.span_id
 
 
 async def test_deferred_reset_across_separate_tracer_instances(

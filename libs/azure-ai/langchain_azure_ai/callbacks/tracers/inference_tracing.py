@@ -82,7 +82,14 @@ try:  # pragma: no cover - imported lazily in production environments
     from azure.monitor.opentelemetry import configure_azure_monitor
     from opentelemetry import metrics as otel_metrics
     from opentelemetry import trace as otel_trace
-    from opentelemetry.context import attach, detach
+    from opentelemetry.context import (
+        attach,
+        create_key,
+        detach,
+        get_current,
+        get_value,
+        set_value,
+    )
     from opentelemetry.propagate import extract
     from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
         GEN_AI_AGENT_DESCRIPTION,
@@ -145,6 +152,7 @@ if _DEBUG_THREAD_STACK:
 _LANGGRAPH_GENERIC_NAME = "LangGraph"
 _LANGGRAPH_START_NODE = "__start__"
 _LANGGRAPH_MIDDLEWARE_PREFIX = "Middleware."
+_TRACEPARENT_RUN_KEY = create_key("langchain_azure_ai.traceparent_run")
 
 
 @dataclass
@@ -156,6 +164,7 @@ class _InheritedAgentContext:
     parent_entry: Optional[_InheritedAgentContext] = None
     ended: bool = False
     reset_in_origin: bool = False
+    deferred_reset: bool = False
 
 
 # ContextVar that carries the parent agent span context across asyncio
@@ -219,9 +228,10 @@ def _unwind_ended_inherited_context(
             # may already have consumed.
             return unwound
         entry.token = None
-        if mark_reset_in_origin:
+        if mark_reset_in_origin and not entry.deferred_reset:
             entry.reset_in_origin = True
-        unwound = True
+        if target is None or entry is target:
+            unwound = True
 
 
 def _resolve_inherited_agent_context(
@@ -229,12 +239,8 @@ def _resolve_inherited_agent_context(
 ) -> Optional[_InheritedAgentContext]:
     """Return the nearest live or validly detached inherited agent context.
 
-    Only accepts an ended entry when ``reset_in_origin`` is ``True`` (meaning
-    the originating Context was already cleared at end time, so any Context
-    still holding this entry was copied *before* completion).  On Python 3.11
-    where ``@shielded`` prevents immediate reset of the originating task,
-    ended entries that were not reset in origin are skipped rather than
-    risking false-positive trace joins on unrelated later tasks.
+    Entries whose completion could not reset in the originating Context are
+    ineligible as detached parents, even if a later unwind clears their tokens.
     """
     _unwind_ended_inherited_context(mark_reset_in_origin=False)
     entry = _inherited_agent_context.get(None)
@@ -1598,6 +1604,13 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         This enables scenarios where an HTTP ingress or orchestrator wants to
         ensure the LangGraph spans are correlated with the inbound trace.
         """
+        with self._attach_propagated_context(headers):
+            yield
+
+    @contextmanager
+    def _attach_propagated_context(
+        self, headers: Mapping[str, str] | None, *, run_id: UUID | None = None
+    ) -> Iterator[None]:
         if not headers:
             yield
             return
@@ -1611,6 +1624,10 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             )
             yield
             return
+        if run_id is not None and "traceparent" in headers:
+            propagated_span = get_current_span(ctx)
+            if propagated_span and propagated_span.get_span_context().is_valid:
+                ctx = set_value(_TRACEPARENT_RUN_KEY, run_id, ctx)
         token = attach(ctx)
         try:
             yield
@@ -1949,6 +1966,9 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         recorded in ``_ignored_runs`` so that :meth:`on_chain_end` and
         :meth:`on_chain_error` skip them as well.
 
+        When no LangChain parent is selected, a valid ``traceparent`` takes
+        precedence over a parent inferred from the thread or task.
+
         Args:
             serialized: Serialized chain/agent descriptor containing class
                 name, module, and identifier fields.
@@ -2108,7 +2128,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
 
         span_name = f"invoke_agent {attributes[Attrs.AGENT_NAME]}"
         with (
-            self.use_propagated_context(headers=trace_headers),
+            self._attach_propagated_context(trace_headers, run_id=run_id),
             self._track_conversation_suppression(run_id, metadata),
         ):
             self._start_span(
@@ -3140,7 +3160,10 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
                     actual_parent_record = self._spans[last_chat]
                     resolved_parent_key = last_chat
             parent_context = set_span_in_context(actual_parent_record.span)
-        if resolved_parent_key is None:
+        elif get_value(_TRACEPARENT_RUN_KEY) == run_id:
+            parent_context = get_current()
+            parent_source = "traceparent"
+        if resolved_parent_key is None and parent_context is None:
             fallback_key = None
             if thread_str:
                 if operation == "invoke_agent":
@@ -3375,6 +3398,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
                     target=ctx_entry, mark_reset_in_origin=True
                 )
             if not unwound:
+                ctx_entry.deferred_reset = True
                 LOGGER.debug(
                     "Deferred ContextVar reset for inherited agent "
                     "context in different execution context: %s",
