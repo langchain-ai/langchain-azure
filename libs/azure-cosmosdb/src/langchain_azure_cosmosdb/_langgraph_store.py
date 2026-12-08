@@ -201,10 +201,19 @@ class BaseCosmosDBStore(Generic[C]):
 
         if op.match_conditions:
             for condition in op.match_conditions:
+                # "*" matches exactly one namespace part. Cosmos DB STARTSWITH and
+                # ENDSWITH are literal, so wildcards are never sent to SQL. SQL only
+                # narrows the candidates; the exact match is done in Python by
+                # _namespace_matches.
                 if condition.match_type == "prefix":
-                    path = _namespace_to_text(
-                        tuple("%" if v == "*" else v for v in condition.path)
-                    )
+                    literal: list[str] = []
+                    for part in condition.path:
+                        if part == "*":
+                            break
+                        literal.append(part)
+                    if not literal:
+                        continue
+                    path = _namespace_to_text(tuple(literal))
                     pname = f"@match_prefix_{len(params)}"
                     pname_sep = f"@match_prefix_sep_{len(params)}"
                     conditions.append(
@@ -213,12 +222,16 @@ class BaseCosmosDBStore(Generic[C]):
                     params.append({"name": pname, "value": path})
                     params.append({"name": pname_sep, "value": path + _NS_SEPARATOR})
                 elif condition.match_type == "suffix":
-                    path = _namespace_to_text(
-                        tuple("%" if v == "*" else v for v in condition.path)
-                    )
+                    if not condition.path or "*" in condition.path:
+                        continue
+                    path = _namespace_to_text(tuple(condition.path))
                     pname = f"@match_suffix_{len(params)}"
-                    conditions.append(f"ENDSWITH(c.prefix, {pname})")
+                    pname_sep = f"@match_suffix_sep_{len(params)}"
+                    conditions.append(
+                        f"(c.prefix = {pname} OR ENDSWITH(c.prefix, {pname_sep}))"
+                    )
                     params.append({"name": pname, "value": path})
+                    params.append({"name": pname_sep, "value": _NS_SEPARATOR + path})
 
         where_clause = " AND ".join(conditions) if conditions else "1=1"
         query = f"SELECT DISTINCT c.prefix FROM c WHERE {where_clause}"
@@ -820,6 +833,8 @@ class CosmosDBStore(BaseStore, BaseCosmosDBStore[CosmosClient]):
             seen: set[tuple[str, ...]] = set()
             for doc in docs:
                 ns = _decode_ns(doc["prefix"])
+                if not _namespace_matches(op, ns):
+                    continue
                 if op.max_depth is not None:
                     ns = ns[: op.max_depth]
                 if ns not in seen:
@@ -889,6 +904,22 @@ def _namespace_to_text(
     if handle_wildcards:
         namespace = tuple("%" if val == "*" else val for val in namespace)
     return _NS_SEPARATOR.join(namespace)
+
+
+def _namespace_matches(op: ListNamespacesOp, ns: tuple[str, ...]) -> bool:
+    """Check a namespace against the op's conditions, "*" matches one part."""
+    for condition in op.match_conditions or ():
+        path = tuple(condition.path)
+        if len(ns) < len(path):
+            return False
+        candidate = (
+            ns[: len(path)]
+            if condition.match_type == "prefix"
+            else (ns[len(ns) - len(path) :])
+        )
+        if any(p != "*" and p != c for p, c in zip(path, candidate, strict=True)):
+            return False
+    return True
 
 
 def _decode_ns(prefix: str | bytes) -> tuple[str, ...]:
