@@ -16,10 +16,10 @@ Two consequences for review:
   directory, moves source between packages, or adds a new dependency edge may
   need matching changes here, or the new code will silently never be linted or
   tested.
-- **The Python matrix is `["3.11", "3.14"]` only**, while all packages declare
-  support for 3.11 through 3.14. Syntax or behavior that breaks only on
-  3.12–3.13 passes CI. Flag constructs whose behavior differs across those
-  versions even though CI is green.
+- **The SDK Python matrix is `["3.11", "3.14", "3.15"]`**. Syntax or behavior
+  that breaks only on 3.12–3.13 passes CI.
+  Flag constructs whose behavior differs across those versions even though CI
+  is green.
 
 `_lint.yml` runs `uv lock --check` on every touched package, so a stale or
 missing lockfile always fails CI. Copilot code review cannot see `uv.lock` (it

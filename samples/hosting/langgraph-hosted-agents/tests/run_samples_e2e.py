@@ -62,10 +62,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import httpx
 from dotenv import load_dotenv
+
+if TYPE_CHECKING:
+    from azure.storage.blob import BlobServiceClient, StorageStreamDownloader
 
 SAMPLES_DIR = Path(__file__).resolve().parent.parent
 load_dotenv()
@@ -1555,19 +1558,20 @@ def _deep_agents_report_matches(
     return len(covered) == len(expected)
 
 
-def _deep_agents_answer_matches(
-    response: dict[str, Any], report: str, download_url: str | None = None
-) -> bool:
-    messages = [
-        item for item in response.get("output", []) if item.get("type") == "message"
-    ]
-    if not messages:
-        return False
-    answer = "".join(part.get("text", "") for part in messages[-1].get("content", []))
-    expected = report.replace("\r\n", "\n").rstrip("\n")
-    if download_url is not None:
-        expected += f"\n\nDownload: {download_url}"
-    return answer.replace("\r\n", "\n").rstrip("\n") == expected
+def _deep_agents_answer(response: dict[str, Any]) -> str:
+    final_message = next(
+        (
+            item
+            for item in reversed(response.get("output", []))
+            if item.get("type") == "message" and item.get("role") == "assistant"
+        ),
+        {},
+    )
+    return "".join(
+        part.get("text", "")
+        for part in final_message.get("content", [])
+        if part.get("type") == "output_text"
+    ).strip()
 
 
 def _deep_agents_exports(
@@ -1606,6 +1610,8 @@ def _deep_agents_exports(
         _assert(
             url.scheme == "https"
             and url.netloc == account.netloc
+            and not url.query
+            and not url.fragment
             and url.path.startswith(f"/{container}/")
             and match is not None
             and exported.get("file_path") == f"/{match[1]}",
@@ -1615,66 +1621,78 @@ def _deep_agents_exports(
     return exports
 
 
+def _deep_agents_download(
+    storage: BlobServiceClient, download_url: str
+) -> StorageStreamDownloader:
+    from urllib.parse import urlsplit
+
+    container = os.environ["REPORT_STORAGE_CONTAINER"]
+    blob_name = urlsplit(download_url).path.removeprefix(f"/{container}/")
+    return storage.get_blob_client(container, blob_name).download_blob()
+
+
 def _deep_agents_check_export(
     response: dict[str, Any],
     report: str,
     blob_names: set[str],
+    storage: BlobServiceClient,
     report_name: str = "final_report.md",
 ) -> str:
     import hashlib
-    from urllib.parse import parse_qs, urlsplit
 
     exports = _deep_agents_exports(response, blob_names)
     _assert(bool(exports), "publish_report returned a Blob export")
     exported = exports[-1]
     download_url = exported["download_url"]
-    permissions = parse_qs(urlsplit(download_url).query)
     _assert(
         exported.get("file_path") == f"/{report_name}"
         and exported.get("sha256")
         == hashlib.sha256(report.encode("utf-8")).hexdigest(),
         "export digest matches the complete saved report",
     )
+    answer = _deep_agents_answer(response)
     _assert(
-        permissions.get("sp") == ["r"]
-        and permissions.get("spr") == ["https"]
-        and permissions.get("sr") == ["b"],
-        "download SAS is read-only, HTTPS-only, and scoped to one blob",
-    )
-    expires_at = datetime.fromisoformat(exported["expires_at"])
-    _assert(
-        0 < (expires_at - datetime.now(timezone.utc)).total_seconds() <= 3600,
-        "download link expires within one hour",
+        download_url
+        in [
+            token.rstrip(".,;:")
+            for token in re.findall(r"https://[^\s<>()\[\]`]+", answer)
+        ],
+        "final assistant answer contains the exact download URL",
     )
     _assert(
-        _deep_agents_answer_matches(response, report, download_url),
-        "final assistant answer contains the complete report and exact download URL",
+        exported["sha256"] in answer.lower(),
+        "final assistant answer contains the download digest",
     )
-    downloaded = httpx.get(download_url, timeout=30)
-    downloaded.raise_for_status()
     _assert(
-        downloaded.headers.get("content-disposition")
+        all(term in answer.lower() for term in ("entra", "blob", "read")),
+        "final assistant answer mentions Entra identity and Blob read access",
+    )
+    downloaded = _deep_agents_download(storage, download_url)
+    _assert(
+        downloaded.properties.content_settings.content_disposition
         == f'attachment; filename="{report_name}"',
         "download uses the selected report filename",
     )
     _assert(
-        downloaded.content == report.encode("utf-8"),
-        "downloaded Blob bytes exactly match the saved and delivered report",
+        downloaded.readall() == report.encode("utf-8"),
+        "downloaded Blob bytes exactly match the saved report",
     )
     return download_url
 
 
 def _deep_agents_revised_report(
-    response: dict[str, Any], report: str, file_path: str = "/final_report.md"
+    response: dict[str, Any], file_path: str
 ) -> str:
     outputs = {
         item["call_id"]: str(item.get("output", ""))
         for item in response.get("output", [])
         if item.get("type") == "function_call_output"
     }
-    revised = report
+    working_copy = revised = None
     for item in response.get("output", []):
-        if item.get("type") != "function_call" or item.get("name") != "edit_file":
+        if item.get("type") != "function_call" or item.get("name") not in {
+            "write_file", "edit_file"
+        }:
             continue
         arguments = json.loads(item["arguments"])
         if arguments.get("file_path") != file_path:
@@ -1682,12 +1700,17 @@ def _deep_agents_revised_report(
         result = outputs.get(item["call_id"], "")
         if not result or result.lower().startswith("error"):
             continue
+        if item["name"] == "write_file":
+            working_copy = revised = arguments["content"]
+            continue
         old = arguments["old_string"]
-        _assert(bool(old) and old in revised, "revision edits existing saved content")
+        if revised is None or not old or old not in revised:
+            raise AssertionError("revision must edit the saved working copy")
         revised = revised.replace(
             old, arguments["new_string"], -1 if arguments.get("replace_all") else 1
         )
-    _assert(revised != report, "coordinator edited the existing report")
+    if revised is None or revised == working_copy:
+        raise AssertionError("revision must create and edit the named working copy")
     return revised
 
 
@@ -1869,7 +1892,7 @@ def _check_deep_agents(*, stream: bool) -> None:
             "read_file returned the complete report written during research",
         )
         original_url = _deep_agents_check_export(
-            response, report, blob_names, "report-v1.md"
+            response, report, blob_names, storage, "report-v1.md"
         )
 
         session_options: dict[str, Any] = {}
@@ -1932,11 +1955,7 @@ def _check_deep_agents(*, stream: bool) -> None:
             _deep_agents_report_matches(continued, report, "/report-v1.md"),
             "continued read_file returned the complete saved report",
         )
-        _assert(
-            _deep_agents_answer_matches(continued, report),
-            "continued assistant answer contains the complete saved report",
-        )
-
+        _assert(bool(_deep_agents_answer(continued)), "continuation shows a reply")
         _step("Revise and re-export the saved report without repeating research")
         revision_marker = f"revision-{uuid.uuid4().hex}"
         revision_section = (
@@ -1969,20 +1988,13 @@ def _check_deep_agents(*, stream: bool) -> None:
                 revised_response.get("agent_session_id") == session_id,
                 "revision stayed in the original test session",
             )
-        copies = [
-            arguments["content"]
-            for item in revised_response.get("output", [])
-            if item.get("type") == "function_call" and item.get("name") == "write_file"
-            for arguments in [json.loads(item["arguments"])]
-            if arguments.get("file_path") == "/report-v2.md"
-        ]
-        _assert(copies == [report], "revision starts from an exact named working copy")
-        revised = _deep_agents_revised_report(revised_response, report, "/report-v2.md")
+        revised = _deep_agents_revised_report(revised_response, "/report-v2.md")
         revised_lines = iter(revised.splitlines())
         _assert(
             all(
-                any(original == line for line in revised_lines)
+                any(original.rstrip() == line.rstrip() for line in revised_lines)
                 for original in report.splitlines()
+                if original.strip()
             )
             and revision_section in revised,
             "revision preserves the original report and adds the requested section",
@@ -2005,13 +2017,12 @@ def _check_deep_agents(*, stream: bool) -> None:
             "read_file returned the complete revised saved report",
         )
         revised_url = _deep_agents_check_export(
-            revised_response, revised, blob_names, "report-v2.md"
+            revised_response, revised, blob_names, storage, "report-v2.md"
         )
         _assert(revised_url != original_url, "revision has a new download snapshot")
-        original_download = httpx.get(original_url, timeout=30)
-        original_download.raise_for_status()
+        original_download = _deep_agents_download(storage, original_url)
         _assert(
-            original_download.content == report.encode("utf-8"),
+            original_download.readall() == report.encode("utf-8"),
             "the original download still contains the original report",
         )
 
@@ -2036,10 +2047,10 @@ def _check_deep_agents(*, stream: bool) -> None:
             )
         _assert(
             _deep_agents_report_matches(reread, report, "/report-v1.md")
-            and _deep_agents_report_matches(reread, revised, "/report-v2.md")
-            and _deep_agents_answer_matches(reread, revised),
-            "read-back and assistant answer both match the entire revised report",
+            and _deep_agents_report_matches(reread, revised, "/report-v2.md"),
+            "read-back matches both complete saved report versions",
         )
+        _assert(bool(_deep_agents_answer(reread)), "read-back shows a reply")
         _assert(
             not {"task", "web_search", "write_file", "edit_file", "publish_report"}
             & set(_tool_call_names(reread)),

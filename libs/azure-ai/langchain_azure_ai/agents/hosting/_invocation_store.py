@@ -94,6 +94,10 @@ def _should_replace(
         return True
     if current.get("status") in _TERMINAL_STATUSES:
         return False
+    # A recovered attempt numbers events from a new replay stream when the
+    # previous one didn't survive the restart.
+    if incoming.get("status") in _TERMINAL_STATUSES:
+        return True
     return _sequence_number(incoming) > _sequence_number(current)
 
 

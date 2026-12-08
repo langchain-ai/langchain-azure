@@ -1450,6 +1450,56 @@ async def test_recovered_completed_invocation_tolerates_closed_stream() -> None:
     assert captured == {}
 
 
+@pytest.mark.asyncio
+async def test_recovery_without_replay_stream_persists_completion() -> None:
+    captured: dict[str, object] = {}
+    server = InvocationsHostServer(
+        make_recovery_probe_graph(captured),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+    assert server._invocation_state_store is not None
+    invocation_id = f"lost-stream-{uuid.uuid4()}"
+    session_id = "lost-stream-session"
+    event_stream = await streams.get_or_create(invocation_id)
+    await server._emit_invocation_status(
+        event_stream,
+        invocation_id=invocation_id,
+        session_id=session_id,
+        status="in_progress",
+    )
+    await _set_recovery_state(
+        server,
+        invocation_id,
+        {"invocation_response": "Recovered", "invocation_output": []},
+    )
+    # The replay stream doesn't survive a restart on another replica.
+    await streams.delete(invocation_id)
+    context = TaskContext(
+        task_id=session_id,
+        session_id=session_id,
+        input={
+            "invocation_id": invocation_id,
+            "session_id": session_id,
+            "message": "hi",
+            "stream": False,
+        },
+        input_id=invocation_id,
+        entry_mode="recovered",
+    )
+
+    try:
+        result = await server._execute_task_invocation(context)
+    finally:
+        await streams.delete(invocation_id)
+
+    assert result["status"] == "completed"
+    assert captured == {}
+    stored = await server._invocation_state_store.get(invocation_id)
+    assert stored is not None
+    assert stored["status"] == "completed"
+    assert stored["response"] == "Recovered"
+
+
 @pytest.mark.parametrize(
     "ambient_context",
     [

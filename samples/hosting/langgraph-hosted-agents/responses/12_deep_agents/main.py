@@ -24,8 +24,6 @@ async def main() -> None:
     """Keep application resources alive until the Responses host shuts down."""
     load_dotenv(Path(__file__).with_name(".env"))
     logging.basicConfig(level=logging.INFO)
-    os.environ.setdefault("AZURE_TRACING_GEN_AI_CONTENT_RECORDING_ENABLED", "false")
-    os.environ.setdefault("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "false")
     with DefaultAzureCredential() as credential:
         if os.environ.get("OTEL_SDK_DISABLED", "").lower() != "true":
             enable_auto_tracing(

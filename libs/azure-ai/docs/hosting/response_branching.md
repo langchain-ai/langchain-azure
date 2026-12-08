@@ -146,7 +146,7 @@ The current checkpointed paths differ during parent selection and validation:
 
 | Stage | Ordinary checkpointed continuation | Branching |
 | --- | --- | --- |
-| Select starting state | Read the conversation-chain checkpoint when available; otherwise use the thread's latest checkpoint. | Load the named parent's exact final checkpoint from its stored response reference. |
+| Select starting state | With `conversation` or steering, read the conversation-chain checkpoint. With only `previous_response_id`, read the completed parent's stored response reference. Otherwise use the thread's latest checkpoint. | Load the named parent's exact final checkpoint from its stored response reference. |
 | Validate graph state | A paused graph can accept matching tool results or approval decisions. | Require a completed parent response and a finished graph under the parent eligibility rules. |
 
 Between selection and finalization, both paths run the graph with current input
@@ -201,10 +201,10 @@ Implementation details live with the code:
 
 The remaining work is:
 
-- Align ordinary continuation with branching for requests using
-  `previous_response_id`: select the referenced response's checkpoint and
-  skip all reads and writes to `conversation_chain_store`. Requests using
-  `conversation` continue to use the conversation-chain checkpoint.
+- Extend parent checkpoint selection, which ordinary continuation already uses
+  for `previous_response_id` without `conversation` or steering, to
+  `steerable_conversations=True`, and skip `conversation_chain_store` there too.
+  Requests using `conversation` continue to use the conversation-chain checkpoint.
 - Validate parent outputs for unanswered tool calls as well as checking graph
   completion.
 - Reject requests combining `previous_response_id` and `conversation` with

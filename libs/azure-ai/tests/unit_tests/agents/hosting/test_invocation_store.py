@@ -117,6 +117,20 @@ async def test_terminal_state_cannot_regress(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_terminal_state_replaces_active_state_with_higher_sequence(
+    tmp_path: Path,
+) -> None:
+    store = FileInvocationStateStore(tmp_path)
+    await store.set(_envelope(status="in_progress", sequence_number=6))
+    # A recovered attempt numbers events from a new, empty replay stream.
+    terminal = _envelope(status="completed", sequence_number=1)
+
+    await store.set(terminal)
+
+    assert await store.get("invocation-1") == terminal
+
+
+@pytest.mark.asyncio
 async def test_foundry_store_uses_current_user_partition(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

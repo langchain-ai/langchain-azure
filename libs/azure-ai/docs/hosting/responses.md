@@ -37,7 +37,7 @@ positional or keyword argument; all other constructor parameters are keyword-onl
 | `options` | `ResponsesServerOptions \| None` | `None` | Configure the app created when `app=None`. If omitted, use default [`ResponsesServerOptions`](https://learn.microsoft.com/en-us/python/api/azure-ai-agentserver-responses/azure.ai.agentserver.responses.responsesserveroptions?view=azure-python): `resilient_background=False` and `steerable_conversations=False`. With an existing `app`, these two fields must match the values used to create it; they are not inferred or checked. |
 | `store` | `ResponseProviderProtocol \| None` | `None` | Configure response storage when `app=None`; ignored when an existing `app` is supplied. If omitted with `app=None`, uses [`FileResponseStore`](https://learn.microsoft.com/en-us/python/api/azure-ai-agentserver-responses/azure.ai.agentserver.responses.fileresponsestore?view=azure-python) (JSON files) locally, or [`FoundryStorageProvider`](https://learn.microsoft.com/en-us/python/api/azure-ai-agentserver-responses/azure.ai.agentserver.responses.foundrystorageprovider?view=azure-python) (Foundry storage API) when hosted in [Microsoft Foundry](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/hosted-agents). |
 | `conversation_chain_store` | `ConversationChainStoreProtocol \| None` | `None` | If not specified, uses [`FoundryConversationChainStore`](../../langchain_azure_ai/agents/hosting/_responses/conversation_chain_store.py), backed by the [durable state store](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/agent-state-store), to retain the [checkpoint](https://docs.langchain.com/oss/python/langgraph/persistence#checkpoints) reference for the next linear turn. |
-| `enable_response_branching` | `bool` | `False` | Continue from a named response's exact graph checkpoint. |
+| `enable_response_branching` | `bool` | `False` | Require `previous_response_id` requests to start from the named response's exact graph checkpoint, and reject parents that can't provide one. |
 | `prefix` | `str` | `""` | Add a prefix to the protocol routes when `app=None`; ignored when an existing `app` is supplied. |
 | `applicationinsights_connection_string` | `str \| None` | `None` | Configure Application Insights when `app=None`; ignored when an existing `app` is supplied. |
 | `graceful_shutdown_timeout` | `int \| None` | `None` | Configure graceful shutdown when `app=None`; ignored when an existing `app` is supplied. |
@@ -149,9 +149,13 @@ the host resolves the parent's conversation or root thread. Threads are scoped
 to the platform user when that identity is available. An in-memory saver keeps
 state within one process; a persistent saver is needed across restarts.
 
-Ordinary checkpointed continuation uses the saved conversation-chain checkpoint
-when available. Without one, LangGraph selects the latest checkpoint in the
-thread. Exact selection of an older response's checkpoint requires branching.
+With `conversation` or steering, ordinary checkpointed continuation uses the
+saved conversation-chain checkpoint. With only `previous_response_id`, it uses
+the checkpoint saved with the completed parent response. When no such checkpoint
+is available, or the parent is paused on an interrupt, LangGraph selects the
+latest checkpoint in the thread. Restoring a paused parent's checkpoint again
+would let a repeated answer rerun an approved action. Branching rejects those
+parents instead.
 
 ### Storage choices
 
