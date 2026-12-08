@@ -75,12 +75,8 @@ class AzureAITextToSpeechTool(BaseTool, AIServicesService):
                 endpoint=self.endpoint,
             )
         else:
-            # TokenCredential — acquire a bearer token for Cognitive Services
-            token = credential.get_token(  # type: ignore[union-attr]
-                "https://cognitiveservices.azure.com/.default"
-            ).token
             self._speech_config = speechsdk.SpeechConfig(
-                auth_token=token,
+                token_credential=credential,
                 endpoint=self.endpoint,
             )
         return self
