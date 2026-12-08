@@ -181,6 +181,40 @@ def _validate_endpoint_url(url: str, param_name: str) -> None:
             )
 
 
+def _apply_client_options(
+    values: dict, sync_openai: OpenAI, async_openai: AsyncOpenAI
+) -> Tuple[OpenAI, AsyncOpenAI]:
+    """Apply user supplied client options to pre-built OpenAI clients.
+
+    The clients built by :func:`_configure_openai_credential_values` are
+    stored on the model, so the parent class never creates its own clients
+    and would otherwise ignore these options.  Options that are ``None`` are
+    skipped.  ``default_headers`` and ``default_query`` are merged with the
+    ones already set on the clients (user agent header, ``api-version``).
+
+    Args:
+        values: The raw model values passed to the validator.
+        sync_openai: The pre-built synchronous OpenAI client.
+        async_openai: The pre-built asynchronous OpenAI client.
+
+    Returns:
+        The ``(sync_openai, async_openai)`` clients with the options applied.
+    """
+    options: dict = {}
+    timeout = values.get("timeout")
+    if timeout is None:
+        timeout = values.get("request_timeout")
+    if timeout is not None:
+        options["timeout"] = timeout
+    for key in ("max_retries", "default_headers", "default_query"):
+        if values.get(key) is not None:
+            options[key] = values[key]
+
+    if not options:
+        return sync_openai, async_openai
+    return sync_openai.with_options(**options), async_openai.with_options(**options)
+
+
 def _configure_openai_credential_values(
     values: dict,
     force_openai_service_endpoint: bool = False,
@@ -337,7 +371,7 @@ def _configure_openai_credential_values(
         )
 
         values["project_endpoint"] = project_endpoint
-        return values, (sync_openai, async_openai)
+        return values, _apply_client_options(values, sync_openai, async_openai)
 
     # -- Direct-endpoint path -------------------------------------------- #
     elif endpoint:
@@ -395,7 +429,7 @@ def _configure_openai_credential_values(
             else:
                 return values, None
 
-            return values, (sync_openai, async_openai)
+            return values, _apply_client_options(values, sync_openai, async_openai)
 
         # No api_version — construct clients without a default_query.
         _ua_headers = {"x-ms-useragent": "langchain-azure-ai"}
@@ -415,7 +449,7 @@ def _configure_openai_credential_values(
                 base_url=endpoint,
                 default_headers=_ua_headers,
             )
-            return values, (sync_openai, async_openai)
+            return values, _apply_client_options(values, sync_openai, async_openai)
         elif isinstance(credential, TokenCredential):
             sync_openai = openai.OpenAI(
                 api_key=_make_token_provider(credential),
@@ -427,7 +461,7 @@ def _configure_openai_credential_values(
                 base_url=endpoint,
                 default_headers=_ua_headers,
             )
-            return values, (sync_openai, async_openai)
+            return values, _apply_client_options(values, sync_openai, async_openai)
 
     return values, None
 
