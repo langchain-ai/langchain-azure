@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -19,6 +20,7 @@ pytest.importorskip("langchain_core")
 
 from langchain_core.agents import AgentAction  # noqa: E402
 from langchain_core.callbacks import (  # noqa: E402
+    BaseCallbackHandler,
     CallbackManagerForLLMRun,
     CallbackManagerForRetrieverRun,
 )
@@ -33,7 +35,7 @@ from langchain_core.messages import (  # noqa: E402
 )
 from langchain_core.outputs import ChatGeneration, Generation, LLMResult  # noqa: E402
 from langchain_core.retrievers import BaseRetriever  # noqa: E402
-from langchain_core.runnables import RunnableConfig  # noqa: E402
+from langchain_core.runnables import RunnableConfig, RunnableLambda  # noqa: E402
 from langchain_core.tools import StructuredTool, ToolException  # noqa: E402
 from opentelemetry import trace as otel_trace  # noqa: E402
 from opentelemetry.sdk.resources import Resource  # noqa: E402
@@ -4405,3 +4407,169 @@ def test_empty_conversation_id_metadata_keeps_thread_id_fallback(
         spans_by_name["invoke_agent step_plain"].attributes.get(key) == "checkpoint-id"
     )
     assert key not in spans_by_name["invoke_agent standalone"].attributes
+
+
+async def test_async_ainvoke_propagates_inherited_agent_context_to_create_task(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Async callbacks must run inline so _inherited_agent_context propagates to
+    tasks spawned via asyncio.create_task() without leaking to subsequent
+    unrelated root invocations in the same task."""
+    from opentelemetry import context as otel_context
+
+    monkeypatch.setattr(tracing, "set_span_in_context", otel_trace.set_span_in_context)
+    tracer = tracing.AzureAIOpenTelemetryTracer(auto_configure_azure_monitor=False)
+
+    async def run_worker(_: dict[str, Any]) -> dict[str, Any]:
+        return {"messages": [AIMessage(content="done")]}
+
+    worker = RunnableLambda(run_worker, name="worker")
+
+    async def run_planner(_: dict[str, Any]) -> dict[str, Any]:
+        task = asyncio.create_task(
+            worker.ainvoke(
+                {"messages": [HumanMessage(content="work")]},
+                config=RunnableConfig(
+                    callbacks=[tracer],
+                    metadata={"otel_agent_span": True, "agent_name": "worker"},
+                ),
+            )
+        )
+        return await task
+
+    planner = RunnableLambda(run_planner, name="planner")
+    unrelated = RunnableLambda(run_worker, name="unrelated")
+
+    inherited_token = tracing._inherited_agent_context.set(None)
+    try:
+        await planner.ainvoke(
+            {"messages": [HumanMessage(content="plan")]},
+            config=RunnableConfig(
+                callbacks=[tracer],
+                metadata={"otel_agent_span": True, "agent_name": "planner"},
+            ),
+        )
+        # Clear only OTel's ambient context (not _inherited_agent_context) so
+        # any leftover instrumentor from earlier tests (e.g. hosting tests)
+        # cannot attach its own leaked ambient span as unrelated's parent.
+        ambient_token = otel_context.attach(otel_context.Context())
+        try:
+            await unrelated.ainvoke(
+                {"messages": [HumanMessage(content="fresh")]},
+                config=RunnableConfig(
+                    callbacks=[tracer],
+                    metadata={"otel_agent_span": True, "agent_name": "unrelated"},
+                ),
+            )
+        finally:
+            otel_context.detach(ambient_token)
+    finally:
+        tracing._inherited_agent_context.reset(inherited_token)
+
+    spans_by_name = {span.name: span for span in span_exporter.get_finished_spans()}
+    planner_span = spans_by_name["invoke_agent planner"]
+    worker_span = spans_by_name["invoke_agent worker"]
+    unrelated_span = spans_by_name["invoke_agent unrelated"]
+    assert worker_span.parent is not None
+    assert planner_span.context is not None
+    assert worker_span.context is not None
+    assert unrelated_span.context is not None
+    assert worker_span.parent.span_id == planner_span.context.span_id
+    assert worker_span.context.trace_id == planner_span.context.trace_id
+    assert unrelated_span.parent is None
+    assert unrelated_span.context.trace_id != planner_span.context.trace_id
+
+
+def test_deferred_inherited_context_reset_separates_same_context_and_detached_child(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When on_chain_end runs in a copied context without Task.get_context()
+    (e.g. Python 3.11 @shielded), a subsequent root in the same context must
+    not inherit the ended span, while a child context copied before end still
+    links via its detached SpanContext."""
+    import contextvars
+
+    monkeypatch.setattr(tracing, "set_span_in_context", otel_trace.set_span_in_context)
+    tracer = tracing.AzureAIOpenTelemetryTracer(auto_configure_azure_monitor=False)
+
+    inherited_token = tracing._inherited_agent_context.set(None)
+    try:
+        planner_run = uuid4()
+        tracer.on_chain_start(
+            {"name": "planner"},
+            {"messages": [HumanMessage(content="plan")]},
+            run_id=planner_run,
+            metadata={"otel_agent_span": True, "agent_name": "planner"},
+        )
+        # Snapshot before parent ends (simulates asyncio.create_task()).
+        detached_child_ctx = contextvars.copy_context()
+
+        # Simulate @shielded on_chain_end executing in a copied context with
+        # no Task.get_context() available.
+        contextvars.copy_context().run(
+            tracer.on_chain_end, {"messages": []}, run_id=planner_run
+        )
+
+        # Unrelated root in the original context must NOT inherit planner.
+        unrelated_run = uuid4()
+        tracer.on_chain_start(
+            {"name": "unrelated"},
+            {"messages": [HumanMessage(content="fresh")]},
+            run_id=unrelated_run,
+            metadata={"otel_agent_span": True, "agent_name": "unrelated"},
+        )
+        tracer.on_chain_end({"messages": []}, run_id=unrelated_run)
+
+        # Detached child copied before planner ended MUST still link to planner.
+        worker_run = uuid4()
+
+        def run_detached_worker() -> None:
+            tracer.on_chain_start(
+                {"name": "worker"},
+                {"messages": [HumanMessage(content="work")]},
+                run_id=worker_run,
+                metadata={"otel_agent_span": True, "agent_name": "worker"},
+            )
+            tracer.on_chain_end({"messages": []}, run_id=worker_run)
+
+        detached_child_ctx.run(run_detached_worker)
+    finally:
+        tracing._inherited_agent_context.reset(inherited_token)
+
+    spans_by_name = {span.name: span for span in span_exporter.get_finished_spans()}
+    planner_span = spans_by_name["invoke_agent planner"]
+    unrelated_span = spans_by_name["invoke_agent unrelated"]
+    worker_span = spans_by_name["invoke_agent worker"]
+    assert planner_span.context is not None
+    assert unrelated_span.context is not None
+    assert worker_span.context is not None
+    assert unrelated_span.parent is None
+    assert unrelated_span.context.trace_id != planner_span.context.trace_id
+    assert worker_span.parent is not None
+    assert worker_span.parent.span_id == planner_span.context.span_id
+    assert worker_span.context.trace_id == planner_span.context.trace_id
+
+
+async def test_async_text_completion_llm_span_with_inline_sibling_handler(
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    """Async text completion spans must still be emitted when another handler
+    with run_inline=True (such as LangChainTracer) is registered alongside."""
+
+    class InlineSiblingHandler(BaseCallbackHandler):
+        run_inline: bool = True
+
+    tracer = tracing.AzureAIOpenTelemetryTracer(auto_configure_azure_monitor=False)
+
+    result = await CompletionLLM().ainvoke(
+        "hi",
+        config=RunnableConfig(callbacks=[InlineSiblingHandler(), tracer]),
+    )
+
+    assert result == "ok"
+    (span,) = span_exporter.get_finished_spans()
+    assert span.name == "text_completion gpt-35-turbo-instruct"
+    assert span.status.status_code == StatusCode.OK
+    assert not tracer._spans

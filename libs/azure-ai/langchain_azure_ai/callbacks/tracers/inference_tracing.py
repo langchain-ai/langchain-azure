@@ -24,13 +24,14 @@ to instrument your applications.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.metadata
 import json
 import logging
 import os
 import time
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import asdict, dataclass, field, is_dataclass
 from inspect import signature
 from threading import Lock
@@ -1309,6 +1310,13 @@ class _SpanRecord:
 class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
     """LangChain callback handler that emits OpenTelemetry GenAI spans."""
 
+    # All callback hooks perform in-memory OTel span/metric operations without
+    # blocking I/O. Running inline preserves ContextVar propagation across
+    # async tasks, avoids per-token thread-pool hops, and prevents
+    # AsyncCallbackManager.on_llm_start from skipping non-inline handlers when
+    # another inline handler is registered.
+    run_inline: bool = True
+
     _azure_monitor_configured: bool = False
     _configure_lock: Lock = Lock()
     _schema_url: str = Schemas.V1_38_0.value
@@ -1467,6 +1475,9 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         self._langgraph_root_by_thread: Dict[str, str] = {}
         self._agent_stack_by_thread: Dict[str, List[str]] = {}
         self._goto_parent_by_thread: Dict[str, List[str]] = {}
+        self._stale_inherited_ctx_tokens: Dict[
+            str, Token[Optional[Tuple[str, Any]]]
+        ] = {}
 
     @contextmanager
     def use_propagated_context(
@@ -3032,8 +3043,12 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             else:
                 # Try inherited context from asyncio.create_task() before
                 # falling through to the ambient OTel span.
-                inherited = _inherited_agent_context.get(None)
-                if inherited is not None and operation == "invoke_agent":
+                inherited = (
+                    self._resolve_inherited_agent_context()
+                    if operation == "invoke_agent"
+                    else None
+                )
+                if inherited is not None:
                     inherited_run_key, inherited_span_ctx = inherited
                     # If the parent span is still alive, use it directly.
                     if inherited_run_key in self._spans:
@@ -3118,6 +3133,10 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         if operation == "invoke_agent":
             token = _inherited_agent_context.set((run_key, span.get_span_context()))
             span_record.stash["_inherited_ctx_token"] = token
+            try:
+                span_record.stash["_inherited_ctx_task"] = asyncio.current_task()
+            except RuntimeError:
+                pass
         if thread_key:
             span_record.stash["thread_id"] = thread_key
             if (
@@ -3138,6 +3157,26 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
                 parent_source,
                 list(stack or []),
             )
+
+    def _resolve_inherited_agent_context(self) -> Optional[Tuple[str, Any]]:
+        """Return inherited agent context, clearing stale tokens in the same Context."""
+        while True:
+            inherited = _inherited_agent_context.get(None)
+            if inherited is None:
+                return None
+            inherited_run_key = inherited[0]
+            with self._lock:
+                stale_token = self._stale_inherited_ctx_tokens.get(inherited_run_key)
+            if stale_token is None:
+                return inherited
+            try:
+                _inherited_agent_context.reset(stale_token)
+            except ValueError:
+                # Running in a copied child context (e.g. asyncio.create_task
+                # spawned before the parent ended); keep for detached linking.
+                return inherited
+            with self._lock:
+                self._stale_inherited_ctx_tokens.pop(inherited_run_key, None)
 
     def _end_span(
         self,
@@ -3186,19 +3225,36 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         record.span.end()
         # Reset inherited agent context if this span set it, preventing
         # leakage to subsequent unrelated root agents in the same task.
-        # The reset may fail with ValueError when on_chain_start and
-        # on_chain_end execute in different threads (common in LangGraph
-        # thread-pool dispatch) because ContextVar tokens are bound to
-        # the context that created them.  In that case we silently skip
-        # the reset — the next _inherited_agent_context.set() inside
-        # _start_span will overwrite anyway.
+        # AsyncCallbackManagerForChainRun.on_chain_end/error is @shielded and
+        # executes in a copied context, so a direct reset raises ValueError.
+        # On Python 3.12+ we reset the token inside the originating task's
+        # context (which is suspended awaiting this callback); otherwise we
+        # defer the reset so the next root invocation in that same context
+        # clears it without disturbing detached child tasks.
         ctx_token = record.stash.get("_inherited_ctx_token")
         if ctx_token is not None:
+            reset_ok = False
             try:
                 _inherited_agent_context.reset(ctx_token)
+                reset_ok = True
             except ValueError:
+                origin_task = record.stash.get("_inherited_ctx_task")
+                get_ctx = getattr(origin_task, "get_context", None)
+                if callable(get_ctx):
+                    try:
+                        get_ctx().run(_inherited_agent_context.reset, ctx_token)
+                        reset_ok = True
+                    except (ValueError, RuntimeError):
+                        pass
+            if not reset_ok:
+                with self._lock:
+                    self._stale_inherited_ctx_tokens[record.run_id] = ctx_token
+                    if len(self._stale_inherited_ctx_tokens) > 1024:
+                        self._stale_inherited_ctx_tokens.pop(
+                            next(iter(self._stale_inherited_ctx_tokens))
+                        )
                 LOGGER.debug(
-                    "Skipping ContextVar reset for inherited agent "
+                    "Deferred ContextVar reset for inherited agent "
                     "context in different execution context: %s",
                     run_id,
                 )
