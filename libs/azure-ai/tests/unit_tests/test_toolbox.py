@@ -212,13 +212,21 @@ class TestAzureAIProjectToolboxApproval:
 
 
 class TestAzureAIProjectToolboxTools:
-    @pytest.mark.parametrize("domain", ["azure-apim.net", "azure-apihub.net"])
-    async def test_loading_finds_consent_in_nested_error(self, domain: str) -> None:
-        url = f"https://logic-region.consent.{domain}/login?data=test"
+    @pytest.mark.parametrize(
+        ("domain", "message_format"),
+        [
+            ("azure-apim.net", 'tools/list failed: {{"message":"{url}"}}'),
+            ("azure-apihub.net", "Consent required ({url})."),
+        ],
+    )
+    async def test_loading_finds_consent_in_nested_error(
+        self, domain: str, message_format: str
+    ) -> None:
+        url = f"https://logic-region.consent.{domain}/login?state=(opaque)&code=abc"
         consent = RuntimeError("Consent required")
         consent.error = SimpleNamespace(  # type: ignore[attr-defined]
             code=-32006,
-            message=f'tools/list failed: {{"message":"{url}"}}',
+            message=message_format.format(url=url),
         )
         error = ExceptionGroup(
             "outer", [RuntimeError("unrelated"), ExceptionGroup("inner", [consent])]
@@ -254,7 +262,12 @@ class TestAzureAIProjectToolboxTools:
 
     @pytest.mark.parametrize(
         "url",
-        ["http://example.test/login", "https://user@example.test/login"],
+        [
+            "http://example.test/login",
+            "https://user@example.test/login",
+            "https://example.test:invalid/login",
+            "https://example.test:65536/login",
+        ],
     )
     async def test_loading_rejects_invalid_consent_url(self, url: str) -> None:
         error = RuntimeError("Consent required")
@@ -274,7 +287,7 @@ class TestAzureAIProjectToolboxTools:
     async def test_nested_consent_survives_tool_execution(self) -> None:
         from langchain_core.tools import StructuredTool
 
-        url = "https://logic-region.consent.azure-apihub.net/login?data=test"
+        url = "https://logic-region.consent.azure-apihub.net/login?state=(opaque)"
         consent = RuntimeError("Consent required")
         consent.error = SimpleNamespace(  # type: ignore[attr-defined]
             code=-32006, message=url

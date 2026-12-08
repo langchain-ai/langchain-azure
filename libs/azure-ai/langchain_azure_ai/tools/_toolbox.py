@@ -246,9 +246,12 @@ def _extract_consent_url(exc: BaseException) -> str | None:
     if getattr(error_data, "code", None) == _CONSENT_ERROR_CODE:
         message = getattr(error_data, "message", "")
         if isinstance(message, str):
-            for url in re.findall(r"https://[^\s'\"<>()]+", message):
+            for opening, url in re.findall(r"(\()?(https://[^\s'\"<>]+)", message):
+                if opening:
+                    url = re.sub(r"\)[.,;:!?]*$", "", url)
                 try:
                     parsed = urlparse(url)
+                    _ = parsed.port
                     if parsed.hostname and parsed.username is None and "\\" not in url:
                         return url
                 except ValueError:
