@@ -40,7 +40,11 @@ class MainLifecycleTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def exercise(
-        self, failure: str | None, *, tracing_disabled: bool = False
+        self,
+        failure: str | None,
+        *,
+        tracing_disabled: bool = False,
+        content_setting: str | None = None,
     ) -> None:
         credential = MagicMock(spec=DefaultAzureCredential)
         credential.__enter__.return_value = credential
@@ -137,7 +141,10 @@ class MainLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 "AZURE_TRACING_GEN_AI_CONTENT_RECORDING_ENABLED",
                 "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT",
             ):
-                os.environ.pop(name, None)
+                if content_setting is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = content_setting
             for name, value in {
                 "load_dotenv": MagicMock(),
                 "DefaultAzureCredential": MagicMock(return_value=credential),
@@ -181,12 +188,12 @@ class MainLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         credential=credential, auto_configure_azure_monitor=True
                     )
                 self.assertEqual(
-                    os.environ["AZURE_TRACING_GEN_AI_CONTENT_RECORDING_ENABLED"],
-                    "false",
+                    os.environ.get("AZURE_TRACING_GEN_AI_CONTENT_RECORDING_ENABLED"),
+                    content_setting,
                 )
                 self.assertEqual(
-                    os.environ["OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"],
-                    "false",
+                    os.environ.get("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"),
+                    content_setting,
                 )
             finally:
                 endpoint.close()
@@ -218,6 +225,9 @@ class MainLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disabled_tracing_does_not_change_resource_ownership(self) -> None:
         await self.exercise(None, tracing_disabled=True)
+
+    async def test_explicit_content_opt_out_is_preserved(self) -> None:
+        await self.exercise(None, content_setting="false")
 
 
 if __name__ == "__main__":

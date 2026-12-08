@@ -233,7 +233,6 @@ class PublicationFailureWorkflowTests(unittest.TestCase):
             ):
                 storage = MagicMock()
                 storage.__enter__.return_value = storage
-                storage.account_name = "reports"
                 blobs: list[MagicMock] = []
 
                 def create_blob(
@@ -246,12 +245,7 @@ class PublicationFailureWorkflowTests(unittest.TestCase):
                     return blob
 
                 storage.get_blob_client.side_effect = create_blob
-                with (
-                    patch("report_export.BlobServiceClient", return_value=storage),
-                    patch(
-                        "report_export.generate_blob_sas", return_value="sp=r&sig=test"
-                    ),
-                ):
+                with patch("report_export.BlobServiceClient", return_value=storage):
                     model = ScriptedModel(
                         disable_streaming=True,
                         messages=iter(
@@ -355,8 +349,7 @@ class PublicationFailureWorkflowTests(unittest.TestCase):
                 ):
                     storage = MagicMock()
                     storage.__enter__.return_value = storage
-                    storage.account_name = "reports"
-                    storage.get_user_delegation_key.side_effect = error
+                    storage.get_blob_client.return_value.upload_blob.side_effect = error
                     with patch("report_export.BlobServiceClient", return_value=storage):
                         model = ScriptedModel(
                             disable_streaming=True,
@@ -449,7 +442,7 @@ class PublicationFailureWorkflowTests(unittest.TestCase):
                             self.assertEqual(len(errors), 1)
                             self.assertEqual(errors[0].status, "error")
                             self.assertIn("No download link", errors[0].content)
-                    storage.get_blob_client.assert_not_called()
+                            storage.get_blob_client.return_value.upload_blob.assert_called_once()
                     storage.__exit__.assert_called_once()
 
 

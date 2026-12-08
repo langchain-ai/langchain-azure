@@ -7,7 +7,6 @@ import hashlib
 import os
 import sys
 import unittest
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -42,7 +41,6 @@ class ReportExportTests(unittest.TestCase):
         self.addCleanup(self.environment.stop)
         self.storage = MagicMock()
         self.storage.__enter__.return_value = self.storage
-        self.storage.account_name = "reports"
         self.blobs: list[MagicMock] = []
 
         def create_blob(container: str, name: str) -> MagicMock:
@@ -58,19 +56,13 @@ class ReportExportTests(unittest.TestCase):
         )
         self.storage_factory = storage_patch.start()
         self.addCleanup(storage_patch.stop)
-        signature_patch = patch.object(
-            report_export,
-            "generate_blob_sas",
-            return_value="sp=r&spr=https&sr=b&sig=test",
-        )
-        self.sign = signature_patch.start()
-        self.addCleanup(signature_patch.stop)
         self.files: dict[str, dict[str, Any]] = {
             "/report-v1.md": {"content": REPORT, "encoding": "utf-8"},
             "/report-v2.md": {"content": REVISED, "encoding": "utf-8"},
             "/final_report.md": {"content": REPORT, "encoding": "utf-8"},
         }
-        self.tool = report_export.create_report_export_tool(MagicMock())
+        self.credential = MagicMock()
+        self.tool = report_export.create_report_export_tool(self.credential)
 
     def publish(self, report_name: str = "report-v1.md") -> ToolMessage:
         runtime = ToolRuntime(
@@ -101,8 +93,9 @@ class ReportExportTests(unittest.TestCase):
         self.assertEqual(second["file_path"], "/report-v2.md")
         self.assertNotEqual(first["download_url"], second["download_url"])
         self.assertEqual(second["sha256"], hashlib.sha256(REVISED.encode()).hexdigest())
-        self.assertTrue(first["download_url"].split("?")[0].endswith("/report-v1.md"))
-        self.assertTrue(second["download_url"].split("?")[0].endswith("/report-v2.md"))
+        for publication, blob in zip((first, second), self.blobs):
+            self.assertEqual(set(publication), {"file_path", "download_url", "sha256"})
+            self.assertEqual(publication["download_url"], blob.url)
         self.assertEqual(self.blobs[0].upload_blob.call_args.args, (REPORT.encode(),))
         self.assertEqual(self.blobs[1].upload_blob.call_args.args, (REVISED.encode(),))
         for blob, name in zip(self.blobs, ("report-v1.md", "report-v2.md")):
@@ -113,11 +106,9 @@ class ReportExportTests(unittest.TestCase):
                 f'attachment; filename="{name}"',
             )
         self.assertEqual(self.storage.get_blob_client.call_count, 2)
-        self.assertEqual(self.sign.call_args.kwargs["permission"].read, True)
-        self.assertEqual(self.sign.call_args.kwargs["protocol"], "https")
-        self.assertLessEqual(
-            datetime.fromisoformat(second["expires_at"]),
-            datetime.now(timezone.utc) + timedelta(hours=1),
+        self.storage.get_user_delegation_key.assert_not_called()
+        self.storage_factory.assert_called_with(
+            "https://reports.blob.core.windows.net", credential=self.credential
         )
 
     def test_schema_exposes_only_required_report_name(self) -> None:
@@ -131,22 +122,21 @@ class ReportExportTests(unittest.TestCase):
         self.assertEqual(self.blobs[0].upload_blob.call_args.args, (REPORT.encode(),))
 
     def test_expected_blob_failures_are_explicit_handled_tool_errors(self) -> None:
-        for operation in ("key", "upload"):
+        for operation in ("client", "upload"):
             for error_type in (
                 HttpResponseError,
                 ServiceRequestError,
                 ServiceResponseError,
             ):
                 with self.subTest(operation=operation, error=error_type.__name__):
-                    self.storage.get_user_delegation_key.side_effect = None
                     blob = MagicMock(
                         url="https://reports.blob.core.windows.net/reports/test.md"
                     )
                     self.storage.get_blob_client.side_effect = None
                     self.storage.get_blob_client.return_value = blob
                     target = (
-                        self.storage.get_user_delegation_key
-                        if operation == "key"
+                        self.storage.get_blob_client
+                        if operation == "client"
                         else blob.upload_blob
                     )
                     target.side_effect = error_type(
@@ -186,7 +176,7 @@ class ReportExportTests(unittest.TestCase):
         self.storage_factory.assert_not_called()
 
     def test_programming_errors_are_not_silently_handled(self) -> None:
-        self.storage.get_user_delegation_key.side_effect = TypeError("unexpected bug")
+        self.storage.get_blob_client.side_effect = TypeError("unexpected bug")
         with self.assertRaisesRegex(TypeError, "unexpected bug"):
             self.publish()
 
