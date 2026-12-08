@@ -121,6 +121,7 @@ _METADATA_RESPONSE = "invocation_response"
 _METADATA_OUTPUT = "invocation_output"
 _METADATA_CHECKPOINT_ID = "langgraph_checkpoint_id"
 _METADATA_CHECKPOINT_THREAD_ID = "langgraph_thread_id"
+_METADATA_GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id"
 _REPLAY_EVENT_TTL_SECONDS = 600.0
 _USER_ID_HEADER = "x-agent-user-id"
 _FOUNDRY_CALL_ID_HEADER = "x-agent-foundry-call-id"
@@ -736,6 +737,17 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         Sets ``configurable.thread_id`` from a user-scoped internal form of
         ``request.state.session_id`` so checkpointed conversations cannot
         collide across users that choose the same public session ID.
+        Sets ``metadata["gen_ai.conversation.id"]`` to ``None`` to align with
+        ``azure-ai-agentserver-invocations`` (which reports session correlation
+        via ``microsoft.session.id``) and prevent tracing from falling back to
+        the hashed internal ``thread_id``. To emit ``gen_ai.conversation.id``
+        on invocation spans, stamp it in an OpenTelemetry
+        ``SpanProcessor.on_start()`` (for example, from W3C baggage
+        ``azure.ai.agentserver.conversation_id``), or override this method
+        (and :meth:`build_task_runnable_config` when task-backed execution is
+        enabled), call ``config = super().build_runnable_config(request)``,
+        and set ``config["metadata"]["gen_ai.conversation.id"]`` (for example,
+        to ``request.state.session_id``).
 
         Args:
             request: The original Starlette request.
@@ -751,7 +763,10 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     public_session_id,
                     getattr(request.state, "user_id", None),
                 )
-            }
+            },
+            "metadata": {
+                _METADATA_GEN_AI_CONVERSATION_ID: None,
+            },
         }
 
     def build_task_runnable_config(
@@ -772,6 +787,16 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         The graph thread uses ``context.task_id``, the user-partitioned
         internal ID for the public session. The public ``session_id`` remains
         available in the invocation envelope and task input only.
+        ``metadata["gen_ai.conversation.id"]`` is set to ``None`` to align with
+        ``azure-ai-agentserver-invocations`` and prevent tracing from falling
+        back to the hashed internal ``thread_id``. To emit
+        ``gen_ai.conversation.id`` on task-backed invocation spans, stamp it
+        in an OpenTelemetry ``SpanProcessor.on_start()`` (for example, from
+        W3C baggage ``azure.ai.agentserver.conversation_id``), or override
+        this method (and :meth:`build_runnable_config` for direct execution),
+        call ``config = super().build_task_runnable_config(session_id, context)``,
+        and set ``config["metadata"]["gen_ai.conversation.id"]`` (for example,
+        to ``session_id``).
 
         The task context is transport-scoped rather than checkpointed graph
         state. Nodes can use it to inspect recovery, cancellation, steering,
@@ -793,7 +818,15 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             "invocation_context": context,
             "invocation_cancellation_signal": context.cancel,
         }
-        return cast(RunnableConfig, {"configurable": configurable})
+        return cast(
+            RunnableConfig,
+            {
+                "configurable": configurable,
+                "metadata": {
+                    _METADATA_GEN_AI_CONVERSATION_ID: None,
+                },
+            },
+        )
 
     def build_input(self, message: str) -> GraphInputT:
         """Build the runnable input from the parsed message.

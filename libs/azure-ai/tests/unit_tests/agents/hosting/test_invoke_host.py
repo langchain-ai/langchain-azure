@@ -12,6 +12,7 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -1134,6 +1135,76 @@ def test_resilient_foreground_invocation_honors_chain_precondition() -> None:
 
     assert second.status_code == 409, second.text
     assert "previous_invocation_id" in second.json()["error"]
+
+
+@pytest.mark.parametrize("session_id", ["public-session", None, ""])
+def test_build_runnable_config_omits_conversation_id_metadata(
+    session_id: str | None,
+) -> None:
+    server = InvocationsHostServer(make_checkpointed_echo_graph())
+    request = SimpleNamespace(
+        state=SimpleNamespace(session_id=session_id, user_id="user-a")
+    )
+
+    config = server.build_runnable_config(request)  # type: ignore[arg-type]
+
+    assert config["configurable"]["thread_id"] == _internal_session_id(
+        session_id if isinstance(session_id, str) else "default",
+        "user-a",
+    )
+    assert config["metadata"]["gen_ai.conversation.id"] is None
+
+
+@pytest.mark.parametrize("session_id", ["task-session", ""])
+def test_build_task_runnable_config_omits_conversation_id_metadata(
+    session_id: str,
+) -> None:
+    server = InvocationsHostServer(make_checkpointed_echo_graph())
+    context = SimpleNamespace(
+        task_id=_internal_session_id(session_id or "default", "user-a"),
+        cancel=asyncio.Event(),
+    )
+
+    config = server.build_task_runnable_config(session_id, context)  # type: ignore[arg-type]
+
+    assert config["configurable"]["thread_id"] == context.task_id
+    assert config["metadata"]["gen_ai.conversation.id"] is None
+
+
+async def test_invocations_host_tracer_end_to_end_omits_conversation_id() -> None:
+    pytest.importorskip("opentelemetry.sdk.trace")
+    pytest.importorskip("azure.monitor.opentelemetry")
+    from langchain_core.messages import HumanMessage
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from langchain_azure_ai.callbacks.tracers.inference_tracing import (
+        Attrs,
+        AzureAIOpenTelemetryTracer,
+    )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = AzureAIOpenTelemetryTracer(enable_content_recording=False)
+    tracer._tracer = provider.get_tracer("test")
+
+    server = InvocationsHostServer(make_checkpointed_echo_graph())
+    request = SimpleNamespace(
+        state=SimpleNamespace(session_id="public-session", user_id="user-a")
+    )
+    config = server.build_runnable_config(request)  # type: ignore[arg-type]
+    await server.graph.ainvoke(
+        {"messages": [HumanMessage(content="hello")]},
+        config={**config, "callbacks": [tracer]},
+    )
+
+    spans = exporter.get_finished_spans()
+    assert spans
+    assert all(Attrs.CONVERSATION_ID not in (span.attributes or {}) for span in spans)
 
 
 @pytest.mark.asyncio

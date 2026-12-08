@@ -135,6 +135,8 @@ async def _closing_stream(
 
 logger = logging.getLogger(__name__)
 
+_METADATA_GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id"
+
 StreamMode = Literal[
     "values",
     "updates",
@@ -803,6 +805,24 @@ class ResponsesHostServer:
         is exposed under ``configurable.response_context`` for transient
         execution facts such as recovery state.
 
+        ``metadata["gen_ai.conversation.id"]`` is set to the unscoped
+        conversation ID from the current request or context when present, and
+        to ``None`` otherwise so tracing aligns with
+        ``azure-ai-agentserver-responses`` and omits ``gen_ai.conversation.id``
+        rather than falling back to the internal ``thread_id``.
+
+        To emit ``gen_ai.conversation.id`` when the request does not include
+        ``conversation``, use one of the following:
+
+        - Pass ``conversation`` on the Responses API request for multi-turn
+          conversations.
+        - Stamp ``gen_ai.conversation.id`` in an OpenTelemetry
+          ``SpanProcessor.on_start()`` (for example, from W3C baggage).
+        - Override this method, call
+          ``config = await super().build_runnable_config(request, context)``,
+          and set ``config["metadata"]["gen_ai.conversation.id"]`` to your
+          desired value (for example, ``context.response_id`` or a custom ID).
+
         Configurable keys prefixed with ``__langchain_azure_`` are reserved for
         host implementation details. Subclasses can preserve root caching by
         calling ``await super().build_runnable_config(request, context)`` and
@@ -815,7 +835,15 @@ class ResponsesHostServer:
         Returns:
             A ``RunnableConfig`` dict.
         """
+        conversation_id = get_conversation_id(request) or context.conversation_id
+        tracing_conversation_id = (
+            conversation_id
+            if isinstance(conversation_id, str) and conversation_id
+            else None
+        )
+        config: RunnableConfig
         if self._is_response_branch(request, context):
+            checkpoint_ref = None
             if context.is_recovery and context.persisted_response is not None:
                 checkpoint_ref = TaskStorageManager.from_stream(
                     ResponseEventStream(
@@ -823,40 +851,43 @@ class ResponsesHostServer:
                         response=context.persisted_response,
                     )
                 ).recovery_checkpoint_ref
-                if checkpoint_ref is not None:
-                    return HostingRunnableConfig.create_from_checkpoint(
-                        checkpoint_ref, context
-                    ).runnable_config
-            return await self._response_branch_config(request, context)
-        hosting_config = await self._resolve_thread_config(request, context)
-        if not self._graph_has_checkpointer:
-            return hosting_config.runnable_config
-
-        previous_response_id = request.get("previous_response_id")
-        conversation_id = get_conversation_id(request) or context.conversation_id
-        if (
-            not context.is_recovery
-            and not (isinstance(previous_response_id, str) and previous_response_id)
-            and not (isinstance(conversation_id, str) and conversation_id)
-        ):
-            return hosting_config.runnable_config
-
-        if self._uses_parent_checkpoint(request, context):
-            checkpoint_ref = self._parent_checkpoint_ref(request, context)
-            # The resolved thread is scoped to the caller; never restore another.
-            thread_id = hosting_config.runnable_config["configurable"]["thread_id"]
-            if checkpoint_ref is not None and checkpoint_ref.thread_id != thread_id:
-                checkpoint_ref = None
+            if checkpoint_ref is not None:
+                config = HostingRunnableConfig.create_from_checkpoint(
+                    checkpoint_ref, context
+                ).runnable_config
+            else:
+                config = await self._response_branch_config(request, context)
         else:
-            checkpoint_ref = CheckpointRef.from_dict(
-                await self._conversation_chain_store.get(
-                    _scope_thread_id(context.conversation_chain_id, context),
-                    CONVERSATION_CHECKPOINT_KEY,
-                )
-            )
-        if checkpoint_ref is not None:
-            hosting_config = hosting_config.with_checkpoint_ref(checkpoint_ref)
-        return hosting_config.runnable_config
+            hosting_config = await self._resolve_thread_config(request, context)
+            previous_response_id = request.get("previous_response_id")
+            if self._graph_has_checkpointer and (
+                context.is_recovery
+                or (isinstance(previous_response_id, str) and previous_response_id)
+                or tracing_conversation_id is not None
+            ):
+                if self._uses_parent_checkpoint(request, context):
+                    checkpoint_ref = self._parent_checkpoint_ref(request, context)
+                    # The resolved thread is caller-scoped; never restore another.
+                    thread_id = hosting_config.runnable_config["configurable"][
+                        "thread_id"
+                    ]
+                    if (
+                        checkpoint_ref is not None
+                        and checkpoint_ref.thread_id != thread_id
+                    ):
+                        checkpoint_ref = None
+                else:
+                    checkpoint_ref = CheckpointRef.from_dict(
+                        await self._conversation_chain_store.get(
+                            _scope_thread_id(context.conversation_chain_id, context),
+                            CONVERSATION_CHECKPOINT_KEY,
+                        )
+                    )
+                if checkpoint_ref is not None:
+                    hosting_config = hosting_config.with_checkpoint_ref(checkpoint_ref)
+            config = hosting_config.runnable_config
+        config["metadata"] = {_METADATA_GEN_AI_CONVERSATION_ID: tracing_conversation_id}
+        return config
 
     def _uses_parent_checkpoint(
         self, request: CreateResponse, context: ResponseContext
