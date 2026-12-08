@@ -182,9 +182,10 @@ def _context_contains(target: _InheritedAgentContext) -> bool:
     while isinstance(entry, _InheritedAgentContext):
         if entry is target:
             return True
-        if entry.token is None:
+        token = entry.token
+        if token is None:
             return False
-        entry = entry.token.old_value
+        entry = token.old_value
     return False
 
 
@@ -208,11 +209,14 @@ def _unwind_ended_inherited_context(
         entry = _inherited_agent_context.get(None)
         if entry is None or not entry.ended:
             return True
-        if entry.token is None:
+        token = entry.token
+        if token is None:
             return unwound
         try:
-            _inherited_agent_context.reset(entry.token)
-        except ValueError:
+            _inherited_agent_context.reset(token)
+        except (ValueError, RuntimeError):
+            # This Context cannot reset a foreign token, which the origin
+            # may already have consumed.
             return unwound
         entry.token = None
         if mark_reset_in_origin:

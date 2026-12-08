@@ -3622,6 +3622,60 @@ def test_contextvar_reset_cross_thread_does_not_raise() -> None:
     assert str(agent_run) not in tracer._spans
 
 
+@pytest.mark.parametrize("check_stack", [True, False], ids=["contains", "resolve"])
+def test_inherited_context_handles_concurrent_origin_reset(
+    monkeypatch: pytest.MonkeyPatch, check_stack: bool
+) -> None:
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, get_ident
+
+    inherited = tracing._inherited_agent_context
+    parent = tracing._InheritedAgentContext(run_key="parent", span_context=None)
+    inherited.set(parent)
+    ended = tracing._InheritedAgentContext(
+        run_key="ended", span_context=None, parent_entry=parent, ended=True
+    )
+    ended.token = inherited.set(ended)
+    copied = contextvars.copy_context()
+
+    origin_thread = get_ident()
+    token_read = Event()
+    token_reset = Event()
+    getattribute = tracing._InheritedAgentContext.__getattribute__
+
+    def read_token(entry: tracing._InheritedAgentContext, name: str) -> Any:
+        value = getattribute(entry, name)
+        if (
+            entry is ended
+            and name == "token"
+            and value is not None
+            and get_ident() != origin_thread
+        ):
+            token_read.set()
+            assert token_reset.wait(timeout=5)
+        return value
+
+    def check_copied_context() -> None:
+        if check_stack:
+            assert tracing._context_contains(parent)
+        else:
+            assert tracing._resolve_inherited_agent_context() is ended
+            assert inherited.get() is ended
+
+    monkeypatch.setattr(tracing._InheritedAgentContext, "__getattribute__", read_token)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        worker = executor.submit(copied.run, check_copied_context)
+        try:
+            # Consume the token in its origin after the worker has read it.
+            assert token_read.wait(timeout=5)
+            assert tracing._unwind_ended_inherited_context(mark_reset_in_origin=True)
+            assert inherited.get() is parent
+        finally:
+            token_reset.set()
+        worker.result(timeout=5)
+
+
 def test_start_span_attributes_survive_sampler_that_drops_constructor_attrs() -> None:
     """Verify gen_ai attributes are applied via set_attribute after start_span.
 
