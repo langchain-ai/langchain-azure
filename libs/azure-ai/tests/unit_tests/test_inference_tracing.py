@@ -4783,6 +4783,39 @@ async def test_async_ainvoke_propagates_inherited_agent_context_to_create_task(
     assert unrelated_span.context.trace_id != planner_span.context.trace_id
 
 
+async def test_cross_context_end_still_unwinds_originating_task(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When on_chain_end runs in an unrelated empty Context (not a copy of the
+    originating task's Context), Python 3.12+ must still unwind the originating
+    task directly rather than treating the empty Context as already clean."""
+    import contextvars
+    import sys
+
+    if sys.version_info < (3, 12):
+        pytest.skip("Task.get_context() requires Python 3.12+")
+
+    monkeypatch.setattr(tracing, "set_span_in_context", otel_trace.set_span_in_context)
+    tracer = tracing.AzureAIOpenTelemetryTracer(auto_configure_azure_monitor=False)
+
+    run_id = uuid4()
+    tracer.on_chain_start(
+        {"name": "planner"},
+        {"messages": [HumanMessage(content="plan")]},
+        run_id=run_id,
+        metadata={"otel_agent_span": True, "agent_name": "planner"},
+    )
+    assert tracing._inherited_agent_context.get(None) is not None
+
+    async def end_in_fresh_context() -> None:
+        tracer.on_chain_end({"messages": []}, run_id=run_id)
+
+    # Run on_chain_end in a separate task with a completely empty Context.
+    await asyncio.create_task(end_in_fresh_context(), context=contextvars.Context())
+    assert tracing._inherited_agent_context.get(None) is None
+
+
 async def test_multiple_tracers_unwind_inherited_context_in_stack_order(
     span_exporter: InMemorySpanExporter,
     monkeypatch: pytest.MonkeyPatch,

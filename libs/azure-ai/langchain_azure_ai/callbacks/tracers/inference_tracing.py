@@ -170,15 +170,39 @@ _inherited_agent_context: ContextVar[Optional[_InheritedAgentContext]] = Context
 )
 
 
-def _unwind_ended_inherited_context(*, mark_reset_in_origin: bool) -> bool:
+def _current_asyncio_task() -> Optional[Any]:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
+def _context_contains(target: _InheritedAgentContext) -> bool:
+    entry: Any = _inherited_agent_context.get(None)
+    while isinstance(entry, _InheritedAgentContext):
+        if entry is target:
+            return True
+        if entry.token is None:
+            return False
+        entry = entry.token.old_value
+    return False
+
+
+def _unwind_ended_inherited_context(
+    *,
+    mark_reset_in_origin: bool,
+    target: Optional[_InheritedAgentContext] = None,
+) -> bool:
     """Reset contiguous ended entries from the top of the current Context.
 
     Entries beneath a still-live top entry are left in place so out-of-order
     endings (such as multiple tracer handlers on the same invocation) unwind
-    strictly in LIFO order once the top entry finishes.  Returns ``False``
-    only when the top entry is ended and its token belongs to a different
-    Context (for example under ``@shielded``).
+    strictly in LIFO order once the top entry finishes.  When *target* is
+    provided, returns ``False`` if *target* is not present in the current
+    Context's stack or cannot be reset from this Context.
     """
+    if target is not None and not _context_contains(target):
+        return False
     unwound = False
     while True:
         entry = _inherited_agent_context.get(None)
@@ -3220,17 +3244,13 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         # it.  Workers that share this tracer instance will pick it up as a
         # last-resort parent when all other resolution strategies fail.
         if operation == "invoke_agent":
-            _unwind_ended_inherited_context(mark_reset_in_origin=False)
-            parent_entry = _inherited_agent_context.get(None)
+            parent_entry = _resolve_inherited_agent_context()
             entry = _InheritedAgentContext(
                 run_key=run_key,
                 span_context=span.get_span_context(),
+                origin_task=_current_asyncio_task(),
                 parent_entry=parent_entry,
             )
-            try:
-                entry.origin_task = asyncio.current_task()
-            except RuntimeError:
-                pass
             entry.token = _inherited_agent_context.set(entry)
             span_record.stash["_inherited_ctx_entry"] = entry
         if thread_key:
@@ -3301,28 +3321,36 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         record.span.end()
         # Unwind ended inherited agent context entries in strict LIFO order.
         # AsyncCallbackManagerForChainRun.on_chain_end/error is @shielded and
-        # executes in a copied context, where resetting the origin token raises
-        # ValueError.  On Python 3.12+ we unwind inside the originating task's
-        # context (which is suspended awaiting this callback); on Python 3.11
+        # executes in a copied task Context (and callbacks may also finish in
+        # a worker thread).  On Python 3.12+ we unwind directly inside the
+        # originating task's Context when finishing elsewhere; on Python 3.11
         # the entry stays marked ended on the ContextVar itself so any tracer
         # in the same Context unwinds it later without leaking to copied tasks.
         ctx_entry = record.stash.get("_inherited_ctx_entry")
         if ctx_entry is not None:
             ctx_entry.ended = True
-            unwound = _unwind_ended_inherited_context(mark_reset_in_origin=True)
-            if not unwound:
-                origin_task = ctx_entry.origin_task
-                get_ctx = getattr(origin_task, "get_context", None)
-                if callable(get_ctx):
-                    try:
-                        unwound = bool(
-                            get_ctx().run(
-                                _unwind_ended_inherited_context,
-                                mark_reset_in_origin=True,
-                            )
+            origin_task = ctx_entry.origin_task
+            get_ctx = getattr(origin_task, "get_context", None)
+            unwound = False
+            if (
+                origin_task is not None
+                and origin_task is not _current_asyncio_task()
+                and callable(get_ctx)
+            ):
+                try:
+                    unwound = bool(
+                        get_ctx().run(
+                            _unwind_ended_inherited_context,
+                            target=ctx_entry,
+                            mark_reset_in_origin=True,
                         )
-                    except (ValueError, RuntimeError):
-                        pass
+                    )
+                except (ValueError, RuntimeError):
+                    pass
+            else:
+                unwound = _unwind_ended_inherited_context(
+                    target=ctx_entry, mark_reset_in_origin=True
+                )
             if not unwound:
                 LOGGER.debug(
                     "Deferred ContextVar reset for inherited agent "
