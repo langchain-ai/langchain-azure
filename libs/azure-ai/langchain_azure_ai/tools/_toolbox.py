@@ -941,8 +941,11 @@ class AzureAIProjectToolbox(BaseModel):
             consent_url = _extract_consent_url(exc)
             if consent_url is not None:
                 logger.warning(
-                    "OAuth consent required for toolbox at %s.",
+                    "OAuth consent required for toolbox at %s. "
+                    "Visit the URL below to authorize, then restart the agent:\n\n"
+                    "  %s\n",
                     self.toolbox_endpoint,
+                    consent_url,
                 )
 
                 @_tool
