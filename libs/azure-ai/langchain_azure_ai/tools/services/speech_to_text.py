@@ -102,7 +102,7 @@ class AzureAISpeechToTextTool(BaseTool, AIServicesService):
             )
         else:
             self._speech_config = speechsdk.SpeechConfig(
-                token_credential=credential,  # type: ignore[arg-type]
+                token_credential=credential,
                 endpoint=self.endpoint,
             )
         return self
