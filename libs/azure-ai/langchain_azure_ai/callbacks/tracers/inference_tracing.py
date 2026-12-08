@@ -60,7 +60,6 @@ from langchain_core.outputs import (
     GenerationChunk,
     LLMResult,
 )
-from langchain_core.runnables.config import var_child_runnable_config
 
 from langchain_azure_ai.utils.utils import get_service_endpoint_from_project
 
@@ -154,7 +153,6 @@ class _InheritedAgentContext:
     span_context: Any
     token: Optional[Token[Optional[_InheritedAgentContext]]] = None
     origin_task: Optional[Any] = None
-    origin_child_config: Optional[Any] = None
     parent_entry: Optional[_InheritedAgentContext] = None
     ended: bool = False
     reset_in_origin: bool = False
@@ -172,35 +170,46 @@ _inherited_agent_context: ContextVar[Optional[_InheritedAgentContext]] = Context
 )
 
 
-def _reset_stale_inherited_context_in_current() -> Optional[_InheritedAgentContext]:
-    """Reset any ended entries whose tokens belong to the current Context."""
+def _unwind_ended_inherited_context(*, mark_reset_in_origin: bool) -> bool:
+    """Reset contiguous ended entries from the top of the current Context.
+
+    Entries beneath a still-live top entry are left in place so out-of-order
+    endings (such as multiple tracer handlers on the same invocation) unwind
+    strictly in LIFO order once the top entry finishes.  Returns ``False``
+    only when the top entry is ended and its token belongs to a different
+    Context (for example under ``@shielded``).
+    """
+    unwound = False
     while True:
         entry = _inherited_agent_context.get(None)
-        if entry is None or not entry.ended or entry.token is None:
-            return entry
+        if entry is None or not entry.ended:
+            return True
+        if entry.token is None:
+            return unwound
         try:
             _inherited_agent_context.reset(entry.token)
         except ValueError:
-            return entry
+            return unwound
         entry.token = None
+        if mark_reset_in_origin:
+            entry.reset_in_origin = True
+        unwound = True
 
 
 def _resolve_inherited_agent_context() -> Optional[_InheritedAgentContext]:
-    """Return the nearest live or validly detached inherited agent context."""
-    entry = _reset_stale_inherited_context_in_current()
-    current_child_config = var_child_runnable_config.get(None)
+    """Return the nearest live or validly detached inherited agent context.
+
+    Only accepts an ended entry when ``reset_in_origin`` is ``True`` (meaning
+    the originating Context was already cleared at end time, so any Context
+    still holding this entry was copied *before* completion).  On Python 3.11
+    where ``@shielded`` prevents immediate reset of the originating task,
+    ended entries that were not reset in origin are skipped rather than
+    risking false-positive trace joins on unrelated later tasks.
+    """
+    _unwind_ended_inherited_context(mark_reset_in_origin=False)
+    entry = _inherited_agent_context.get(None)
     while entry is not None:
         if not entry.ended or entry.reset_in_origin:
-            return entry
-        # Python 3.11 @shielded fallback: the parent ended in a copied context
-        # without resetting its origin Context. A task created *before* the
-        # parent ended inherited the parent's set_config_context() value,
-        # whereas a task created *after* the parent returned sees the same
-        # outer var_child_runnable_config as when the parent started.
-        if (
-            current_child_config is not None
-            and current_child_config is not entry.origin_child_config
-        ):
             return entry
         entry = entry.parent_entry
     return None
@@ -3211,11 +3220,11 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         # it.  Workers that share this tracer instance will pick it up as a
         # last-resort parent when all other resolution strategies fail.
         if operation == "invoke_agent":
-            parent_entry = _reset_stale_inherited_context_in_current()
+            _unwind_ended_inherited_context(mark_reset_in_origin=False)
+            parent_entry = _inherited_agent_context.get(None)
             entry = _InheritedAgentContext(
                 run_key=run_key,
                 span_context=span.get_span_context(),
-                origin_child_config=var_child_runnable_config.get(None),
                 parent_entry=parent_entry,
             )
             try:
@@ -3290,37 +3299,31 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
                     else [],
                 )
         record.span.end()
-        # Reset inherited agent context if this span set it, preventing
-        # leakage to subsequent unrelated root agents in the same task.
+        # Unwind ended inherited agent context entries in strict LIFO order.
         # AsyncCallbackManagerForChainRun.on_chain_end/error is @shielded and
-        # executes in a copied context, so a direct reset raises ValueError.
-        # On Python 3.12+ we reset the token inside the originating task's
-        # context (which is suspended awaiting this callback); otherwise the
-        # entry stays marked ended on the ContextVar itself so any tracer in
-        # the same Context can reset it later and post-completion child tasks
-        # can be distinguished from pre-completion detached children.
+        # executes in a copied context, where resetting the origin token raises
+        # ValueError.  On Python 3.12+ we unwind inside the originating task's
+        # context (which is suspended awaiting this callback); on Python 3.11
+        # the entry stays marked ended on the ContextVar itself so any tracer
+        # in the same Context unwinds it later without leaking to copied tasks.
         ctx_entry = record.stash.get("_inherited_ctx_entry")
         if ctx_entry is not None:
             ctx_entry.ended = True
-            ctx_token = ctx_entry.token
-            reset_ok = False
-            if ctx_token is not None:
-                try:
-                    _inherited_agent_context.reset(ctx_token)
-                    reset_ok = True
-                except ValueError:
-                    origin_task = ctx_entry.origin_task
-                    get_ctx = getattr(origin_task, "get_context", None)
-                    if callable(get_ctx):
-                        try:
-                            get_ctx().run(_inherited_agent_context.reset, ctx_token)
-                            reset_ok = True
-                        except (ValueError, RuntimeError):
-                            pass
-            if reset_ok:
-                ctx_entry.token = None
-                ctx_entry.reset_in_origin = True
-            else:
+            unwound = _unwind_ended_inherited_context(mark_reset_in_origin=True)
+            if not unwound:
+                origin_task = ctx_entry.origin_task
+                get_ctx = getattr(origin_task, "get_context", None)
+                if callable(get_ctx):
+                    try:
+                        unwound = bool(
+                            get_ctx().run(
+                                _unwind_ended_inherited_context,
+                                mark_reset_in_origin=True,
+                            )
+                        )
+                    except (ValueError, RuntimeError):
+                        pass
+            if not unwound:
                 LOGGER.debug(
                     "Deferred ContextVar reset for inherited agent "
                     "context in different execution context: %s",
