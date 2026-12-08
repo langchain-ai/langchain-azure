@@ -293,7 +293,11 @@ class AzureAIAnthropicChatModel(ChatAnthropic):
 
         params = self._foundry_client_params()
         if self.anthropic_proxy:
-            params["http_client"] = DefaultHttpxClient(proxy=self.anthropic_proxy)
+            # transport=None stops the SDK from adding proxy mounts read from
+            # HTTPS_PROXY and NO_PROXY, which would win over the explicit proxy.
+            params["http_client"] = DefaultHttpxClient(
+                proxy=self.anthropic_proxy, transport=None
+            )
 
         if isinstance(credential, (str, AzureKeyCredential)):
             return AnthropicFoundry(api_key=_extract_api_key(credential), **params)
@@ -324,7 +328,11 @@ class AzureAIAnthropicChatModel(ChatAnthropic):
 
         params = self._foundry_client_params()
         if self.anthropic_proxy:
-            params["http_client"] = DefaultAsyncHttpxClient(proxy=self.anthropic_proxy)
+            # transport=None stops the SDK from adding proxy mounts read from
+            # HTTPS_PROXY and NO_PROXY, which would win over the explicit proxy.
+            params["http_client"] = DefaultAsyncHttpxClient(
+                proxy=self.anthropic_proxy, transport=None
+            )
 
         if isinstance(credential, (str, AzureKeyCredential)):
             return AsyncAnthropicFoundry(api_key=_extract_api_key(credential), **params)
