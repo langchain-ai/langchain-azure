@@ -1189,7 +1189,10 @@ async def test_invocations_host_tracer_end_to_end_omits_conversation_id() -> Non
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    tracer = AzureAIOpenTelemetryTracer(enable_content_recording=False)
+    tracer = AzureAIOpenTelemetryTracer(
+        enable_content_recording=False,
+        auto_configure_azure_monitor=False,
+    )
     tracer._tracer = provider.get_tracer("test")
 
     server = InvocationsHostServer(make_checkpointed_echo_graph())

@@ -3287,7 +3287,10 @@ async def test_responses_host_tracer_end_to_end_conversation_id() -> None:
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
-        tracer = AzureAIOpenTelemetryTracer(enable_content_recording=False)
+        tracer = AzureAIOpenTelemetryTracer(
+            enable_content_recording=False,
+            auto_configure_azure_monitor=False,
+        )
         tracer._tracer = provider.get_tracer("test")
 
         config = await server.build_runnable_config(request, context)
