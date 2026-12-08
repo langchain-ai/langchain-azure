@@ -273,6 +273,15 @@ class TestPrebuiltClientOptions:
             assert client.default_headers["X-Test"] == "1"
             assert client.default_headers["x-ms-useragent"] == "langchain-azure-ai"
 
+    def test_max_retries_string_is_coerced(self) -> None:
+        m = AzureAIOpenAIApiChatModel(
+            model="gpt-4o",
+            max_retries="9",  # type: ignore[arg-type]
+            **_client_kwargs("endpoint_key_api_version"),
+        )
+        for client in (m.root_client, m.root_async_client):
+            assert client.max_retries == 9
+
     def test_api_version_query_survives_options(self) -> None:
         m = AzureAIOpenAIApiChatModel(
             model="gpt-4o",

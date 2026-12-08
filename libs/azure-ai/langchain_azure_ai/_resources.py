@@ -206,7 +206,10 @@ def _apply_client_options(
         timeout = values.get("request_timeout")
     if timeout is not None:
         options["timeout"] = timeout
-    for key in ("max_retries", "default_headers", "default_query"):
+    if values.get("max_retries") is not None:
+        # This runs before field validation, so coerce values like "9" here.
+        options["max_retries"] = int(values["max_retries"])
+    for key in ("default_headers", "default_query"):
         if values.get(key) is not None:
             options[key] = values[key]
 
