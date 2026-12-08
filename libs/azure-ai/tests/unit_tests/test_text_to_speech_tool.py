@@ -105,6 +105,23 @@ class TestConstruction:
                 subscription="my-key", endpoint=_ENDPOINT
             )
 
+    def test_speech_config_created_with_token_credential(self) -> None:
+        from azure.core.credentials import TokenCredential
+
+        from langchain_azure_ai.tools.services.text_to_speech import (
+            AzureAITextToSpeechTool,
+        )
+
+        cred = MagicMock(spec=TokenCredential)
+        with patch(
+            "langchain_azure_ai.tools.services.text_to_speech.speechsdk"
+        ) as mock_sdk:
+            mock_sdk.SpeechConfig.return_value = MagicMock()
+            AzureAITextToSpeechTool(credential=cred, endpoint=_ENDPOINT)
+            mock_sdk.SpeechConfig.assert_called_once_with(
+                token_credential=cred, endpoint=_ENDPOINT
+            )
+
 
 class TestTextToSpeech:
     def test_text_to_speech_success_returns_wav_path(self) -> None:
