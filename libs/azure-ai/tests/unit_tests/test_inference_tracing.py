@@ -4100,3 +4100,308 @@ def test_span_processor_attribute_override_synced_to_span_record_and_metrics(
     assert len(token_histogram.records) == 2
     for _, metric_attrs in token_histogram.records:
         assert metric_attrs.get(tracing.Attrs.REQUEST_MODEL) == "gpt-4o-actual"
+
+
+def test_child_conversation_id_does_not_leak_to_parent_or_sibling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Child-scoped conversation IDs do not backfill parent or leak to siblings."""
+    from opentelemetry.sdk.trace import SpanProcessor
+
+    key = tracing.Attrs.CONVERSATION_ID
+
+    # Explicit metadata on child1 only.
+    tracer = tracing.AzureAIOpenTelemetryTracer(
+        auto_configure_azure_monitor=False,
+        trace_all_langgraph_nodes=True,
+    )
+    mock_tracer = cast(MockTracer, tracer._tracer)
+
+    outer_id = uuid4()
+    step1_id = uuid4()
+    step2_id = uuid4()
+    inherited_token = tracing._inherited_agent_context.set(None)
+    try:
+        tracer.on_chain_start(
+            {"name": "RunnableSequence"},
+            {"messages": [HumanMessage(content="hi")]},
+            run_id=outer_id,
+            metadata={},
+        )
+        tracer.on_chain_start(
+            {"name": "step1"},
+            {"messages": [HumanMessage(content="hi")]},
+            run_id=step1_id,
+            parent_run_id=outer_id,
+            metadata={"langgraph_node": "step1", key: "step1-conv"},
+        )
+        tracer.on_chain_end({}, run_id=step1_id, parent_run_id=outer_id)
+        tracer.on_chain_start(
+            {"name": "step2"},
+            {"messages": [HumanMessage(content="hi")]},
+            run_id=step2_id,
+            parent_run_id=outer_id,
+            metadata={"langgraph_node": "step2"},
+        )
+        tracer.on_chain_end({}, run_id=step2_id, parent_run_id=outer_id)
+        tracer.on_chain_end({}, run_id=outer_id)
+    finally:
+        tracing._inherited_agent_context.reset(inherited_token)
+
+    spans_by_name = {span.name: span for span in mock_tracer.spans}
+    assert key not in spans_by_name["invoke_agent RunnableSequence"].attributes
+    assert spans_by_name["invoke_agent step1"].attributes.get(key) == "step1-conv"
+    assert key not in spans_by_name["invoke_agent step2"].attributes
+
+    # SpanProcessor stamping only during step1 also must not leak.
+    class Step1OnlyProcessor(SpanProcessor):
+        def on_start(self, span: Any, parent_context: Any = None) -> None:
+            if span.name == "invoke_agent step1":
+                span.set_attribute(key, "step1-baggage")
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(Step1OnlyProcessor())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    monkeypatch.setattr(tracing.otel_trace, "get_tracer", provider.get_tracer)
+    monkeypatch.setattr(tracing, "set_span_in_context", otel_trace.set_span_in_context)
+    otel_tracer = tracing.AzureAIOpenTelemetryTracer(
+        auto_configure_azure_monitor=False,
+        trace_all_langgraph_nodes=True,
+    )
+
+    outer_id = uuid4()
+    step1_id = uuid4()
+    step2_id = uuid4()
+    inherited_token = tracing._inherited_agent_context.set(None)
+    try:
+        otel_tracer.on_chain_start(
+            {"name": "RunnableSequence"},
+            {"messages": [HumanMessage(content="hi")]},
+            run_id=outer_id,
+            metadata={},
+        )
+        otel_tracer.on_chain_start(
+            {"name": "step1"},
+            {"messages": [HumanMessage(content="hi")]},
+            run_id=step1_id,
+            parent_run_id=outer_id,
+            metadata={"langgraph_node": "step1"},
+        )
+        otel_tracer.on_chain_end({}, run_id=step1_id, parent_run_id=outer_id)
+        otel_tracer.on_chain_start(
+            {"name": "step2"},
+            {"messages": [HumanMessage(content="hi")]},
+            run_id=step2_id,
+            parent_run_id=outer_id,
+            metadata={"langgraph_node": "step2"},
+        )
+        otel_tracer.on_chain_end({}, run_id=step2_id, parent_run_id=outer_id)
+        otel_tracer.on_chain_end({}, run_id=outer_id)
+    finally:
+        tracing._inherited_agent_context.reset(inherited_token)
+        provider.shutdown()
+
+    finished = {span.name: span for span in exporter.get_finished_spans()}
+    assert key not in (finished["invoke_agent RunnableSequence"].attributes or {})
+    assert (finished["invoke_agent step1"].attributes or {}).get(key) == "step1-baggage"
+    assert key not in (finished["invoke_agent step2"].attributes or {})
+
+
+def test_child_chain_inherits_parent_conversation_id_over_thread_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Child chains on the same thread_id inherit parent conversation ID."""
+    from opentelemetry.sdk.trace import SpanProcessor
+
+    key = tracing.Attrs.CONVERSATION_ID
+    thread_id = "internal-thread-1"
+
+    # Case 1: SpanProcessor stamps only the root span.
+    class RootOnlyProcessor(SpanProcessor):
+        def on_start(self, span: Any, parent_context: Any = None) -> None:
+            if span.name == "invoke_agent root_agent":
+                span.set_attribute(key, "external-root-conv")
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(RootOnlyProcessor())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    monkeypatch.setattr(tracing.otel_trace, "get_tracer", provider.get_tracer)
+    monkeypatch.setattr(tracing, "set_span_in_context", otel_trace.set_span_in_context)
+    otel_tracer = tracing.AzureAIOpenTelemetryTracer(
+        auto_configure_azure_monitor=False,
+        trace_all_langgraph_nodes=True,
+    )
+
+    root_id = uuid4()
+    child_id = uuid4()
+    llm_id = uuid4()
+    tool_id = uuid4()
+    inherited_token = tracing._inherited_agent_context.set(None)
+    try:
+        otel_tracer.on_chain_start(
+            {"name": "root_agent"},
+            {"messages": [HumanMessage(content="hi")]},
+            run_id=root_id,
+            metadata={"thread_id": thread_id},
+        )
+        otel_tracer.on_chain_start(
+            {"name": "sub_agent"},
+            {"messages": [HumanMessage(content="hi")]},
+            run_id=child_id,
+            parent_run_id=root_id,
+            metadata={"thread_id": thread_id, "langgraph_node": "sub_agent"},
+        )
+        otel_tracer.on_chat_model_start(
+            {"kwargs": {"model": "gpt-4o"}},
+            [[HumanMessage(content="hi")]],
+            run_id=llm_id,
+            parent_run_id=child_id,
+            metadata={"thread_id": thread_id},
+        )
+        otel_tracer.on_llm_end(
+            LLMResult(
+                generations=[[ChatGeneration(message=AIMessage(content="ok"))]],
+            ),
+            run_id=llm_id,
+            parent_run_id=child_id,
+        )
+        otel_tracer.on_tool_start(
+            {"name": "lookup"},
+            "{}",
+            run_id=tool_id,
+            parent_run_id=child_id,
+            metadata={"thread_id": thread_id},
+        )
+        otel_tracer.on_tool_end("done", run_id=tool_id, parent_run_id=child_id)
+        otel_tracer.on_chain_end({}, run_id=child_id, parent_run_id=root_id)
+        otel_tracer.on_chain_end({}, run_id=root_id)
+    finally:
+        tracing._inherited_agent_context.reset(inherited_token)
+        provider.shutdown()
+
+    finished = exporter.get_finished_spans()
+    assert len(finished) == 4
+    for span in finished:
+        assert (span.attributes or {}).get(key) == "external-root-conv"
+
+    # Case 2: Root carries explicit metadata not forwarded to child chain.
+    mock_tracer = MockTracer()
+    tracer = tracing.AzureAIOpenTelemetryTracer(
+        auto_configure_azure_monitor=False,
+        trace_all_langgraph_nodes=True,
+    )
+    tracer._tracer = mock_tracer
+
+    root_id = uuid4()
+    child_id = uuid4()
+    llm_id = uuid4()
+    inherited_token = tracing._inherited_agent_context.set(None)
+    try:
+        tracer.on_chain_start(
+            {"name": "root_agent"},
+            {"messages": [HumanMessage(content="hi")]},
+            run_id=root_id,
+            metadata={"thread_id": thread_id, key: "explicit-root-conv"},
+        )
+        tracer.on_chain_start(
+            {"name": "sub_agent"},
+            {"messages": [HumanMessage(content="hi")]},
+            run_id=child_id,
+            parent_run_id=root_id,
+            metadata={"thread_id": thread_id, "langgraph_node": "sub_agent"},
+        )
+        tracer.on_chat_model_start(
+            {"kwargs": {"model": "gpt-4o"}},
+            [[HumanMessage(content="hi")]],
+            run_id=llm_id,
+            parent_run_id=child_id,
+            metadata={"thread_id": thread_id},
+        )
+        tracer.on_llm_end(
+            LLMResult(
+                generations=[[ChatGeneration(message=AIMessage(content="ok"))]],
+            ),
+            run_id=llm_id,
+            parent_run_id=child_id,
+        )
+        tracer.on_chain_end({}, run_id=child_id, parent_run_id=root_id)
+        tracer.on_chain_end({}, run_id=root_id)
+    finally:
+        tracing._inherited_agent_context.reset(inherited_token)
+
+    assert len(mock_tracer.spans) == 3
+    for span in mock_tracer.spans:
+        assert span.attributes.get(key) == "explicit-root-conv"
+
+
+@pytest.mark.parametrize("empty_value", [None, ""])
+def test_empty_conversation_id_metadata_keeps_thread_id_fallback(
+    empty_value: Any,
+) -> None:
+    """Empty gen_ai.conversation.id metadata in on_chain_start is ignored."""
+    key = tracing.Attrs.CONVERSATION_ID
+    tracer = tracing.AzureAIOpenTelemetryTracer(
+        auto_configure_azure_monitor=False,
+        trace_all_langgraph_nodes=True,
+    )
+    mock_tracer = cast(MockTracer, tracer._tracer)
+
+    root_id = uuid4()
+    child_empty_id = uuid4()
+    child_plain_id = uuid4()
+    unthreaded_id = uuid4()
+    inherited_token = tracing._inherited_agent_context.set(None)
+    try:
+        tracer.on_chain_start(
+            {"name": "root_agent"},
+            {"messages": [HumanMessage(content="hi")]},
+            run_id=root_id,
+            metadata={"thread_id": "checkpoint-id", key: empty_value},
+        )
+        tracer.on_chain_start(
+            {"name": "step_empty"},
+            {"messages": [HumanMessage(content="hi")]},
+            run_id=child_empty_id,
+            parent_run_id=root_id,
+            metadata={
+                "thread_id": "checkpoint-id",
+                "langgraph_node": "step_empty",
+                key: empty_value,
+            },
+        )
+        tracer.on_chain_end({}, run_id=child_empty_id, parent_run_id=root_id)
+        tracer.on_chain_start(
+            {"name": "step_plain"},
+            {"messages": [HumanMessage(content="hi")]},
+            run_id=child_plain_id,
+            parent_run_id=root_id,
+            metadata={"thread_id": "checkpoint-id", "langgraph_node": "step_plain"},
+        )
+        tracer.on_chain_end({}, run_id=child_plain_id, parent_run_id=root_id)
+        tracer.on_chain_end({}, run_id=root_id)
+
+        tracer.on_chain_start(
+            {"name": "standalone"},
+            {"messages": [HumanMessage(content="hi")]},
+            run_id=unthreaded_id,
+            metadata={key: empty_value},
+        )
+        tracer.on_chain_end({}, run_id=unthreaded_id)
+    finally:
+        tracing._inherited_agent_context.reset(inherited_token)
+
+    spans_by_name = {span.name: span for span in mock_tracer.spans}
+    assert (
+        spans_by_name["invoke_agent root_agent"].attributes.get(key) == "checkpoint-id"
+    )
+    assert (
+        spans_by_name["invoke_agent step_empty"].attributes.get(key) == "checkpoint-id"
+    )
+    assert (
+        spans_by_name["invoke_agent step_plain"].attributes.get(key) == "checkpoint-id"
+    )
+    assert key not in spans_by_name["invoke_agent standalone"].attributes
