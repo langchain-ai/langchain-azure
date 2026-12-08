@@ -19,7 +19,12 @@ from langchain_azure_ai._resources import (
 )
 from langchain_azure_ai.utils.env import get_project_endpoint
 
-from anthropic import AnthropicFoundry, AsyncAnthropicFoundry
+from anthropic import (
+    AnthropicFoundry,
+    AsyncAnthropicFoundry,
+    DefaultAsyncHttpxClient,
+    DefaultHttpxClient,
+)
 from langchain_anthropic import ChatAnthropic
 
 logger = logging.getLogger(__name__)
@@ -287,6 +292,12 @@ class AzureAIAnthropicChatModel(ChatAnthropic):
             credential = DefaultAzureCredential()
 
         params = self._foundry_client_params()
+        if self.anthropic_proxy:
+            # transport=None stops the SDK from adding proxy mounts read from
+            # HTTPS_PROXY and NO_PROXY, which would win over the explicit proxy.
+            params["http_client"] = DefaultHttpxClient(
+                proxy=self.anthropic_proxy, transport=None
+            )
 
         if isinstance(credential, (str, AzureKeyCredential)):
             return AnthropicFoundry(api_key=_extract_api_key(credential), **params)
@@ -316,6 +327,12 @@ class AzureAIAnthropicChatModel(ChatAnthropic):
             credential = AsyncDefaultAzureCredential()
 
         params = self._foundry_client_params()
+        if self.anthropic_proxy:
+            # transport=None stops the SDK from adding proxy mounts read from
+            # HTTPS_PROXY and NO_PROXY, which would win over the explicit proxy.
+            params["http_client"] = DefaultAsyncHttpxClient(
+                proxy=self.anthropic_proxy, transport=None
+            )
 
         if isinstance(credential, (str, AzureKeyCredential)):
             return AsyncAnthropicFoundry(api_key=_extract_api_key(credential), **params)
