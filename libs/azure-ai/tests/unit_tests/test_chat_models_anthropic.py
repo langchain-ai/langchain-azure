@@ -275,3 +275,62 @@ class TestAzureAIAnthropicChatModel:
             str(model._client.base_url)
             == "https://env2-resource.services.ai.azure.com/anthropic/"
         )
+
+    @pytest.mark.parametrize("client_attr", ["_client", "_async_client"])
+    def test_anthropic_proxy_is_applied(self, client_attr: str) -> None:
+        model = AzureAIAnthropicChatModel(
+            endpoint="https://test.services.ai.azure.com",
+            credential="sk-ant-test",
+            model="claude-sonnet-4-20250514",
+            anthropic_proxy="http://proxy.example.com:8080",
+        )
+
+        client = getattr(model, client_attr)
+
+        assert client._client._mounts
+        assert str(client.base_url) == "https://test.services.ai.azure.com/anthropic/"
+
+    @pytest.mark.parametrize("client_attr", ["_client", "_async_client"])
+    def test_anthropic_proxy_wins_over_environment(
+        self, client_attr: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import httpx
+
+        monkeypatch.setenv("HTTPS_PROXY", "http://env-proxy.example.com:3128")
+        monkeypatch.setenv("NO_PROXY", "services.ai.azure.com")
+        model = AzureAIAnthropicChatModel(
+            endpoint="https://test.services.ai.azure.com",
+            credential="sk-ant-test",
+            model="claude-sonnet-4-20250514",
+            anthropic_proxy="http://proxy.example.com:8080",
+        )
+
+        http_client = getattr(model, client_attr)._client
+        transport = http_client._transport_for_url(
+            httpx.URL("https://test.services.ai.azure.com/anthropic/v1/messages")
+        )
+
+        assert transport._pool._proxy_url.host == b"proxy.example.com"
+
+    @pytest.mark.parametrize("client_attr", ["_client", "_async_client"])
+    def test_no_proxy_by_default(
+        self, client_attr: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "ANTHROPIC_PROXY",
+        ):
+            monkeypatch.delenv(name, raising=False)
+            monkeypatch.delenv(name.lower(), raising=False)
+        model = AzureAIAnthropicChatModel(
+            endpoint="https://test.services.ai.azure.com",
+            credential="sk-ant-test",
+            model="claude-sonnet-4-20250514",
+        )
+
+        client = getattr(model, client_attr)
+
+        assert not client._client._mounts
