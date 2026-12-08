@@ -294,7 +294,13 @@ class TestAzureAIAnthropicChatModel:
     def test_no_proxy_by_default(
         self, client_attr: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "ANTHROPIC_PROXY"):
+        for name in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "ANTHROPIC_PROXY",
+        ):
             monkeypatch.delenv(name, raising=False)
             monkeypatch.delenv(name.lower(), raising=False)
         model = AzureAIAnthropicChatModel(
