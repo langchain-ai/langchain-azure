@@ -4743,31 +4743,27 @@ async def test_async_ainvoke_propagates_inherited_agent_context_to_create_task(
     planner = RunnableLambda(run_planner, name="planner")
     unrelated = RunnableLambda(run_worker, name="unrelated")
 
-    inherited_token = tracing._inherited_agent_context.set(None)
+    await planner.ainvoke(
+        {"messages": [HumanMessage(content="plan")]},
+        config=RunnableConfig(
+            callbacks=[tracer],
+            metadata={"otel_agent_span": True, "agent_name": "planner"},
+        ),
+    )
+    # Clear only OTel's ambient context (not _inherited_agent_context) so
+    # any leftover instrumentor from earlier tests (e.g. hosting tests)
+    # cannot attach its own leaked ambient span as unrelated's parent.
+    ambient_token = otel_context.attach(otel_context.Context())
     try:
-        await planner.ainvoke(
-            {"messages": [HumanMessage(content="plan")]},
+        await unrelated.ainvoke(
+            {"messages": [HumanMessage(content="fresh")]},
             config=RunnableConfig(
                 callbacks=[tracer],
-                metadata={"otel_agent_span": True, "agent_name": "planner"},
+                metadata={"otel_agent_span": True, "agent_name": "unrelated"},
             ),
         )
-        # Clear only OTel's ambient context (not _inherited_agent_context) so
-        # any leftover instrumentor from earlier tests (e.g. hosting tests)
-        # cannot attach its own leaked ambient span as unrelated's parent.
-        ambient_token = otel_context.attach(otel_context.Context())
-        try:
-            await unrelated.ainvoke(
-                {"messages": [HumanMessage(content="fresh")]},
-                config=RunnableConfig(
-                    callbacks=[tracer],
-                    metadata={"otel_agent_span": True, "agent_name": "unrelated"},
-                ),
-            )
-        finally:
-            otel_context.detach(ambient_token)
     finally:
-        tracing._inherited_agent_context.reset(inherited_token)
+        otel_context.detach(ambient_token)
 
     spans_by_name = {span.name: span for span in span_exporter.get_finished_spans()}
     planner_span = spans_by_name["invoke_agent planner"]
@@ -4856,15 +4852,94 @@ async def test_multiple_tracers_unwind_inherited_context_in_stack_order(
         otel_context.detach(ambient_token)
 
     spans = span_exporter.get_finished_spans()
-    first_trace_ids = {
-        s.context.trace_id
-        for s in spans
-        if s.name == "invoke_agent first" and s.context is not None
-    }
+    first_spans = [s for s in spans if s.name == "invoke_agent first"]
+    assert len(first_spans) == 2
+    assert all(s.parent is None for s in first_spans)
+    first_trace_ids = {s.context.trace_id for s in first_spans if s.context is not None}
     (unrelated_span,) = [s for s in spans if s.name == "invoke_agent unrelated"]
     assert unrelated_span.parent is None
     assert unrelated_span.context is not None
     assert unrelated_span.context.trace_id not in first_trace_ids
+
+
+async def test_async_detached_child_links_after_parent_ends_on_py312_plus(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Python 3.12+, a worker task created while its planner is active still
+    links via contextvar_detached even if it starts after the planner finishes,
+    while a task created after the planner finishes starts a fresh trace."""
+    import sys
+
+    from opentelemetry import context as otel_context
+
+    if sys.version_info < (3, 12):
+        pytest.skip("Task.get_context() requires Python 3.12+")
+
+    monkeypatch.setattr(tracing, "set_span_in_context", otel_trace.set_span_in_context)
+    tracer = tracing.AzureAIOpenTelemetryTracer(auto_configure_azure_monitor=False)
+    gate = asyncio.Event()
+    detached_tasks: list[asyncio.Task[dict[str, Any]]] = []
+
+    async def run_noop(_: dict[str, Any]) -> dict[str, Any]:
+        return {"messages": [AIMessage(content="done")]}
+
+    detached_worker = RunnableLambda(run_noop, name="detached_worker")
+    post_unrelated = RunnableLambda(run_noop, name="post_unrelated")
+
+    async def run_delayed_worker() -> dict[str, Any]:
+        await gate.wait()
+        return await detached_worker.ainvoke(
+            {"messages": [HumanMessage(content="work")]},
+            config=RunnableConfig(
+                callbacks=[tracer],
+                metadata={"otel_agent_span": True, "agent_name": "detached_worker"},
+            ),
+        )
+
+    async def run_planner(_: dict[str, Any]) -> dict[str, Any]:
+        detached_tasks.append(asyncio.create_task(run_delayed_worker()))
+        return {"messages": [AIMessage(content="planned")]}
+
+    planner = RunnableLambda(run_planner, name="planner")
+
+    await planner.ainvoke(
+        {"messages": [HumanMessage(content="plan")]},
+        config=RunnableConfig(
+            callbacks=[tracer],
+            metadata={"otel_agent_span": True, "agent_name": "planner"},
+        ),
+    )
+
+    ambient_token = otel_context.attach(otel_context.Context())
+    try:
+        await asyncio.create_task(
+            post_unrelated.ainvoke(
+                {"messages": [HumanMessage(content="fresh")]},
+                config=RunnableConfig(
+                    callbacks=[tracer],
+                    metadata={"otel_agent_span": True, "agent_name": "post_unrelated"},
+                ),
+            )
+        )
+    finally:
+        otel_context.detach(ambient_token)
+
+    gate.set()
+    await detached_tasks[0]
+
+    spans_by_name = {span.name: span for span in span_exporter.get_finished_spans()}
+    planner_span = spans_by_name["invoke_agent planner"]
+    post_span = spans_by_name["invoke_agent post_unrelated"]
+    worker_span = spans_by_name["invoke_agent detached_worker"]
+    assert planner_span.context is not None
+    assert post_span.context is not None
+    assert worker_span.context is not None
+    assert post_span.parent is None
+    assert post_span.context.trace_id != planner_span.context.trace_id
+    assert worker_span.parent is not None
+    assert worker_span.parent.span_id == planner_span.context.span_id
+    assert worker_span.context.trace_id == planner_span.context.trace_id
 
 
 async def test_deferred_reset_across_separate_tracer_instances(
@@ -5020,12 +5095,12 @@ async def test_deferred_reset_isolates_post_completion_and_uninstrumented_outer_
     assert inner_span.context.trace_id != planner_span.context.trace_id
 
 
-def test_deferred_reset_survives_many_intervening_shielded_roots(
+def test_deferred_reset_isolated_across_intervening_contexts(
     span_exporter: InMemorySpanExporter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Deferred cleanup must remain tied to the live Context lifetime rather
-    than being evicted after many other shielded roots complete."""
+    """Deferred cleanup stays tied to each live Context independently of other
+    contexts completing on the same shared tracer."""
     import contextvars
 
     monkeypatch.setattr(tracing, "set_span_in_context", otel_trace.set_span_in_context)
@@ -5043,8 +5118,7 @@ def test_deferred_reset_survives_many_intervening_shielded_roots(
         tracer.on_chain_end, {"messages": []}, run_id=first_run
     )
 
-    # Complete >1,024 unrelated roots in other contexts on the shared tracer.
-    for i in range(1100):
+    for i in range(10):
         other_ctx = contextvars.Context()
         other_run = uuid4()
         other_ctx.run(

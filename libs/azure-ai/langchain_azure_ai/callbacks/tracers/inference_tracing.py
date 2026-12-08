@@ -220,7 +220,9 @@ def _unwind_ended_inherited_context(
         unwound = True
 
 
-def _resolve_inherited_agent_context() -> Optional[_InheritedAgentContext]:
+def _resolve_inherited_agent_context(
+    *, exclude_run_key: Optional[str] = None
+) -> Optional[_InheritedAgentContext]:
     """Return the nearest live or validly detached inherited agent context.
 
     Only accepts an ended entry when ``reset_in_origin`` is ``True`` (meaning
@@ -233,7 +235,9 @@ def _resolve_inherited_agent_context() -> Optional[_InheritedAgentContext]:
     _unwind_ended_inherited_context(mark_reset_in_origin=False)
     entry = _inherited_agent_context.get(None)
     while entry is not None:
-        if not entry.ended or entry.reset_in_origin:
+        if (
+            not entry.ended or entry.reset_in_origin
+        ) and entry.run_key != exclude_run_key:
             return entry
         entry = entry.parent_entry
     return None
@@ -3154,7 +3158,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
                 # Try inherited context from asyncio.create_task() before
                 # falling through to the ambient OTel span.
                 inherited = (
-                    _resolve_inherited_agent_context()
+                    _resolve_inherited_agent_context(exclude_run_key=run_key)
                     if operation == "invoke_agent"
                     else None
                 )
@@ -3244,7 +3248,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         # it.  Workers that share this tracer instance will pick it up as a
         # last-resort parent when all other resolution strategies fail.
         if operation == "invoke_agent":
-            parent_entry = _resolve_inherited_agent_context()
+            parent_entry = _resolve_inherited_agent_context(exclude_run_key=run_key)
             entry = _InheritedAgentContext(
                 run_key=run_key,
                 span_context=span.get_span_context(),
@@ -3330,11 +3334,14 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         if ctx_entry is not None:
             ctx_entry.ended = True
             origin_task = ctx_entry.origin_task
+            current_task = _current_asyncio_task()
             get_ctx = getattr(origin_task, "get_context", None)
             unwound = False
             if (
                 origin_task is not None
-                and origin_task is not _current_asyncio_task()
+                and current_task is not None
+                and origin_task is not current_task
+                and origin_task.get_loop() is current_task.get_loop()
                 and callable(get_ctx)
             ):
                 try:
