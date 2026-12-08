@@ -282,6 +282,38 @@ class TestPrebuiltClientOptions:
         for client in (m.root_client, m.root_async_client):
             assert client.max_retries == 9
 
+    @pytest.mark.parametrize(
+        "bad_option",
+        [
+            {"max_retries": [1]},
+            {"max_retries": {"a": 1}},
+            {"default_headers": "bad"},
+            {"default_query": 123},
+        ],
+    )
+    def test_invalid_option_types_raise_validation_error(
+        self, bad_option: dict
+    ) -> None:
+        import pydantic
+
+        with pytest.raises(pydantic.ValidationError):
+            AzureAIOpenAIApiChatModel(
+                model="gpt-4o",
+                **bad_option,
+                **_client_kwargs("endpoint_key_api_version"),
+            )
+
+    def test_explicit_none_timeout_wins_over_request_timeout(self) -> None:
+        m = AzureAIOpenAIApiChatModel(  # type: ignore[call-arg]
+            model="gpt-4o",
+            timeout=None,
+            request_timeout=5,
+            **_client_kwargs("endpoint_key_api_version"),
+        )
+        assert m.request_timeout is None
+        for client in (m.root_client, m.root_async_client):
+            assert client.timeout != 5
+
     def test_api_version_query_survives_options(self) -> None:
         m = AzureAIOpenAIApiChatModel(
             model="gpt-4o",

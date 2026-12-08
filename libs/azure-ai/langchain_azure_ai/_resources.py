@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+from collections.abc import Mapping
 from typing import Any, Awaitable, Callable, Dict, Literal, Optional, Tuple, Union
 from urllib.parse import urlparse
 
@@ -201,16 +202,23 @@ def _apply_client_options(
         The ``(sync_openai, async_openai)`` clients with the options applied.
     """
     options: dict = {}
-    timeout = values.get("timeout")
-    if timeout is None:
-        timeout = values.get("request_timeout")
+    # Follow the model field: an explicit timeout wins over request_timeout,
+    # even when it is None.
+    timeout = (
+        values["timeout"] if "timeout" in values else values.get("request_timeout")
+    )
     if timeout is not None:
         options["timeout"] = timeout
     if values.get("max_retries") is not None:
         # This runs before field validation, so coerce values like "9" here.
-        options["max_retries"] = int(values["max_retries"])
+        # Values that cannot be coerced are left for Pydantic to reject.
+        try:
+            options["max_retries"] = int(values["max_retries"])
+        except (TypeError, ValueError):
+            pass
     for key in ("default_headers", "default_query"):
-        if values.get(key) is not None:
+        # Non mappings are left for Pydantic to reject with a ValidationError.
+        if isinstance(values.get(key), Mapping):
             options[key] = values[key]
 
     if not options:
