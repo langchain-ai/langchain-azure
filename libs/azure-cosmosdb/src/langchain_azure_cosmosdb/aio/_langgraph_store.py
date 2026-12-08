@@ -43,6 +43,7 @@ from langchain_azure_cosmosdb._langgraph_store import (
     _decode_ns,
     _ensure_index_config,
     _group_ops,
+    _namespace_matches,
     _namespace_to_text,
 )
 
@@ -513,6 +514,8 @@ class AsyncCosmosDBStore(AsyncBatchedBaseStore, BaseCosmosDBStore[AsyncCosmosCli
             seen: set[tuple[str, ...]] = set()
             for doc in docs:
                 ns = _decode_ns(doc["prefix"])
+                if not _namespace_matches(op, ns):
+                    continue
                 if op.max_depth is not None:
                     ns = ns[: op.max_depth]
                 if ns not in seen:
