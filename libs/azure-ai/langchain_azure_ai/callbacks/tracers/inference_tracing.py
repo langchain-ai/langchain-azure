@@ -3213,12 +3213,22 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         # Explicitly setting each attribute after creation guarantees they
         # survive regardless of the sampler implementation.
         resolved_attrs = dict(attributes) if attributes else {}
+        parent_span_record = (
+            self._spans.get(resolved_parent_key) if resolved_parent_key else None
+        )
         with self._lock:
             suppress_conversation_id = run_key in self._suppressed_conversation_runs
+        if (
+            not suppress_conversation_id
+            and Attrs.CONVERSATION_ID not in resolved_attrs
+            and parent_span_record is not None
+            and parent_span_record.stash.get("suppress_conversation_id")
+        ):
+            suppress_conversation_id = True
         if not suppress_conversation_id and Attrs.CONVERSATION_ID not in resolved_attrs:
             parent_conv_id = (
-                self._spans[resolved_parent_key].attributes.get(Attrs.CONVERSATION_ID)
-                if resolved_parent_key and resolved_parent_key in self._spans
+                parent_span_record.attributes.get(Attrs.CONVERSATION_ID)
+                if parent_span_record is not None
                 else None
             )
             if parent_conv_id:
@@ -3243,6 +3253,8 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             parent_run_id=resolved_parent_key,
             attributes=recorded_attrs,
         )
+        if suppress_conversation_id and not recorded_attrs.get(Attrs.CONVERSATION_ID):
+            span_record.stash["suppress_conversation_id"] = True
         if _is_model_operation(operation):
             span_record.stash["started_at"] = time.perf_counter()
         self._spans[run_key] = span_record
