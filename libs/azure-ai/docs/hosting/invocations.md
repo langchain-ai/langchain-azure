@@ -193,7 +193,9 @@ invocation exists but has no active task in the current process.
 ### SSE format
 
 With `stream=true`, a foreground request returns `text/event-stream`. Token
-events have no event name. A successful stream ends with `done`:
+events have no event name. A model that doesn't stream, or a node that returns
+an `AIMessage`, produces one token event with the message's whole text. A
+successful stream ends with `done`:
 
 ```text
 data: {"token": "Hello"}
