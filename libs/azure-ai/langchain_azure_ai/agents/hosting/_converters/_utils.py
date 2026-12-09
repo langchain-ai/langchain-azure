@@ -69,7 +69,7 @@ def extract_text(content: Any) -> str:
 
 
 def tool_output(content: Any) -> Any:
-    """Preserve Responses-native tool attachments instead of extracting only text.
+    """Convert tool attachments to Responses parts instead of extracting only text.
 
     Args:
         content: Model-visible tool content, excluding application artifacts.
@@ -77,20 +77,55 @@ def tool_output(content: Any) -> Any:
     Returns:
         Text for text-only results, or ordered Responses text/image/file parts.
     """
-    if not isinstance(content, list) or not any(
-        isinstance(part, dict) and part.get("type") in {"input_image", "input_file"}
-        for part in content
-    ):
+    if not isinstance(content, list):
         return extract_text(content)
-    parts = []
+    parts: list[dict[str, Any]] = []
+    has_attachment = False
     for part in deepcopy(content):
-        if isinstance(part, dict) and part.get("type") in {"input_image", "input_file"}:
-            if part["type"] == "input_image":
-                part.setdefault("detail", "auto")
-            parts.append(part)
+        attachment = _tool_attachment(part)
+        if attachment is not None:
+            has_attachment = True
+            parts.append(attachment)
         elif text := extract_text([part]):
             parts.append({"type": "input_text", "text": text})
-    return parts
+    return parts if has_attachment else extract_text(content)
+
+
+def _tool_attachment(part: Any) -> dict[str, Any] | None:
+    if not isinstance(part, dict):
+        return None
+    kind = part.get("type")
+    if kind in {"input_image", "input_file"}:
+        if kind == "input_image":
+            part.setdefault("detail", "auto")
+        return part
+    if kind == "image_url" and isinstance(part.get("image_url"), dict):
+        image = part["image_url"]
+        if image.get("url"):
+            return {
+                "type": "input_image",
+                "image_url": image["url"],
+                "detail": image.get("detail") or "auto",
+            }
+    if kind not in {"image", "file"}:
+        return None
+    extras = part.get("extras") or {}
+    result: dict[str, Any] = {"type": f"input_{kind}"}
+    if file_id := part.get("file_id"):
+        result["file_id"] = file_id
+    elif url := part.get("url"):
+        result["image_url" if kind == "image" else "file_url"] = url
+    elif (data := part.get("base64") or part.get("data")) and part.get("mime_type"):
+        result["image_url" if kind == "image" else "file_data"] = (
+            f"data:{part['mime_type']};base64,{data}"
+        )
+    else:
+        return None
+    if kind == "image":
+        result["detail"] = extras.get("detail", "auto")
+    elif filename := part.get("filename") or extras.get("filename"):
+        result["filename"] = filename
+    return result
 
 
 def extract_reasoning_summary_fragments(content: Any) -> list[str]:

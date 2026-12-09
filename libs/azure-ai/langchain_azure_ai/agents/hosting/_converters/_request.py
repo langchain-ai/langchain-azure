@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import mimetypes
 from copy import deepcopy
 from typing import Any, Iterable, Sequence, TypeGuard
 
@@ -170,17 +171,12 @@ def _content_to_message_content(content: Any) -> str | list[str | dict[str, Any]
         )
         for part in content
     ):
-        # Responses-native references are forwarded by LangChain models using
-        # use_responses_api=True. Keep the original blocks independent of state.
         rich_parts = [
             {**deepcopy(part), "type": "text"}
             if _is_text_content(part)
-            else deepcopy(part)
+            else _attachment_to_content_block(part)
             for part in content
         ]
-        for part in rich_parts:
-            if isinstance(part, dict) and part.get("type") == "input_image":
-                part.setdefault("detail", "auto")
         return rich_parts
     if isinstance(content, str):
         return content
@@ -199,6 +195,45 @@ def _content_to_message_content(content: Any) -> str | list[str | dict[str, Any]
                 parts.append(part)
         return "".join(parts)
     return str(content) if content is not None else ""
+
+
+def _attachment_to_content_block(part: Any) -> Any:
+    part = deepcopy(part)
+    if not isinstance(part, dict):
+        return part
+    if part.get("type") == "input_image":
+        if not part.get("image_url"):
+            # LangChain's OpenAI adapter cannot serialize standard image file IDs.
+            part.setdefault("detail", "auto")
+            return part
+        return {
+            "type": "image_url",
+            "image_url": {
+                "url": part["image_url"],
+                "detail": part.get("detail") or "auto",
+            },
+        }
+    if part.get("type") == "input_file":
+        block: dict[str, Any] = {"type": "file"}
+        if filename := part.get("filename"):
+            block["extras"] = {"filename": filename}
+        if part.get("file_id"):
+            block["file_id"] = part["file_id"]
+        elif part.get("file_url"):
+            block["url"] = part["file_url"]
+        elif file_data := part.get("file_data"):
+            if file_data.startswith("data:") and ";base64," in file_data:
+                header, data = file_data.split(";base64,", 1)
+                block.update(mime_type=header[5:], base64=data)
+            else:
+                mime_type = mimetypes.guess_type(part.get("filename") or "")[0]
+                block.update(
+                    mime_type=mime_type or "application/octet-stream", base64=file_data
+                )
+        else:
+            return part
+        return block
+    return part
 
 
 def build_messages_input(

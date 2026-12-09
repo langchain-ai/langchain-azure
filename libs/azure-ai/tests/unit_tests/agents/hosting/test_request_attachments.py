@@ -13,8 +13,8 @@ import pytest
 
 pytest.importorskip("azure.ai.agentserver.responses")
 
-from langchain_core.messages import AIMessage  # noqa: E402
 from langchain_anthropic import ChatAnthropic  # noqa: E402
+from langchain_core.messages import AIMessage  # noqa: E402
 from langchain_openai import ChatOpenAI  # noqa: E402
 from langgraph.checkpoint.memory import InMemorySaver  # noqa: E402
 from langgraph.graph import END, START, MessagesState, StateGraph  # noqa: E402
@@ -51,7 +51,10 @@ ATTACHMENTS = [
     [
         (
             {"type": "input_image", "image_url": "https://example.com/image.png"},
-            {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}},
+            {
+                "type": "image_url",
+                "image_url": {"url": "https://example.com/image.png", "detail": "auto"},
+            },
         ),
         (
             {
@@ -91,11 +94,32 @@ def test_attachments_reach_chat_completions(
     [
         (
             {"type": "input_image", "image_url": "https://example.com/image.png"},
-            {"type": "image", "source": {"type": "url", "url": "https://example.com/image.png"}},
+            {
+                "type": "image",
+                "source": {"type": "url", "url": "https://example.com/image.png"},
+            },
         ),
         (
             {"type": "input_file", "file_url": "https://example.com/report.pdf"},
-            {"type": "document", "source": {"type": "url", "url": "https://example.com/report.pdf"}},
+            {
+                "type": "document",
+                "source": {"type": "url", "url": "https://example.com/report.pdf"},
+            },
+        ),
+        (
+            {"type": "input_file", "file_id": "file-report"},
+            {"type": "document", "source": {"type": "file", "file_id": "file-report"}},
+        ),
+        (
+            {"type": "input_file", "file_data": "aGVsbG8=", "filename": "report.pdf"},
+            {
+                "type": "document",
+                "source": {
+                    "type": "base64",
+                    "media_type": "application/pdf",
+                    "data": "aGVsbG8=",
+                },
+            },
         ),
     ],
 )
@@ -113,6 +137,36 @@ def expected_attachment(attachment: dict[str, Any]) -> dict[str, Any]:
     result = deepcopy(attachment)
     if result["type"] == "input_image":
         result.setdefault("detail", "auto")
+    return result
+
+
+def expected_message_attachment(attachment: dict[str, Any]) -> dict[str, Any]:
+    if attachment.get("image_url"):
+        return {
+            "type": "image_url",
+            "image_url": {
+                "url": attachment["image_url"],
+                "detail": attachment.get("detail", "auto"),
+            },
+        }
+    if attachment["type"] == "input_image":
+        return expected_attachment(attachment)
+    result: dict[str, Any] = {"type": "file"}
+    if "filename" in attachment:
+        result["extras"] = {"filename": attachment["filename"]}
+    if "file_id" in attachment:
+        result["file_id"] = attachment["file_id"]
+    elif "file_url" in attachment:
+        result["url"] = attachment["file_url"]
+    else:
+        result.update(mime_type="application/pdf", base64="aGVsbG8=")
+    return result
+
+
+def expected_model_attachment(attachment: dict[str, Any]) -> dict[str, Any]:
+    result = expected_attachment(attachment)
+    if result["type"] == "input_file" and result.get("file_id"):
+        result.pop("filename", None)
     return result
 
 
@@ -138,7 +192,7 @@ def test_attachments_reach_responses_model_payload(
     TypeAdapter(ResponseInputParam).validate_python([payload], strict=True)
     assert payload["output" if role == "tool" else "content"] == [
         original[0],
-        expected_attachment(attachment),
+        expected_model_attachment(attachment),
         original[2],
     ]
     assert content == original
@@ -161,7 +215,7 @@ def test_assistant_attachments_preserve_role_and_content_in_graph_input(
     assert len(messages) == 1
     assert isinstance(messages[0], AIMessage)
     expected = [{"type": "text", "text": "prior context"}] if with_text else []
-    assert messages[0].content == [*expected, expected_attachment(attachment)]
+    assert messages[0].content == [*expected, expected_message_attachment(attachment)]
     assert isinstance(messages[0].content, list)
     assert isinstance(messages[0].content[-1], dict)
     messages[0].content[-1]["file_id"] = "changed"
@@ -176,7 +230,7 @@ def test_attachment_only_input_matches_protocol(attachment: dict[str, Any]) -> N
     payload = model._get_request_payload(messages)["input"]
     TypeAdapter(ResponseInputParam).validate_python(payload, strict=True)
     assert len(payload) == 1
-    assert payload[0]["content"] == [expected_attachment(attachment)]
+    assert payload[0]["content"] == [expected_model_attachment(attachment)]
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -234,7 +288,7 @@ def test_http_attachments_survive_second_turn(
     assert first["status"] == second["status"] == "completed"
     expected = [
         {"type": "text", "text": "Inspect attachments"},
-        *[expected_attachment(part) for part in ATTACHMENTS],
+        *[expected_message_attachment(part) for part in ATTACHMENTS],
     ]
     assert captured[0][0].content == expected
     assert captured[1][0].content == expected

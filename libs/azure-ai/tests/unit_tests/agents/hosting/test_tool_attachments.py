@@ -24,7 +24,11 @@ from pydantic import TypeAdapter  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 
 from langchain_azure_ai.agents.hosting import ResponsesHostServer  # noqa: E402
-from langchain_azure_ai.agents.hosting._converters import state_to_events  # noqa: E402
+from langchain_azure_ai.agents.hosting._converters import (
+    items_to_messages,  # noqa: E402
+    state_to_events,  # noqa: E402
+)
+from langchain_azure_ai.agents.hosting._converters._utils import tool_output  # noqa: E402
 
 IMAGE = {
     "type": "input_image",
@@ -44,6 +48,59 @@ ATTACHMENTS = [
         "filename": "report.pdf",
     },
 ]
+
+
+@pytest.mark.parametrize("block", ATTACHMENTS)
+def test_replayed_tool_attachments_round_trip(block: dict[str, Any]) -> None:
+    content = [{"type": "input_text", "text": "before"}, block]
+    original = deepcopy(content)
+    message = items_to_messages(
+        [{"type": "function_call_output", "call_id": "call-1", "output": content}]
+    )[0]
+    expected = deepcopy(original)
+    if expected[1]["type"] == "input_image":
+        expected[1].setdefault("detail", "auto")
+    assert tool_output(message.content) == expected
+    assert content == original
+
+
+@pytest.mark.parametrize(
+    "block,expected",
+    [
+        (
+            {"type": "image", "base64": "aGVsbG8=", "mime_type": "image/png"},
+            {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,aGVsbG8=",
+                "detail": "auto",
+            },
+        ),
+        (
+            {"type": "image", "file_id": "file-image"},
+            {"type": "input_image", "file_id": "file-image", "detail": "auto"},
+        ),
+        (
+            {
+                "type": "file",
+                "base64": "aGVsbG8=",
+                "mime_type": "application/pdf",
+                "extras": {"filename": "report.pdf"},
+            },
+            {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,aGVsbG8=",
+                "filename": "report.pdf",
+            },
+        ),
+    ],
+)
+def test_standard_tool_attachments_reach_client(
+    block: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    content = [{"type": "text", "text": "before"}, block]
+    original = deepcopy(content)
+    assert tool_output(content) == [{"type": "input_text", "text": "before"}, expected]
+    assert content == original
 
 
 @pytest.mark.parametrize("block", ATTACHMENTS)
