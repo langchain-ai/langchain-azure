@@ -31,7 +31,7 @@ from azure.ai.agentserver.responses.models import (
     MessageContentInputTextContent,
     ResponseObject,
 )
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command, Interrupt
 from starlette.testclient import TestClient
@@ -2209,6 +2209,55 @@ async def test_checkpointed_previous_response_id_does_not_duplicate_history() ->
 
     context.get_history.assert_not_called()
     assert [message.content for message in result["messages"]] == ["current turn"]
+
+
+async def test_checkpointed_graph_removes_non_adjacent_tool_messages() -> None:
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, MessagesState, StateGraph
+
+    seen_messages: list[Any] = []
+
+    async def reply(state: MessagesState) -> dict[str, Any]:
+        seen_messages.extend(state["messages"])
+        return {"messages": [AIMessage(content="done")]}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("reply", reply)
+    builder.add_edge(START, "reply")
+    builder.add_edge("reply", END)
+    server = ResponsesHostServer(builder.compile(checkpointer=InMemorySaver()))
+    request = _request()
+    context = _context(response_id="thread-stale-tool-calls", conversation_id=None)
+    config = await server.build_runnable_config(request, context)
+    await server.graph.aupdate_state(
+        config,
+        {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "call_stale", "name": "tool", "args": {}}],
+                ),
+                HumanMessage(content="interleaved"),
+                ToolMessage(content="stale", tool_call_id="call_stale"),
+            ]
+        },
+    )
+
+    _ = [
+        event
+        async for event in server.handle_create(
+            request,
+            context,
+            asyncio.Event(),
+        )
+    ]
+
+    assert [message.content for message in seen_messages] == ["interleaved", "hello"]
+    assert not any(isinstance(message, ToolMessage) for message in seen_messages)
+    assert not any(
+        isinstance(message, AIMessage) and message.tool_calls
+        for message in seen_messages
+    )
 
 
 async def test_non_checkpointed_graph_uses_responses_history() -> None:

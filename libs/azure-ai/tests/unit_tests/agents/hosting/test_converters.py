@@ -31,6 +31,9 @@ from langchain_azure_ai.agents.hosting._converters import (  # noqa: E402
     items_to_messages,
     last_ai_message_text,
 )
+from langchain_azure_ai.agents.hosting._converters._request import (  # noqa: E402
+    _filter_incomplete_tool_calls,
+)
 
 
 class _WithMessages(TypedDict):
@@ -260,3 +263,77 @@ def test_build_messages_input_keeps_balanced_tool_call_pair() -> None:
     assert isinstance(result["messages"][0], HumanMessage)
     assert isinstance(result["messages"][1], AIMessage)
     assert isinstance(result["messages"][2], ToolMessage)
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "call_1", "name": "tool", "args": {}}],
+            ),
+            HumanMessage(content="interleaved"),
+            ToolMessage(content="stale", tool_call_id="call_1"),
+        ],
+        [
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "call_1", "name": "tool", "args": {}}],
+            ),
+            AIMessage(content="interleaved"),
+            ToolMessage(content="stale", tool_call_id="call_1"),
+        ],
+        [
+            ToolMessage(content="out of order", tool_call_id="call_1"),
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "call_1", "name": "tool", "args": {}}],
+            ),
+        ],
+    ],
+    ids=["interleaved-human", "interleaved-assistant", "tool-before-call"],
+)
+def test_filter_incomplete_tool_calls_drops_non_adjacent_pairs(
+    messages: list[AIMessage | HumanMessage | ToolMessage],
+) -> None:
+    filtered = _filter_incomplete_tool_calls(messages)
+
+    assert not any(isinstance(message, ToolMessage) for message in filtered)
+    assert not any(
+        isinstance(message, AIMessage) and message.tool_calls for message in filtered
+    )
+    if isinstance(messages[0], AIMessage):
+        assert filtered == [messages[1]]
+
+
+def test_filter_incomplete_tool_calls_keeps_contiguous_parallel_responses() -> None:
+    assistant = AIMessage(
+        content="",
+        tool_calls=[
+            {"id": "call_1", "name": "one", "args": {}},
+            {"id": "call_2", "name": "two", "args": {}},
+        ],
+    )
+    responses = [
+        ToolMessage(content="one", tool_call_id="call_1"),
+        ToolMessage(content="two", tool_call_id="call_2"),
+    ]
+
+    assert _filter_incomplete_tool_calls([assistant, *responses]) == [
+        assistant,
+        *responses,
+    ]
+
+
+def test_filter_incomplete_tool_calls_drops_partial_parallel_responses() -> None:
+    assistant = AIMessage(
+        content="",
+        tool_calls=[
+            {"id": "call_1", "name": "one", "args": {}},
+            {"id": "call_2", "name": "two", "args": {}},
+        ],
+    )
+    response = ToolMessage(content="one", tool_call_id="call_1")
+
+    assert _filter_incomplete_tool_calls([assistant, response]) == []

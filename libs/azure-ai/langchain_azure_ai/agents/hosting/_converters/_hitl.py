@@ -49,7 +49,7 @@ import hashlib
 import json
 import logging
 from collections.abc import AsyncIterator, Iterable, Sequence
-from typing import TYPE_CHECKING, Any, Final, TypeGuard
+from typing import Any, Final, TypeGuard
 
 from azure.ai.agentserver.responses import ResponseEventStream
 from azure.ai.agentserver.responses.models import (
@@ -62,9 +62,6 @@ from azure.ai.agentserver.responses.models._generated import (
 )
 from langchain_core.runnables import Runnable, RunnableConfig
 from langgraph.types import Command, Interrupt
-
-if TYPE_CHECKING:
-    from langgraph.types import StateSnapshot
 
 logger = logging.getLogger(__name__)
 _HITL_DECISIONS: Final = frozenset({"approve", "edit", "reject", "respond"})
@@ -117,13 +114,8 @@ async def detect_pending_interrupts(
 ) -> tuple[Interrupt, ...]:
     """Return the interrupts pending on the checkpointed state, if any.
 
-    ``StateSnapshot.interrupts`` accumulates every interrupt recorded on the
-    checkpoint and is *not* pruned as they are answered, so after a partial
-    resume of parallel interrupts it may still report the ones already
-    satisfied. Deriving the list from ``StateSnapshot.tasks`` and skipping
-    tasks that produced node output keeps the initial lookup aligned with
-    what is outstanding in the common case. After a graph invocation,
-    :func:`track_pending_interrupts` provides the authoritative active set.
+    ``StateSnapshot.interrupts`` accumulates answered interrupts, so derive
+    the active set from tasks that have not produced node output.
 
     Args:
         graph: The runnable to inspect. Runnables without an ``aget_state``
@@ -134,16 +126,27 @@ async def detect_pending_interrupts(
         A tuple of :class:`Interrupt` objects (empty when none pending or
         when the graph has no checkpointer attached).
     """
+    return _pending_interrupts(await _get_state_snapshot(graph, config))
+
+
+async def _get_state_snapshot(
+    graph: Runnable[Any, Any], config: RunnableConfig
+) -> Any | None:
+    """Read the current state snapshot, treating unavailable state as empty."""
     get_state = getattr(graph, "aget_state", None)
     if get_state is None:
-        return ()
+        return None
     try:
-        snapshot: "StateSnapshot | None" = await get_state(config)
+        return await get_state(config)
     except Exception:  # noqa: BLE001
         # No checkpointer / unknown thread / provider error — treat as
         # "nothing pending" and let the regular path run.
         logger.debug("aget_state failed; assuming no pending interrupts", exc_info=True)
-        return ()
+        return None
+
+
+def _pending_interrupts(snapshot: Any | None) -> tuple[Interrupt, ...]:
+    """Derive active interrupts from an already-read state snapshot."""
     if snapshot is None:
         return ()
     tasks = tuple(getattr(snapshot, "tasks", None) or ())
