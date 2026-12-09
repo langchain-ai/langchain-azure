@@ -42,6 +42,7 @@ from langchain_core.tools import StructuredTool, ToolException  # noqa: E402
 from opentelemetry import propagate  # noqa: E402
 from opentelemetry import trace as otel_trace  # noqa: E402
 from opentelemetry.context import Context  # noqa: E402
+from opentelemetry.instrumentation.utils import suppress_instrumentation  # noqa: E402
 from opentelemetry.sdk.resources import Resource  # noqa: E402
 from opentelemetry.sdk.trace import SpanProcessor, TracerProvider  # noqa: E402
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: E402
@@ -202,7 +203,9 @@ def span_exporter(
     monkeypatch.setattr(tracing.otel_trace, "get_tracer", provider.get_tracer)
     monkeypatch.setattr(tracing, "set_span_in_context", otel_trace.set_span_in_context)
     try:
-        yield exporter
+        # Hosting tests can enable another LangChain instrumentor process-wide.
+        with suppress_instrumentation():
+            yield exporter
     finally:
         provider.shutdown()
 

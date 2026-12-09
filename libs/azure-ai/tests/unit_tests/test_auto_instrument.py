@@ -79,7 +79,6 @@ def patch_otel(monkeypatch: pytest.MonkeyPatch) -> None:
     mock = SimpleNamespace(get_tracer=lambda *_, **__: MockTracer())
     monkeypatch.setattr(tracing, "otel_trace", mock)
     monkeypatch.setattr(tracing, "set_span_in_context", lambda span: None)
-    monkeypatch.setattr(tracing, "get_current_span", lambda: None)
     monkeypatch.setattr(tracing, "configure_azure_monitor", lambda **kwargs: None)
 
 
