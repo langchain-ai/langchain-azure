@@ -265,6 +265,36 @@ def test_streaming_invocation_emits_sse_tokens_and_done() -> None:
     assert saw_done
 
 
+@pytest.mark.parametrize(
+    ("checkpointed", "options"),
+    [
+        (False, None),
+        (True, None),
+        (False, ResponsesServerOptions(steerable_conversations=True)),
+        (True, ResponsesServerOptions(resilient_background=True)),
+    ],
+    ids=["direct", "direct-checkpointed", "steering", "resilient"],
+)
+def test_streaming_invocation_emits_whole_ai_message(
+    checkpointed: bool,
+    options: ResponsesServerOptions | None,
+) -> None:
+    graph = make_checkpointed_echo_graph() if checkpointed else make_echo_graph()
+    server = InvocationsHostServer(graph, options=options)
+
+    with _client(server) as client:
+        resp = client.post("/invocations", json={"message": "hi", "stream": True})
+
+    assert resp.status_code == 200, resp.text
+    tokens = [
+        json.loads(line.removeprefix("data: "))["token"]
+        for line in resp.text.splitlines()
+        if line.startswith('data: {"token"')
+    ]
+    assert tokens == ["Echo: hi"]
+    assert "event: done" in resp.text
+
+
 def test_session_id_is_propagated_to_response_headers() -> None:
     server = InvocationsHostServer(make_echo_graph())
     with _client(server) as client:
