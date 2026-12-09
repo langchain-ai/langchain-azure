@@ -1777,10 +1777,19 @@ async def test_handle_create_checkpoints_admission_before_config_resolution() ->
     await cast(AsyncGenerator[object, None], events).aclose()
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        ResponsesServerOptions(resilient_background=True),
+        ResponsesServerOptions(steerable_conversations=True),
+    ],
+    ids=["resilient", "steering"],
+)
 async def test_handle_create_persists_conversation_checkpoint(
+    options: ResponsesServerOptions,
     foundry_state_stores: dict[str, dict[str, Any]],
 ) -> None:
-    server = ResponsesHostServer(make_checkpointed_echo_graph())
+    server = ResponsesHostServer(make_checkpointed_echo_graph(), options=options)
 
     _ = [
         event
@@ -1799,6 +1808,21 @@ async def test_handle_create_persists_conversation_checkpoint(
         checkpoint["checkpoint_id"],
         str,
     )
+
+
+async def test_one_shot_response_skips_conversation_chain_store(
+    foundry_state_stores: dict[str, dict[str, Any]],
+) -> None:
+    server = ResponsesHostServer(make_checkpointed_echo_graph())
+    context = _context(conversation_id=None, conversation_chain_id="resp-current")
+
+    _ = [
+        event
+        async for event in server.handle_create(_request(), context, asyncio.Event())
+    ]
+
+    # Follow-ups use the checkpoint saved with this response instead.
+    assert foundry_state_stores == {}
 
 
 @pytest.mark.parametrize("checkpointed", [False, True])
@@ -2938,12 +2962,18 @@ def test_previous_response_continues_chain_saved_by_earlier_release(
     server = _make_transcript_server()
     with _client(server) as client:
         first = _post_turn(client, "first")
-        root_store = _state_store_name(first["id"])
-        root_reference = dict(foundry_state_stores[root_store])
-        second = _post_turn(client, "second", first)
+        first_state = server._graph.get_state(
+            {"configurable": {"thread_id": first["id"]}}
+        )
         # Earlier releases saved each turn under its own response ID, so the root
         # entry still names the first turn.
-        foundry_state_stores[root_store] = root_reference
+        _seed_conversation_checkpoint(
+            foundry_state_stores,
+            first["id"],
+            thread_id=first["id"],
+            checkpoint_id=first_state.config["configurable"]["checkpoint_id"],
+        )
+        second = _post_turn(client, "second", first)
         third = _post_turn(client, "third", second)
 
     assert _turn_text(third) == "first|second|third"
