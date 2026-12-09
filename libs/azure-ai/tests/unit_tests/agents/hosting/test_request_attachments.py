@@ -18,6 +18,7 @@ from langchain_core.messages import AIMessage  # noqa: E402
 from langchain_openai import ChatOpenAI  # noqa: E402
 from langgraph.checkpoint.memory import InMemorySaver  # noqa: E402
 from langgraph.graph import END, START, MessagesState, StateGraph  # noqa: E402
+from openai.types.chat import ChatCompletionMessageParam  # noqa: E402
 from openai.types.responses.response_input_param import ResponseInputParam  # noqa: E402
 from pydantic import SecretStr, TypeAdapter  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
@@ -86,6 +87,10 @@ def test_attachments_reach_chat_completions(
     )
     model = ChatOpenAI(model="test", api_key=SecretStr("test"), use_responses_api=False)
     payload = model._get_request_payload(items_to_messages([item]))
+    if role == "user":
+        TypeAdapter(ChatCompletionMessageParam).validate_python(
+            payload["messages"][0], strict=True
+        )
     assert payload["messages"][0]["content"] == [expected]
 
 
@@ -121,6 +126,20 @@ def test_attachments_reach_chat_completions(
                 },
             },
         ),
+        (
+            {
+                "type": "input_image",
+                "image_url": "DATA:image/png;charset=utf-8;BASE64,aGVsbG8=",
+            },
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": "aGVsbG8=",
+                },
+            },
+        ),
     ],
 )
 def test_attachments_reach_anthropic(
@@ -134,7 +153,7 @@ def test_attachments_reach_anthropic(
 
 
 @pytest.mark.parametrize(
-    "attachment,expected_mime",
+    "attachment,expected_mime,expected_base64",
     [
         (
             {
@@ -143,6 +162,7 @@ def test_attachments_reach_anthropic(
                 "filename": "notes.txt",
             },
             "text/plain",
+            "aGVsbG8=",
         ),
         (
             {
@@ -151,15 +171,44 @@ def test_attachments_reach_anthropic(
                 "filename": "report.pdf",
             },
             "application/pdf",
+            "aGVsbG8=",
         ),
         (
             {"type": "input_file", "file_data": "data:;base64,aGVsbG8="},
             "application/octet-stream",
+            "aGVsbG8=",
+        ),
+        (
+            {
+                "type": "input_file",
+                "file_data": "DATA:application/pdf;BASE64,aGVsbG8=",
+                "filename": "report.pdf",
+            },
+            "application/pdf",
+            "aGVsbG8=",
+        ),
+        (
+            {
+                "type": "input_file",
+                "file_data": "data:text/plain,hello%20world",
+                "filename": "notes.txt",
+            },
+            "text/plain",
+            "aGVsbG8gd29ybGQ=",
+        ),
+        (
+            {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,",
+                "filename": "empty.pdf",
+            },
+            "application/pdf",
+            "",
         ),
     ],
 )
 def test_file_data_url_mime_normalization(
-    attachment: dict[str, Any], expected_mime: str
+    attachment: dict[str, Any], expected_mime: str, expected_base64: str
 ) -> None:
     messages = items_to_messages(
         [{"type": "message", "role": "user", "content": [attachment]}]
@@ -168,7 +217,35 @@ def test_file_data_url_mime_normalization(
     block = messages[0].content[0]
     assert isinstance(block, dict)
     assert block["mime_type"] == expected_mime
-    assert block["base64"] == "aGVsbG8="
+    assert block["base64"] == expected_base64
+
+
+@pytest.mark.parametrize(
+    "attachment",
+    [
+        {
+            "type": "input_image",
+            "image_url": "https://example.com/chart.png",
+            "detail": "auto",
+            "prompt_cache_breakpoint": {"mode": "explicit"},
+        },
+        {
+            "type": "input_file",
+            "file_id": "file-report",
+            "prompt_cache_breakpoint": {"mode": "explicit"},
+        },
+    ],
+)
+def test_prompt_cache_breakpoint_survives_responses_payload(
+    attachment: dict[str, Any],
+) -> None:
+    messages = items_to_messages(
+        [{"type": "message", "role": "user", "content": [attachment]}]
+    )
+    model = ChatOpenAI(model="test", api_key=SecretStr("test"), use_responses_api=True)
+    payload = model._get_request_payload(messages)["input"]
+    TypeAdapter(ResponseInputParam).validate_python(payload, strict=True)
+    assert payload[0]["content"] == [attachment]
 
 
 @pytest.mark.parametrize("detail", [None, ""])

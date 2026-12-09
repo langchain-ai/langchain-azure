@@ -102,31 +102,43 @@ def _tool_attachment(part: Any) -> dict[str, Any] | None:
     if kind == "image_url":
         image = part.get("image_url")
         if isinstance(image, str) and image:
-            return {
+            image_result: dict[str, Any] = {
                 "type": "input_image",
                 "image_url": image,
                 "detail": part.get("detail") or "auto",
             }
-        if isinstance(image, dict) and image.get("url"):
-            return {
+        elif isinstance(image, dict) and image.get("url"):
+            image_result = {
                 "type": "input_image",
                 "image_url": image["url"],
                 "detail": image.get("detail") or "auto",
             }
-        return None
+        else:
+            return None
+        if part.get("prompt_cache_breakpoint") is not None:
+            image_result["prompt_cache_breakpoint"] = part["prompt_cache_breakpoint"]
+        return image_result
     if kind == "file" and isinstance(part.get("file"), dict):
         file_part = part["file"]
         result: dict[str, Any] = {"type": "input_file"}
         if file_id := file_part.get("file_id"):
             result["file_id"] = file_id
         elif file_url := file_part.get("file_url") or file_part.get("url"):
-            result["file_url"] = file_url
+            if isinstance(file_url, str) and file_url.lower().startswith("data:"):
+                result["file_data"] = file_url
+            else:
+                result["file_url"] = file_url
         elif file_data := file_part.get("file_data"):
             result["file_data"] = file_data
         else:
             return None
         if filename := file_part.get("filename"):
             result["filename"] = filename
+        breakpoint_value = part.get("prompt_cache_breakpoint")
+        if breakpoint_value is None:
+            breakpoint_value = file_part.get("prompt_cache_breakpoint")
+        if breakpoint_value is not None:
+            result["prompt_cache_breakpoint"] = breakpoint_value
         return result
     if kind not in {"image", "file"}:
         return None
@@ -138,13 +150,21 @@ def _tool_attachment(part: Any) -> dict[str, Any] | None:
     file_id = part.get("file_id") or (
         part.get("id") if part.get("source_type") == "id" else None
     )
+    raw_data = part.get("base64")
+    if raw_data is None:
+        raw_data = part.get("data")
     if file_id:
         result["file_id"] = file_id
     elif url := part.get("url"):
-        result["image_url" if kind == "image" else "file_url"] = url
-    elif (data := part.get("base64") or part.get("data")) and part.get("mime_type"):
+        if kind == "image":
+            result["image_url"] = url
+        elif isinstance(url, str) and url.lower().startswith("data:"):
+            result["file_data"] = url
+        else:
+            result["file_url"] = url
+    elif isinstance(raw_data, str) and part.get("mime_type"):
         result["image_url" if kind == "image" else "file_data"] = (
-            f"data:{part['mime_type']};base64,{data}"
+            f"data:{part['mime_type']};base64,{raw_data}"
         )
     else:
         return None
@@ -154,6 +174,11 @@ def _tool_attachment(part: Any) -> dict[str, Any] | None:
         part.get("filename") or extras.get("filename") or metadata.get("filename")
     ):
         result["filename"] = filename
+    breakpoint_value = part.get("prompt_cache_breakpoint")
+    if breakpoint_value is None:
+        breakpoint_value = extras.get("prompt_cache_breakpoint")
+    if breakpoint_value is not None:
+        result["prompt_cache_breakpoint"] = breakpoint_value
     return result
 
 

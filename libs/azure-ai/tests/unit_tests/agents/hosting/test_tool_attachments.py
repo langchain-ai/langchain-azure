@@ -82,6 +82,18 @@ def test_replayed_empty_mime_data_url_round_trips() -> None:
     ]
 
 
+def test_replayed_empty_base64_file_data_round_trips() -> None:
+    attachment = {
+        "type": "input_file",
+        "file_data": "data:application/pdf;base64,",
+        "filename": "empty.pdf",
+    }
+    message = items_to_messages(
+        [{"type": "function_call_output", "call_id": "call-1", "output": [attachment]}]
+    )[0]
+    assert tool_output(message.content) == [attachment]
+
+
 @pytest.mark.parametrize(
     "block,expected",
     [
@@ -194,6 +206,57 @@ def test_replayed_empty_mime_data_url_round_trips() -> None:
                 "url": "https://example.com/report.pdf",
             },
             {"type": "input_file", "file_url": "https://example.com/report.pdf"},
+        ),
+        (
+            {
+                "type": "file",
+                "url": "data:application/pdf;base64,aGVsbG8=",
+                "extras": {"filename": "report.pdf"},
+            },
+            {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,aGVsbG8=",
+                "filename": "report.pdf",
+            },
+        ),
+        (
+            {
+                "type": "file",
+                "file": {
+                    "url": "data:application/pdf;base64,aGVsbG8=",
+                    "filename": "report.pdf",
+                },
+            },
+            {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,aGVsbG8=",
+                "filename": "report.pdf",
+            },
+        ),
+        (
+            {
+                "type": "image_url",
+                "image_url": {"url": "https://example.com/chart.png", "detail": "auto"},
+                "prompt_cache_breakpoint": {"mode": "explicit"},
+            },
+            {
+                "type": "input_image",
+                "image_url": "https://example.com/chart.png",
+                "detail": "auto",
+                "prompt_cache_breakpoint": {"mode": "explicit"},
+            },
+        ),
+        (
+            {
+                "type": "file",
+                "file_id": "file-report",
+                "extras": {"prompt_cache_breakpoint": {"mode": "explicit"}},
+            },
+            {
+                "type": "input_file",
+                "file_id": "file-report",
+                "prompt_cache_breakpoint": {"mode": "explicit"},
+            },
         ),
     ],
 )
@@ -402,5 +465,78 @@ def test_tool_node_mixed_attachments_reach_http_client(streaming: bool) -> None:
     assert response["status"] == "completed"
     items = [i for i in response["output"] if i["type"] == "function_call_output"]
     assert len(items) == 1
+    assert items[0]["call_id"] == "call-report"
+    assert items[0]["output"] == expected
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_tool_node_standard_attachments_reach_http_client(streaming: bool) -> None:
+    @tool
+    def report() -> list[dict[str, Any]]:
+        """Return standard LangChain attachment blocks directly without Command."""
+        return [
+            {"type": "text", "text": "report"},
+            {
+                "type": "image",
+                "url": "https://example.com/chart.png",
+                "extras": {"detail": "high"},
+            },
+            {
+                "type": "file",
+                "base64": "aGVsbG8=",
+                "mime_type": "application/pdf",
+                "extras": {"filename": "report.pdf"},
+            },
+        ]
+
+    expected: list[Any] = [
+        {"type": "input_text", "text": "report"},
+        IMAGE,
+        {
+            "type": "input_file",
+            "file_data": "data:application/pdf;base64,aGVsbG8=",
+            "filename": "report.pdf",
+        },
+    ]
+    graph = StateGraph(MessagesState)
+    graph.add_node(
+        "plan",
+        lambda _: {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "report", "id": "call-report", "args": {}}],
+                )
+            ]
+        },
+    )
+    graph.add_node("tools", ToolNode([report]))
+    graph.add_edge(START, "plan")
+    graph.add_edge("plan", "tools")
+    graph.add_edge("tools", END)
+    with TestClient(ResponsesHostServer(graph.compile()).app) as client:
+        result = client.post(
+            "/responses",
+            json={
+                "input": "Make a report",
+                "stream": streaming,
+            },
+        )
+    assert result.status_code == 200
+    if streaming:
+        events = [
+            json.loads(line[5:].strip())
+            for line in result.text.splitlines()
+            if line.startswith("data:") and line[5:].strip() != "[DONE]"
+        ]
+        response = next(
+            e["response"] for e in events if e["type"] == "response.completed"
+        )
+    else:
+        response = result.json()
+    assert response["status"] == "completed"
+    items = [i for i in response["output"] if i["type"] == "function_call_output"]
+    assert len(items) == 1
+    TypeAdapter(ResponseOutputItem).validate_python(items[0], strict=True)
     assert items[0]["call_id"] == "call-report"
     assert items[0]["output"] == expected
