@@ -299,8 +299,8 @@ def test_static_retriever_records_results() -> None:
 
 
 @pytest.mark.block_network()
-def test_goto_command_parents_agent_spans() -> None:
-    tracer = RecordingTracer(enable_content_recording=True, name="goto-parent")
+def test_goto_command_keeps_nodes_under_the_graph() -> None:
+    tracer = RecordingTracer(auto_configure_azure_monitor=False, name="goto-parent")
 
     def agent_a(state: MessagesState) -> Command:
         return Command(
@@ -327,7 +327,10 @@ def test_goto_command_parents_agent_spans() -> None:
         for span in tracer.completed_spans
         if span.operation == "invoke_agent"
     }
-    assert agent_spans["agent_b"].parent_run_id == agent_spans["agent_a"].run_id
+    graph_run_id = agent_spans["goto-parent"].run_id
+    assert agent_spans["agent_a"].parent_run_id == graph_run_id
+    assert agent_spans["agent_b"].parent_run_id == graph_run_id
+    assert agent_spans["agent_a"].attributes["metadata.langgraph.goto"] == "agent_b"
 
 
 @pytest.mark.asyncio

@@ -17,9 +17,9 @@ import asyncio
 import os
 import time
 from typing import Any, Dict
-from uuid import uuid4
 
 import dotenv
+from opentelemetry import propagate, trace as otel_trace
 
 # Load .env from the standard location (override with ENV_FILE env var)
 dotenv.load_dotenv(os.environ.get("ENV_FILE", ".env"))
@@ -187,59 +187,48 @@ async def planner_dispatch(tracer: AzureAIOpenTelemetryTracer) -> list[str]:
     eitl_worker = _make_interview_worker("eitl-review")
     summary_agent = _make_summary_agent("summary-llm")
 
-    config = {"callbacks": [tracer]}
+    otel_tracer = otel_trace.get_tracer(__name__)
+    with otel_tracer.start_as_current_span("invoke_agent recruitment-planner"):
+        headers: Dict[str, str] = {}
+        propagate.inject(headers)
+        config = {
+            "callbacks": [tracer],
+            "metadata": {"thread_id": "job-12345", **headers},
+        }
 
-    # --- Planner span (manually created, as a real LangGraph planner would) ---
-    planner_run = uuid4()
-    tracer.on_chain_start(
-        {},
-        {"messages": [{"role": "user", "content": "Process 2 candidates + review"}]},
-        run_id=planner_run,
-        metadata={
-            "thread_id": "job-12345",
-            "otel_agent_span": True,
-            "agent_name": "recruitment-planner",
-        },
-    )
+        # --- Fire-and-forget dispatch with explicit W3C traceparent headers ---
+        tasks = [
+            asyncio.create_task(
+                worker_rose.ainvoke(
+                    {"messages": [HumanMessage(content="Process candidate Rose. Look up their info and send a confirmation email.")]},
+                    config=config,
+                ),
+                name="worker-rose",
+            ),
+            asyncio.create_task(
+                worker_aurora.ainvoke(
+                    {"messages": [HumanMessage(content="Process candidate Aurora. Look up their info and send a status email.")]},
+                    config=config,
+                ),
+                name="worker-aurora",
+            ),
+            asyncio.create_task(
+                eitl_worker.ainvoke(
+                    {"messages": [HumanMessage(content="Schedule an interview for candidate Rose on 2026-03-15.")]},
+                    config=config,
+                ),
+                name="eitl-review",
+            ),
+            asyncio.create_task(
+                summary_agent.ainvoke(
+                    {"messages": [HumanMessage(content="All candidates processed successfully.")]},
+                    config=config,
+                ),
+                name="summary-llm",
+            ),
+        ]
 
-    # --- Fire-and-forget dispatch (the core of issue #290) ---
-    tasks = [
-        asyncio.create_task(
-            worker_rose.ainvoke(
-                {"messages": [HumanMessage(content="Process candidate Rose. Look up their info and send a confirmation email.")]},
-                config=config,
-            ),
-            name="worker-rose",
-        ),
-        asyncio.create_task(
-            worker_aurora.ainvoke(
-                {"messages": [HumanMessage(content="Process candidate Aurora. Look up their info and send a status email.")]},
-                config=config,
-            ),
-            name="worker-aurora",
-        ),
-        asyncio.create_task(
-            eitl_worker.ainvoke(
-                {"messages": [HumanMessage(content="Schedule an interview for candidate Rose on 2026-03-15.")]},
-                config=config,
-            ),
-            name="eitl-review",
-        ),
-        asyncio.create_task(
-            summary_agent.ainvoke(
-                {"messages": [HumanMessage(content="All candidates processed successfully.")]},
-                config=config,
-            ),
-            name="summary-llm",
-        ),
-    ]
-
-    results = await asyncio.gather(*tasks)
-
-    tracer.on_chain_end(
-        {"messages": [{"role": "assistant", "content": "All tasks dispatched and completed."}]},
-        run_id=planner_run,
-    )
+        results = await asyncio.gather(*tasks)
 
     return [r["messages"][-1].content[:80] for r in results]
 

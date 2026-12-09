@@ -555,6 +555,13 @@ enable_auto_tracing(
 
 For a complete end-to-end example, see [`samples/enable_auto_tracing_appinsights.py`](https://github.com/langchain-ai/langchain-azure/blob/main/samples/enable_auto_tracing_appinsights.py).
 
+`thread_id` can correlate conversations, but does not link separate executions
+as parent and child spans. Pass the parent call's runnable config to nested
+calls to carry the LangChain run hierarchy. For detached work, use an
+application-owned parent span: call OpenTelemetry's `propagate.inject` while
+that span is current, then pass `traceparent` and optional `tracestate` in the
+worker's runnable metadata. See the [async propagation sample](https://github.com/langchain-ai/langchain-azure/blob/main/samples/async_trace_propagation_stress_test.py).
+
 <a id="microsoft-foundry-tools"></a>
 
 ### Using Microsoft Foundry Tools

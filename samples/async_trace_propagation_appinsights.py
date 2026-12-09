@@ -17,13 +17,12 @@ Usage:
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import os
 import time
-from typing import Any, Annotated, Dict, Sequence, TypedDict
-from uuid import uuid4
+from typing import Any, Dict, TypedDict
 
 import dotenv
+from opentelemetry import propagate, trace as otel_trace
 
 dotenv.load_dotenv(os.environ.get("ENV_FILE", ".env"))
 
@@ -196,32 +195,25 @@ async def test_1_async_dispatch_with_tools(
         "Report both results.",
     )
 
-    planner_run = uuid4()
-    tracer.on_chain_start(
-        {},
-        {"messages": [{"role": "user", "content": "dispatch workers with tools"}]},
-        run_id=planner_run,
-        metadata={
-            "thread_id": "test1-tools",
-            "otel_agent_span": True,
-            "agent_name": "planner-with-tools",
-        },
-    )
-
-    config = {"callbacks": [tracer]}
-    t1 = asyncio.create_task(
-        worker_simple.ainvoke(
-            {"messages": [HumanMessage(content="Say hello")]}, config=config
+    otel_tracer = otel_trace.get_tracer(__name__)
+    with otel_tracer.start_as_current_span("invoke_agent planner-with-tools"):
+        headers: Dict[str, str] = {}
+        propagate.inject(headers)
+        config = {
+            "callbacks": [tracer],
+            "metadata": {"thread_id": "test1-tools", **headers},
+        }
+        t1 = asyncio.create_task(
+            worker_simple.ainvoke(
+                {"messages": [HumanMessage(content="Say hello")]}, config=config
+            )
         )
-    )
-    t2 = asyncio.create_task(
-        worker_tools.ainvoke(
-            {"messages": [HumanMessage(content="Run the analysis")]}, config=config
+        t2 = asyncio.create_task(
+            worker_tools.ainvoke(
+                {"messages": [HumanMessage(content="Run the analysis")]}, config=config
+            )
         )
-    )
-    r1, r2 = await asyncio.gather(t1, t2)
-
-    tracer.on_chain_end({"messages": []}, run_id=planner_run)
+        r1, r2 = await asyncio.gather(t1, t2)
 
     print(f"  Simple worker: {r1['messages'][-1].content[:60]}")
     print(f"  Tool worker:   {r2['messages'][-1].content[:60]}")
@@ -254,7 +246,7 @@ async def test_2_goto_routing(tracer: AzureAIOpenTelemetryTracer) -> None:
         config=config,
     )
     print(f"  General route: {r2['messages'][-1].content[:60]}")
-    print("  ✓ Expect: 2 traces, each with router → specialist spans + goto attr\n")
+    print("  ✓ Expect: 2 traces, with the route recorded on the router span\n")
 
 
 async def test_3_traceparent_propagation(
@@ -264,44 +256,23 @@ async def test_3_traceparent_propagation(
     print("=== Test 3: Explicit traceparent header propagation ===")
 
     worker = _make_simple_agent("traceparent-worker", "Reply in 1 sentence.")
-    config = {"callbacks": [tracer]}
+    otel_tracer = otel_trace.get_tracer(__name__)
 
-    # Start a "remote" parent span manually.
-    remote_parent_run = uuid4()
-    tracer.on_chain_start(
-        {},
-        {"messages": [{"role": "user", "content": "remote dispatch"}]},
-        run_id=remote_parent_run,
-        metadata={
-            "thread_id": "traceparent-test",
-            "otel_agent_span": True,
-            "agent_name": "remote-orchestrator",
-        },
-    )
-
-    # Extract the traceparent from the span we just created.
-    parent_record = tracer._spans.get(str(remote_parent_run))
-    if parent_record:
-        span_ctx = parent_record.span.get_span_context()
-        traceparent = (
-            f"00-{format(span_ctx.trace_id, '032x')}-"
-            f"{format(span_ctx.span_id, '016x')}-01"
-        )
-        print(f"  Traceparent: {traceparent[:50]}...")
+    with otel_tracer.start_as_current_span("invoke_agent remote-orchestrator"):
+        headers: Dict[str, str] = {}
+        propagate.inject(headers)
+        print(f"  Traceparent: {headers.get('traceparent', '')[:50]}...")
 
         # Worker receives the traceparent in metadata (simulating cross-process).
         r = await worker.ainvoke(
             {"messages": [HumanMessage(content="I was dispatched via traceparent")]},
             config={
                 "callbacks": [tracer],
-                "metadata": {"traceparent": traceparent},
+                "metadata": {"thread_id": "traceparent-test", **headers},
             },
         )
         print(f"  Worker: {r['messages'][-1].content[:60]}")
-    else:
-        print("  ⚠ Could not extract parent span context")
 
-    tracer.on_chain_end({"messages": []}, run_id=remote_parent_run)
     print("  ✓ Expect: worker parented under remote-orchestrator via traceparent\n")
 
 
@@ -318,46 +289,34 @@ async def test_4_concurrent_planners(
     worker_b = _make_simple_agent(
         "worker-B-greeter", "Reply with a short greeting."
     )
-    config = {"callbacks": [tracer]}
+    otel_tracer = otel_trace.get_tracer(__name__)
 
     async def planner_a() -> str:
-        run_id = uuid4()
-        tracer.on_chain_start(
-            {},
-            {"messages": [{"role": "user", "content": "plan A with tools"}]},
-            run_id=run_id,
-            metadata={
-                "thread_id": "planner-a-concurrent",
-                "otel_agent_span": True,
-                "agent_name": "planner-A",
-            },
-        )
-        await asyncio.sleep(0.1)  # Let B start
-        r = await worker_a.ainvoke(
-            {"messages": [HumanMessage(content="Compute the value")]},
-            config=config,
-        )
-        tracer.on_chain_end({"messages": []}, run_id=run_id)
-        return f"A: {r['messages'][-1].content[:40]}"
+        with otel_tracer.start_as_current_span("invoke_agent planner-A"):
+            headers: Dict[str, str] = {}
+            propagate.inject(headers)
+            await asyncio.sleep(0.1)  # Let B start
+            r = await worker_a.ainvoke(
+                {"messages": [HumanMessage(content="Compute the value")]},
+                config={
+                    "callbacks": [tracer],
+                    "metadata": {"thread_id": "planner-a-concurrent", **headers},
+                },
+            )
+            return f"A: {r['messages'][-1].content[:40]}"
 
     async def planner_b() -> str:
-        run_id = uuid4()
-        tracer.on_chain_start(
-            {},
-            {"messages": [{"role": "user", "content": "plan B simple"}]},
-            run_id=run_id,
-            metadata={
-                "thread_id": "planner-b-concurrent",
-                "otel_agent_span": True,
-                "agent_name": "planner-B",
-            },
-        )
-        r = await worker_b.ainvoke(
-            {"messages": [HumanMessage(content="Hi there")]},
-            config=config,
-        )
-        tracer.on_chain_end({"messages": []}, run_id=run_id)
-        return f"B: {r['messages'][-1].content[:40]}"
+        with otel_tracer.start_as_current_span("invoke_agent planner-B"):
+            headers: Dict[str, str] = {}
+            propagate.inject(headers)
+            r = await worker_b.ainvoke(
+                {"messages": [HumanMessage(content="Hi there")]},
+                config={
+                    "callbacks": [tracer],
+                    "metadata": {"thread_id": "planner-b-concurrent", **headers},
+                },
+            )
+            return f"B: {r['messages'][-1].content[:40]}"
 
     results = await asyncio.gather(
         asyncio.create_task(planner_a()),
@@ -369,37 +328,25 @@ async def test_4_concurrent_planners(
 
 
 async def test_5_late_worker(tracer: AzureAIOpenTelemetryTracer) -> None:
-    """Worker starts after planner ends — links via detached SpanContext."""
+    """Worker starts after planner ends — links via W3C traceparent headers."""
     print("=== Test 5: Late worker (planner already ended) ===")
 
     worker = _make_simple_agent("late-worker", "Reply in 1 sentence.")
-    config = {"callbacks": [tracer]}
+    otel_tracer = otel_trace.get_tracer(__name__)
 
-    planner_run = uuid4()
-    tracer.on_chain_start(
-        {},
-        {"messages": [{"role": "user", "content": "dispatch and exit"}]},
-        run_id=planner_run,
-        metadata={
-            "thread_id": "late-thread",
-            "otel_agent_span": True,
-            "agent_name": "fast-planner",
-        },
-    )
+    headers: Dict[str, str] = {}
+    with otel_tracer.start_as_current_span("invoke_agent fast-planner"):
+        propagate.inject(headers)
 
-    ctx = contextvars.copy_context()
-    tracer.on_chain_end({"messages": []}, run_id=planner_run)
-    assert str(planner_run) not in tracer._spans
-
-    # Worker in snapshotted context — planner record is gone.
-    result = await asyncio.get_event_loop().run_in_executor(
-        None,
-        lambda: ctx.run(
-            asyncio.run,
-            worker.ainvoke(
-                {"messages": [HumanMessage(content="Am I late?")]}, config=config
-            ),
-        ),
+    # Planner has ended; late worker still links via explicit W3C headers.
+    result = await asyncio.create_task(
+        worker.ainvoke(
+            {"messages": [HumanMessage(content="Am I late?")]},
+            config={
+                "callbacks": [tracer],
+                "metadata": {"thread_id": "late-thread", **headers},
+            },
+        )
     )
     print(f"  Late worker: {result['messages'][-1].content[:60]}")
     print("  ✓ Expect: worker linked under fast-planner's trace_id\n")
