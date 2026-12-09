@@ -1313,7 +1313,12 @@ class _SpanRecord:
 
 
 class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
-    """LangChain callback handler that emits OpenTelemetry GenAI spans."""
+    """LangChain callback handler that emits OpenTelemetry GenAI spans.
+
+    When ``enable_content_recording`` is ``False``, error callbacks still mark
+    spans with ``StatusCode.ERROR`` and ``error.type`` while omitting exception
+    messages from span status descriptions.
+    """
 
     _azure_monitor_configured: bool = False
     _configure_lock: Lock = Lock()
@@ -2142,9 +2147,9 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
     ) -> Any:
         """Handle errors raised during chain execution.
 
-        Records the error type and message on the span, sets
-        ``StatusCode.ERROR``, and propagates accumulated token usage before
-        closing the span.
+        Records the error type (and message when content recording is enabled)
+        on the span, sets ``StatusCode.ERROR``, and propagates accumulated
+        token usage before closing the span.
 
         Args:
             error: The exception that was raised.
@@ -2162,11 +2167,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         thread_key = record.stash.get("thread_id") if record else None
         if record:
             self._propagate_agent_usage_totals(record)
-        self._end_span(
-            run_id,
-            status=Status(StatusCode.ERROR, str(error)),
-            error=error,
-        )
+        self._end_span(run_id, error=error)
         if (
             record
             and record.operation == "invoke_agent"
@@ -2417,11 +2418,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             parent_run_id: Run ID of the parent chain, if any.
             **kwargs: Additional LangChain callback keyword arguments.
         """
-        self._end_span(
-            run_id,
-            status=Status(StatusCode.ERROR, str(error)),
-            error=error,
-        )
+        self._end_span(run_id, error=error)
 
     def on_llm_new_token(
         self,
@@ -2618,11 +2615,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             parent_run_id: Run ID of the parent chain/agent.
             **kwargs: Additional LangChain callback keyword arguments.
         """
-        self._end_span(
-            run_id,
-            status=Status(StatusCode.ERROR, str(error)),
-            error=error,
-        )
+        self._end_span(run_id, error=error)
 
     def on_agent_action(
         self,
@@ -2800,11 +2793,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             parent_run_id: Run ID of the parent chain, if any.
             **kwargs: Additional LangChain callback keyword arguments.
         """
-        self._end_span(
-            run_id,
-            status=Status(StatusCode.ERROR, str(error)),
-            error=error,
-        )
+        self._end_span(run_id, error=error)
 
     def on_interrupt(self, event: Any) -> Any:
         """Ignore LangGraph graph interrupt events.
@@ -3196,11 +3185,13 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         record = self._spans.pop(str(run_id), None)
         if not record:
             return
-        if error:
+        if error is not None:
             record.span.set_attribute(Attrs.ERROR_TYPE, error.__class__.__name__)
             record.attributes[Attrs.ERROR_TYPE] = error.__class__.__name__
             if status is None:
-                status = Status(StatusCode.ERROR, str(error))
+                status = Status(
+                    StatusCode.ERROR, str(error) if self._content_recording else None
+                )
         if status:
             record.span.set_status(status)
         started_at = cast(Optional[float], record.stash.get("started_at"))
