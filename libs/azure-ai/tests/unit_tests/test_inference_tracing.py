@@ -317,13 +317,17 @@ async def test_structured_tool_success_span(
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("record_content", [False, True], ids=["redacted", "content"])
 @pytest.mark.parametrize("failure", ["tool_error", "validation_error"])
 async def test_structured_tool_unhandled_error_span(
     span_exporter: InMemorySpanExporter,
     use_async: bool,
+    record_content: bool,
     failure: str,
 ) -> None:
-    tracer = tracing.AzureAIOpenTelemetryTracer(auto_configure_azure_monitor=False)
+    tracer = tracing.AzureAIOpenTelemetryTracer(
+        auto_configure_azure_monitor=False, enable_content_recording=record_content
+    )
     error = ToolException("unhandled failure")
 
     def fail(value: int) -> str:
@@ -346,7 +350,7 @@ async def test_structured_tool_unhandled_error_span(
         assert raised.value is error
     (span,) = span_exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
-    assert span.status.description == str(raised.value)
+    assert span.status.description == (str(raised.value) if record_content else None)
     assert span.attributes is not None
     assert span.attributes[tracing.Attrs.ERROR_TYPE] == error_type.__name__
     assert tracing.Attrs.TOOL_CALL_RESULT not in span.attributes
@@ -1829,10 +1833,14 @@ def test_chat_parenting_under_root_agent(
     assert record.parent_run_id == str(root)
 
 
+@pytest.mark.parametrize("enable_content_recording", [True, False])
 def test_llm_error_sets_status_and_exception(
     monkeypatch: pytest.MonkeyPatch,
+    enable_content_recording: bool,
 ) -> None:
-    t = tracing.AzureAIOpenTelemetryTracer()
+    t = tracing.AzureAIOpenTelemetryTracer(
+        enable_content_recording=enable_content_recording
+    )
     run_id = uuid4()
     serialized = {"kwargs": {"model": "m"}}
     prompts = cast(List[str], [{"role": "user", "content": "hi"}])
@@ -1848,7 +1856,8 @@ def test_llm_error_sets_status_and_exception(
     assert span.ended is True
     assert span.status is not None
     assert span.status.status_code == StatusCode.ERROR
-    assert span.status.description == "boom"
+    assert span.attributes.get(tracing.Attrs.ERROR_TYPE) == "RuntimeError"
+    assert span.status.description == ("boom" if enable_content_recording else None)
 
 
 def test_tool_start_end_records_args_and_result(
@@ -3044,8 +3053,11 @@ def test_retriever_start_redacts_query_when_content_recording_disabled() -> None
     tracer.on_retriever_end([], run_id=run_id)
 
 
-def test_retriever_error_sets_status() -> None:
-    tracer = tracing.AzureAIOpenTelemetryTracer()
+@pytest.mark.parametrize("enable_content_recording", [True, False])
+def test_retriever_error_sets_status(enable_content_recording: bool) -> None:
+    tracer = tracing.AzureAIOpenTelemetryTracer(
+        enable_content_recording=enable_content_recording
+    )
     run_id = uuid4()
     tracer.on_retriever_start({"name": "index"}, "q", run_id=run_id)
     err = RuntimeError("boom")
@@ -3054,7 +3066,8 @@ def test_retriever_error_sets_status() -> None:
     assert span.ended is True
     assert span.status is not None
     assert span.status.status_code == StatusCode.ERROR
-    assert span.status.description == "boom"
+    assert span.attributes.get(tracing.Attrs.ERROR_TYPE) == "RuntimeError"
+    assert span.status.description == ("boom" if enable_content_recording else None)
 
 
 def test_llm_end_marks_json_output_type_when_tool_calls_present() -> None:
@@ -3097,8 +3110,11 @@ def test_llm_end_marks_json_output_type_when_tool_calls_present() -> None:
     }
 
 
-def test_on_chain_error_sets_error_status() -> None:
-    tracer = tracing.AzureAIOpenTelemetryTracer()
+@pytest.mark.parametrize("enable_content_recording", [True, False])
+def test_on_chain_error_sets_error_status(enable_content_recording: bool) -> None:
+    tracer = tracing.AzureAIOpenTelemetryTracer(
+        enable_content_recording=enable_content_recording
+    )
     agent_run = uuid4()
     tracer.on_chain_start(
         {},
@@ -3112,7 +3128,10 @@ def test_on_chain_error_sets_error_status() -> None:
     assert span.ended is True
     assert span.status is not None
     assert span.status.status_code == StatusCode.ERROR
-    assert span.status.description == "chain failed"
+    assert span.attributes.get(tracing.Attrs.ERROR_TYPE) == "ValueError"
+    assert span.status.description == (
+        "chain failed" if enable_content_recording else None
+    )
 
 
 def test_on_tool_error_sets_error_status() -> None:
