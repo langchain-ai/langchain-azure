@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import logging
 from copy import deepcopy
-from typing import Any, Iterable, Sequence, TypeGuard
+from typing import Any, Iterable, Mapping, Sequence, TypeGuard
 
 from azure.ai.agentserver.responses.models import (
     FunctionCallOutputItemParam,
@@ -72,12 +72,25 @@ _FILE_MIME_TYPES = {
     "text/xml",
 }
 
+_FILE_MIME_ALIASES: dict[str, str] = {
+    "application/javascript": "text/javascript",
+    "application/x-ruby": "text/x-ruby",
+    "application/x-tex": "text/x-tex",
+    "text/tab-separated-values": "text/tsv",
+    "text/x-csrc": "text/x-c",
+    "text/x-chdr": "text/x-c",
+    "text/x-c++src": "text/x-c++",
+    "text/x-c++hdr": "text/x-c++",
+    "text/x-java-source": "text/x-java",
+    "text/x-sh": "application/x-sh",
+}
+
 
 class InvalidFileMimeError(ValueError):
     """An input file's generic MIME type cannot be resolved."""
 
 
-def _infer_file_data_mime(part: dict[str, Any]) -> str | None:
+def _infer_file_data_mime(part: Mapping[str, Any]) -> str | None:
     data = part.get("file_data")
     if not isinstance(data, str):
         return None
@@ -91,8 +104,7 @@ def _infer_file_data_mime(part: dict[str, Any]) -> str | None:
         return None
     filename = part.get("filename")
     mime = get_mime_from_path(filename) if isinstance(filename, str) else ""
-    if mime == "text/tab-separated-values":
-        mime = "text/tsv"
+    mime = _FILE_MIME_ALIASES.get(mime, mime)
     if mime not in _FILE_MIME_TYPES:
         raise InvalidFileMimeError(
             "Cannot infer a supported MIME type for input_file with "
@@ -261,10 +273,12 @@ def _content_to_message_content(content: Any) -> str | list[str | dict[str, Any]
                 part.setdefault("detail", "auto")
             elif isinstance(part, dict) and part.get("type") == "input_file":
                 if (mime := _infer_file_data_mime(part)) is not None:
-                    part["file_data"] = (
-                        f"data:{mime}"
-                        + part["file_data"][len("data:application/octet-stream") :]
-                    )
+                    file_data = part.get("file_data")
+                    if isinstance(file_data, str):
+                        part["file_data"] = (
+                            f"data:{mime}"
+                            + file_data[len("data:application/octet-stream") :]
+                        )
         return rich_parts
     if isinstance(content, str):
         return content

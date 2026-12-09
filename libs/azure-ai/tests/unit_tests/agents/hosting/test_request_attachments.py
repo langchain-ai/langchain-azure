@@ -143,6 +143,68 @@ def test_octet_stream_file_uses_filename_mime(filename: str, mime: str) -> None:
     assert attachment == original
 
 
+@pytest.mark.parametrize(
+    ("filename", "detected_mime", "expected_mime"),
+    [
+        ("main.c", "text/x-csrc", "text/x-c"),
+        ("main.h", "text/x-chdr", "text/x-c"),
+        ("main.cpp", "text/x-c++src", "text/x-c++"),
+        ("main.hpp", "text/x-c++hdr", "text/x-c++"),
+        ("Main.java", "text/x-java-source", "text/x-java"),
+        ("paper.tex", "application/x-tex", "text/x-tex"),
+        ("table.tsv", "text/tab-separated-values", "text/tsv"),
+    ],
+)
+def test_octet_stream_normalizes_mime_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+    detected_mime: str,
+    expected_mime: str,
+) -> None:
+    from langchain_azure_ai.agents.hosting._converters import _request as request_mod
+
+    monkeypatch.setattr(request_mod, "get_mime_from_path", lambda _path: detected_mime)
+    attachment = {
+        "type": "input_file",
+        "file_data": "data:application/octet-stream;base64,aGVsbG8=",
+        "filename": filename,
+    }
+    item = {"type": "message", "role": "user", "content": [attachment]}
+    request_mod.validate_input_file_mimes([item])
+    messages = items_to_messages([item])
+    assert messages[0].content == [
+        {**attachment, "file_data": f"data:{expected_mime};base64,aGVsbG8="}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("filename", "allowed_mimes"),
+    [
+        ("main.c", {"text/x-c", "text/plain"}),
+        ("main.cpp", {"text/x-c++", "text/plain"}),
+    ],
+)
+def test_octet_stream_accepts_c_and_cpp_filenames(
+    filename: str, allowed_mimes: set[str]
+) -> None:
+    from langchain_azure_ai.agents.hosting._converters import _request as request_mod
+
+    attachment = {
+        "type": "input_file",
+        "file_data": "data:application/octet-stream;base64,aGVsbG8=",
+        "filename": filename,
+    }
+    item = {"type": "message", "role": "user", "content": [attachment]}
+    request_mod.validate_input_file_mimes([item])
+    messages = items_to_messages([item])
+    assert isinstance(messages[0].content, list)
+    part = messages[0].content[0]
+    assert isinstance(part, dict)
+    assert part["file_data"] in {
+        f"data:{mime};base64,aGVsbG8=" for mime in allowed_mimes
+    }
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 def test_http_octet_stream_file_reaches_graph_with_inferred_mime(
     streaming: bool,
