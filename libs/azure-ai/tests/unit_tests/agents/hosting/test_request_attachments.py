@@ -14,6 +14,7 @@ import pytest
 pytest.importorskip("azure.ai.agentserver.responses")
 
 from langchain_core.messages import AIMessage  # noqa: E402
+from langchain_anthropic import ChatAnthropic  # noqa: E402
 from langchain_openai import ChatOpenAI  # noqa: E402
 from langgraph.checkpoint.memory import InMemorySaver  # noqa: E402
 from langgraph.graph import END, START, MessagesState, StateGraph  # noqa: E402
@@ -42,6 +43,70 @@ ATTACHMENTS = [
         "filename": "report.pdf",
     },
 ]
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+@pytest.mark.parametrize(
+    "attachment,expected",
+    [
+        (
+            {"type": "input_image", "image_url": "https://example.com/image.png"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}},
+        ),
+        (
+            {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,aGVsbG8=",
+                "filename": "report.pdf",
+            },
+            {
+                "type": "file",
+                "file": {
+                    "file_data": "data:application/pdf;base64,aGVsbG8=",
+                    "filename": "report.pdf",
+                },
+            },
+        ),
+        (
+            {"type": "input_file", "file_id": "file-report"},
+            {"type": "file", "file": {"file_id": "file-report"}},
+        ),
+    ],
+)
+def test_attachments_reach_chat_completions(
+    attachment: dict[str, Any], expected: dict[str, Any], role: str
+) -> None:
+    item = (
+        {"type": "function_call_output", "call_id": "call-1", "output": [attachment]}
+        if role == "tool"
+        else {"type": "message", "role": role, "content": [attachment]}
+    )
+    model = ChatOpenAI(model="test", api_key=SecretStr("test"), use_responses_api=False)
+    payload = model._get_request_payload(items_to_messages([item]))
+    assert payload["messages"][0]["content"] == [expected]
+
+
+@pytest.mark.parametrize(
+    "attachment,expected",
+    [
+        (
+            {"type": "input_image", "image_url": "https://example.com/image.png"},
+            {"type": "image", "source": {"type": "url", "url": "https://example.com/image.png"}},
+        ),
+        (
+            {"type": "input_file", "file_url": "https://example.com/report.pdf"},
+            {"type": "document", "source": {"type": "url", "url": "https://example.com/report.pdf"}},
+        ),
+    ],
+)
+def test_attachments_reach_anthropic(
+    attachment: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    messages = items_to_messages(
+        [{"type": "message", "role": "user", "content": [attachment]}]
+    )
+    model = ChatAnthropic(model="test", api_key=SecretStr("test"))
+    assert model._get_request_payload(messages)["messages"][0]["content"] == [expected]
 
 
 def expected_attachment(attachment: dict[str, Any]) -> dict[str, Any]:
