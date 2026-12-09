@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import posixpath
 from copy import deepcopy
 from typing import Any, Iterable, Mapping, Sequence, TypeGuard
 
@@ -26,8 +27,6 @@ from langchain_core.messages import (
 )
 from langchain_core.messages.tool import ToolCall
 
-from langchain_azure_ai.utils.utils import get_mime_from_path
-
 from ._hitl import hitl_call_ids
 
 logger = logging.getLogger(__name__)
@@ -41,48 +40,52 @@ _ROLE_TO_MESSAGE_CLS: dict[
     "assistant": AIMessage,
 }
 
-_FILE_MIME_TYPES = {
-    "application/json",
-    "application/msword",
-    "application/pdf",
-    "application/rtf",
-    "application/vnd.ms-excel",
-    "application/vnd.ms-powerpoint",
-    "application/vnd.oasis.opendocument.text",
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "application/xml",
-    "application/x-sh",
-    "application/typescript",
-    "text/csv",
-    "text/css",
-    "text/html",
-    "text/javascript",
-    "text/markdown",
-    "text/plain",
-    "text/rtf",
-    "text/tsv",
-    "text/x-c",
-    "text/x-c++",
-    "text/x-java",
-    "text/x-python",
-    "text/x-ruby",
-    "text/x-tex",
-    "text/xml",
-}
-
-_FILE_MIME_ALIASES: dict[str, str] = {
-    "application/javascript": "text/javascript",
-    "application/x-ruby": "text/x-ruby",
-    "application/x-tex": "text/x-tex",
-    "text/tab-separated-values": "text/tsv",
-    "text/x-csrc": "text/x-c",
-    "text/x-chdr": "text/x-c",
-    "text/x-c++src": "text/x-c++",
-    "text/x-c++hdr": "text/x-c++",
-    "text/x-java-source": "text/x-java",
-    "text/x-sh": "application/x-sh",
+# Deterministic extension-to-MIME map avoids host OS / minimal-container drift.
+_FILE_EXTENSION_MIME_TYPES: dict[str, str] = {
+    ".c": "text/x-c",
+    ".cc": "text/x-c++",
+    ".cjs": "text/javascript",
+    ".cpp": "text/x-c++",
+    ".css": "text/css",
+    ".csv": "text/csv",
+    ".cts": "application/typescript",
+    ".cxx": "text/x-c++",
+    ".doc": "application/msword",
+    ".docx": (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    ),
+    ".h": "text/x-c",
+    ".hh": "text/x-c++",
+    ".hpp": "text/x-c++",
+    ".htm": "text/html",
+    ".html": "text/html",
+    ".hxx": "text/x-c++",
+    ".java": "text/x-java",
+    ".js": "text/javascript",
+    ".json": "application/json",
+    ".log": "text/plain",
+    ".markdown": "text/markdown",
+    ".md": "text/markdown",
+    ".mjs": "text/javascript",
+    ".mts": "application/typescript",
+    ".odt": "application/vnd.oasis.opendocument.text",
+    ".pdf": "application/pdf",
+    ".ppt": "application/vnd.ms-powerpoint",
+    ".pptx": (
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    ),
+    ".py": "text/x-python",
+    ".rb": "text/x-ruby",
+    ".rtf": "application/rtf",
+    ".sh": "application/x-sh",
+    ".tex": "text/x-tex",
+    ".ts": "application/typescript",
+    ".tsv": "text/tsv",
+    ".tsx": "application/typescript",
+    ".txt": "text/plain",
+    ".xls": "application/vnd.ms-excel",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".xml": "text/xml",
 }
 
 
@@ -103,9 +106,13 @@ def _infer_file_data_mime(part: Mapping[str, Any]) -> str | None:
     }:
         return None
     filename = part.get("filename")
-    mime = get_mime_from_path(filename) if isinstance(filename, str) else ""
-    mime = _FILE_MIME_ALIASES.get(mime, mime)
-    if mime not in _FILE_MIME_TYPES:
+    ext = (
+        posixpath.splitext(filename.strip().replace("\\", "/"))[1].lower()
+        if isinstance(filename, str)
+        else ""
+    )
+    mime = _FILE_EXTENSION_MIME_TYPES.get(ext)
+    if mime is None:
         raise InvalidFileMimeError(
             "Cannot infer a supported MIME type for input_file with "
             "application/octet-stream; provide a filename with a supported "
