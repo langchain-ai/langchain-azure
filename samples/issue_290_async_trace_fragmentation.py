@@ -3,8 +3,8 @@
 Architecture (from the issue):
   Planner agent dispatches multiple worker agents via asyncio.create_task().
   Workers run concurrently — each has LLM calls and tool use.
-  WITHOUT the fix, each worker gets a separate trace_id (fragmentation).
-  WITH the fix, all workers share the planner's trace_id (unified trace).
+  WITHOUT W3C trace propagation, each worker gets a separate trace_id (fragmentation).
+  WITH W3C traceparent metadata propagation, all workers share the planner's trace_id (unified trace).
 
 Usage:
     cd libs/azure-ai
@@ -17,7 +17,6 @@ import asyncio
 import os
 import time
 from typing import Any, Dict
-from uuid import uuid4
 
 import dotenv
 
@@ -29,6 +28,8 @@ from langchain_core.tools import tool
 from langchain_openai import AzureChatOpenAI
 from langgraph.graph import END, START, StateGraph, MessagesState
 from langgraph.prebuilt import ToolNode
+from opentelemetry import propagate
+from opentelemetry import trace as otel_trace
 
 from langchain_azure_ai.callbacks.tracers.inference_tracing import (
     AzureAIOpenTelemetryTracer,
@@ -187,59 +188,46 @@ async def planner_dispatch(tracer: AzureAIOpenTelemetryTracer) -> list[str]:
     eitl_worker = _make_interview_worker("eitl-review")
     summary_agent = _make_summary_agent("summary-llm")
 
-    config = {"callbacks": [tracer]}
+    # --- Planner span (application-owned OTel span) ---
+    otel_tracer = otel_trace.get_tracer(__name__)
+    with otel_tracer.start_as_current_span("invoke_agent recruitment-planner"):
+        trace_headers: dict[str, str] = {}
+        propagate.inject(trace_headers)
+        config = {"callbacks": [tracer], "metadata": trace_headers}
 
-    # --- Planner span (manually created, as a real LangGraph planner would) ---
-    planner_run = uuid4()
-    tracer.on_chain_start(
-        {},
-        {"messages": [{"role": "user", "content": "Process 2 candidates + review"}]},
-        run_id=planner_run,
-        metadata={
-            "thread_id": "job-12345",
-            "otel_agent_span": True,
-            "agent_name": "recruitment-planner",
-        },
-    )
+        # --- Fire-and-forget dispatch (the core of issue #290) ---
+        tasks = [
+            asyncio.create_task(
+                worker_rose.ainvoke(
+                    {"messages": [HumanMessage(content="Process candidate Rose. Look up their info and send a confirmation email.")]},
+                    config=config,
+                ),
+                name="worker-rose",
+            ),
+            asyncio.create_task(
+                worker_aurora.ainvoke(
+                    {"messages": [HumanMessage(content="Process candidate Aurora. Look up their info and send a status email.")]},
+                    config=config,
+                ),
+                name="worker-aurora",
+            ),
+            asyncio.create_task(
+                eitl_worker.ainvoke(
+                    {"messages": [HumanMessage(content="Schedule an interview for candidate Rose on 2026-03-15.")]},
+                    config=config,
+                ),
+                name="eitl-review",
+            ),
+            asyncio.create_task(
+                summary_agent.ainvoke(
+                    {"messages": [HumanMessage(content="All candidates processed successfully.")]},
+                    config=config,
+                ),
+                name="summary-llm",
+            ),
+        ]
 
-    # --- Fire-and-forget dispatch (the core of issue #290) ---
-    tasks = [
-        asyncio.create_task(
-            worker_rose.ainvoke(
-                {"messages": [HumanMessage(content="Process candidate Rose. Look up their info and send a confirmation email.")]},
-                config=config,
-            ),
-            name="worker-rose",
-        ),
-        asyncio.create_task(
-            worker_aurora.ainvoke(
-                {"messages": [HumanMessage(content="Process candidate Aurora. Look up their info and send a status email.")]},
-                config=config,
-            ),
-            name="worker-aurora",
-        ),
-        asyncio.create_task(
-            eitl_worker.ainvoke(
-                {"messages": [HumanMessage(content="Schedule an interview for candidate Rose on 2026-03-15.")]},
-                config=config,
-            ),
-            name="eitl-review",
-        ),
-        asyncio.create_task(
-            summary_agent.ainvoke(
-                {"messages": [HumanMessage(content="All candidates processed successfully.")]},
-                config=config,
-            ),
-            name="summary-llm",
-        ),
-    ]
-
-    results = await asyncio.gather(*tasks)
-
-    tracer.on_chain_end(
-        {"messages": [{"role": "assistant", "content": "All tasks dispatched and completed."}]},
-        run_id=planner_run,
-    )
+        results = await asyncio.gather(*tasks)
 
     return [r["messages"][-1].content[:80] for r in results]
 
@@ -374,7 +362,6 @@ async def main() -> None:
 
     # --- Set up in-memory exporter BEFORE configure_azure_monitor ---
     from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry import trace as otel_trace
 
     exporter = MemoryExporter()
     provider = TracerProvider()
