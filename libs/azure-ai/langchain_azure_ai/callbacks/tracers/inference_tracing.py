@@ -24,13 +24,14 @@ to instrument your applications.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.metadata
 import json
 import logging
 import os
 import time
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import asdict, dataclass, field, is_dataclass
 from inspect import signature
 from threading import Lock
@@ -44,7 +45,6 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
-    Tuple,
     Union,
     cast,
 )
@@ -82,7 +82,14 @@ try:  # pragma: no cover - imported lazily in production environments
     from azure.monitor.opentelemetry import configure_azure_monitor
     from opentelemetry import metrics as otel_metrics
     from opentelemetry import trace as otel_trace
-    from opentelemetry.context import attach, detach
+    from opentelemetry.context import (
+        attach,
+        create_key,
+        detach,
+        get_current,
+        get_value,
+        set_value,
+    )
     from opentelemetry.propagate import extract
     from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
         GEN_AI_AGENT_DESCRIPTION,
@@ -145,17 +152,105 @@ if _DEBUG_THREAD_STACK:
 _LANGGRAPH_GENERIC_NAME = "LangGraph"
 _LANGGRAPH_START_NODE = "__start__"
 _LANGGRAPH_MIDDLEWARE_PREFIX = "Middleware."
+_TRACEPARENT_RUN_KEY = create_key("langchain_azure_ai.traceparent_run")
+
+
+@dataclass
+class _InheritedAgentContext:
+    run_key: str
+    span_context: Any
+    token: Optional[Token[Optional[_InheritedAgentContext]]] = None
+    origin_task: Optional[Any] = None
+    parent_entry: Optional[_InheritedAgentContext] = None
+    ended: bool = False
+    reset_in_origin: bool = False
+    deferred_reset: bool = False
+
 
 # ContextVar that carries the parent agent span context across asyncio
 # task boundaries.  When ``asyncio.create_task()`` copies contextvars the
 # worker task inherits the planner's span context automatically, allowing
 # the tracer to parent orphaned ``invoke_agent`` spans under the
 # dispatching agent without requiring explicit ``traceparent`` headers.
-# The value is a (run_key, SpanContext) tuple so that the link survives
-# even after the parent span record has been cleaned from ``_spans``.
-_inherited_agent_context: ContextVar[Optional[Tuple[str, Any]]] = ContextVar(
+# Storing the token and lifecycle flags directly on the entry ties cleanup
+# lifetime to the Context itself and shares it across tracer instances.
+_inherited_agent_context: ContextVar[Optional[_InheritedAgentContext]] = ContextVar(
     "_inherited_agent_context", default=None
 )
+
+
+def _current_asyncio_task() -> Optional[Any]:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
+def _context_contains(target: _InheritedAgentContext) -> bool:
+    entry: Any = _inherited_agent_context.get(None)
+    while isinstance(entry, _InheritedAgentContext):
+        if entry is target:
+            return True
+        token = entry.token
+        if token is None:
+            return False
+        entry = token.old_value
+    return False
+
+
+def _unwind_ended_inherited_context(
+    *,
+    mark_reset_in_origin: bool,
+    target: Optional[_InheritedAgentContext] = None,
+) -> bool:
+    """Reset contiguous ended entries from the top of the current Context.
+
+    Entries beneath a still-live top entry are left in place so out-of-order
+    endings (such as multiple tracer handlers on the same invocation) unwind
+    strictly in LIFO order once the top entry finishes.  When *target* is
+    provided, returns ``False`` if *target* is not present in the current
+    Context's stack or cannot be reset from this Context.
+    """
+    if target is not None and not _context_contains(target):
+        return False
+    unwound = False
+    while True:
+        entry = _inherited_agent_context.get(None)
+        if entry is None or not entry.ended:
+            return True
+        token = entry.token
+        if token is None:
+            return unwound
+        try:
+            _inherited_agent_context.reset(token)
+        except (ValueError, RuntimeError):
+            # This Context cannot reset a foreign token, which the origin
+            # may already have consumed.
+            return unwound
+        entry.token = None
+        if mark_reset_in_origin and not entry.deferred_reset:
+            entry.reset_in_origin = True
+        if target is None or entry is target:
+            unwound = True
+
+
+def _resolve_inherited_agent_context(
+    *, exclude_run_key: Optional[str] = None
+) -> Optional[_InheritedAgentContext]:
+    """Return the nearest live or validly detached inherited agent context.
+
+    Entries whose completion could not reset in the originating Context are
+    ineligible as detached parents, even if a later unwind clears their tokens.
+    """
+    _unwind_ended_inherited_context(mark_reset_in_origin=False)
+    entry = _inherited_agent_context.get(None)
+    while entry is not None:
+        if (
+            not entry.ended or entry.reset_in_origin
+        ) and entry.run_key != exclude_run_key:
+            return entry
+        entry = entry.parent_entry
+    return None
 
 
 class Attrs:
@@ -1320,6 +1415,13 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
     messages from span status descriptions.
     """
 
+    # All callback hooks perform in-memory OTel span/metric operations without
+    # blocking I/O. Running inline preserves ContextVar propagation across
+    # async tasks, avoids per-token thread-pool hops, and prevents
+    # AsyncCallbackManager.on_llm_start from skipping non-inline handlers when
+    # another inline handler is registered.
+    run_inline: bool = True
+
     _azure_monitor_configured: bool = False
     _configure_lock: Lock = Lock()
     _schema_url: str = Schemas.V1_38_0.value
@@ -1507,6 +1609,13 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         This enables scenarios where an HTTP ingress or orchestrator wants to
         ensure the LangGraph spans are correlated with the inbound trace.
         """
+        with self._attach_propagated_context(headers):
+            yield
+
+    @contextmanager
+    def _attach_propagated_context(
+        self, headers: Mapping[str, str] | None, *, run_id: UUID | None = None
+    ) -> Iterator[None]:
         if not headers:
             yield
             return
@@ -1520,6 +1629,10 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             )
             yield
             return
+        if run_id is not None and "traceparent" in headers:
+            propagated_span = get_current_span(ctx)
+            if propagated_span and propagated_span.get_span_context().is_valid:
+                ctx = set_value(_TRACEPARENT_RUN_KEY, run_id, ctx)
         token = attach(ctx)
         try:
             yield
@@ -1858,6 +1971,9 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         recorded in ``_ignored_runs`` so that :meth:`on_chain_end` and
         :meth:`on_chain_error` skip them as well.
 
+        When no LangChain parent is selected, a valid ``traceparent`` takes
+        precedence over a parent inferred from the thread or task.
+
         Args:
             serialized: Serialized chain/agent descriptor containing class
                 name, module, and identifier fields.
@@ -2017,7 +2133,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
 
         span_name = f"invoke_agent {attributes[Attrs.AGENT_NAME]}"
         with (
-            self.use_propagated_context(headers=trace_headers),
+            self._attach_propagated_context(trace_headers, run_id=run_id),
             self._track_conversation_suppression(run_id, metadata),
         ):
             self._start_span(
@@ -3033,7 +3149,10 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
                     actual_parent_record = self._spans[last_chat]
                     resolved_parent_key = last_chat
             parent_context = set_span_in_context(actual_parent_record.span)
-        if resolved_parent_key is None:
+        elif get_value(_TRACEPARENT_RUN_KEY) == run_id:
+            parent_context = get_current()
+            parent_source = "traceparent"
+        if resolved_parent_key is None and parent_context is None:
             fallback_key = None
             if thread_str:
                 if operation == "invoke_agent":
@@ -3054,9 +3173,14 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             else:
                 # Try inherited context from asyncio.create_task() before
                 # falling through to the ambient OTel span.
-                inherited = _inherited_agent_context.get(None)
-                if inherited is not None and operation == "invoke_agent":
-                    inherited_run_key, inherited_span_ctx = inherited
+                inherited = (
+                    _resolve_inherited_agent_context(exclude_run_key=run_key)
+                    if operation == "invoke_agent"
+                    else None
+                )
+                if inherited is not None:
+                    inherited_run_key = inherited.run_key
+                    inherited_span_ctx = inherited.span_context
                     # If the parent span is still alive, use it directly.
                     if inherited_run_key in self._spans:
                         parent_record = self._spans[inherited_run_key]
@@ -3152,8 +3276,15 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         # it.  Workers that share this tracer instance will pick it up as a
         # last-resort parent when all other resolution strategies fail.
         if operation == "invoke_agent":
-            token = _inherited_agent_context.set((run_key, span.get_span_context()))
-            span_record.stash["_inherited_ctx_token"] = token
+            parent_entry = _resolve_inherited_agent_context(exclude_run_key=run_key)
+            entry = _InheritedAgentContext(
+                run_key=run_key,
+                span_context=span.get_span_context(),
+                origin_task=_current_asyncio_task(),
+                parent_entry=parent_entry,
+            )
+            entry.token = _inherited_agent_context.set(entry)
+            span_record.stash["_inherited_ctx_entry"] = entry
         if thread_key:
             span_record.stash["thread_id"] = thread_key
             if (
@@ -3222,24 +3353,49 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
                     else [],
                 )
         record.span.end()
-        # Reset inherited agent context if this span set it, preventing
-        # leakage to subsequent unrelated root agents in the same task.
-        # The reset may fail with ValueError when on_chain_start and
-        # on_chain_end execute in different threads (common in LangGraph
-        # thread-pool dispatch) because ContextVar tokens are bound to
-        # the context that created them.  In that case we silently skip
-        # the reset — the next _inherited_agent_context.set() inside
-        # _start_span will overwrite anyway.
-        ctx_token = record.stash.get("_inherited_ctx_token")
-        if ctx_token is not None:
-            try:
-                _inherited_agent_context.reset(ctx_token)
-            except ValueError:
+        # Unwind ended inherited agent context entries in strict LIFO order.
+        # AsyncCallbackManagerForChainRun.on_chain_end/error is @shielded and
+        # executes in a copied task Context (and callbacks may also finish in
+        # a worker thread).  On Python 3.12+ we unwind directly inside the
+        # originating task's Context when finishing elsewhere; on Python 3.11
+        # the entry stays marked ended on the ContextVar itself so any tracer
+        # in the same Context unwinds it later without leaking to copied tasks.
+        ctx_entry = record.stash.get("_inherited_ctx_entry")
+        if ctx_entry is not None:
+            ctx_entry.ended = True
+            origin_task = ctx_entry.origin_task
+            current_task = _current_asyncio_task()
+            get_ctx = getattr(origin_task, "get_context", None)
+            unwound = False
+            if (
+                origin_task is not None
+                and current_task is not None
+                and origin_task is not current_task
+                and origin_task.get_loop() is current_task.get_loop()
+                and callable(get_ctx)
+            ):
+                try:
+                    unwound = bool(
+                        get_ctx().run(
+                            _unwind_ended_inherited_context,
+                            target=ctx_entry,
+                            mark_reset_in_origin=True,
+                        )
+                    )
+                except (ValueError, RuntimeError):
+                    pass
+            else:
+                unwound = _unwind_ended_inherited_context(
+                    target=ctx_entry, mark_reset_in_origin=True
+                )
+            if not unwound:
+                ctx_entry.deferred_reset = True
                 LOGGER.debug(
-                    "Skipping ContextVar reset for inherited agent "
+                    "Deferred ContextVar reset for inherited agent "
                     "context in different execution context: %s",
                     run_id,
                 )
+            ctx_entry.origin_task = None
         with self._lock:
             self._run_parent_override.pop(str(run_id), None)
 
