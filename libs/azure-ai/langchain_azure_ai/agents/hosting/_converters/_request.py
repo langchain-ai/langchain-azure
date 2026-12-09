@@ -55,6 +55,21 @@ _FILE_MIME_TYPES = {
     "application/xml",
     "application/x-sh",
     "application/typescript",
+    "text/csv",
+    "text/css",
+    "text/html",
+    "text/javascript",
+    "text/markdown",
+    "text/plain",
+    "text/rtf",
+    "text/tsv",
+    "text/x-c",
+    "text/x-c++",
+    "text/x-java",
+    "text/x-python",
+    "text/x-ruby",
+    "text/x-tex",
+    "text/xml",
 }
 
 
@@ -76,7 +91,9 @@ def _infer_file_data_mime(part: dict[str, Any]) -> str | None:
         return None
     filename = part.get("filename")
     mime = get_mime_from_path(filename) if isinstance(filename, str) else ""
-    if not (mime.startswith("text/") or mime in _FILE_MIME_TYPES):
+    if mime == "text/tab-separated-values":
+        mime = "text/tsv"
+    if mime not in _FILE_MIME_TYPES:
         raise InvalidFileMimeError(
             "Cannot infer a supported MIME type for input_file with "
             "application/octet-stream; provide a filename with a supported "

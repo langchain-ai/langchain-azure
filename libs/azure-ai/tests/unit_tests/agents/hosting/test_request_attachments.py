@@ -120,6 +120,7 @@ def test_attachment_only_input_matches_protocol(attachment: dict[str, Any]) -> N
         ("report.pdf", "application/pdf"),
         ("notes.txt", "text/plain"),
         ("table.csv", "text/csv"),
+        ("table.tsv", "text/tsv"),
         (
             "report.docx",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -129,9 +130,7 @@ def test_attachment_only_input_matches_protocol(attachment: dict[str, Any]) -> N
 def test_octet_stream_file_uses_filename_mime(filename: str, mime: str) -> None:
     attachment = {
         "type": "input_file",
-        "file_data": (
-            "data:application/octet-stream;base64,aGVsbG8="
-        ),
+        "file_data": ("data:application/octet-stream;base64,aGVsbG8="),
         "filename": filename,
     }
     original = deepcopy(attachment)
@@ -170,7 +169,9 @@ def test_http_octet_stream_file_reaches_graph_with_inferred_mime(
                         "content": [
                             {
                                 "type": "input_file",
-                                "file_data": "data:application/octet-stream;base64,aGVsbG8=",
+                                "file_data": (
+                                    "data:application/octet-stream;base64,aGVsbG8="
+                                ),
                                 "filename": "report.pdf",
                             }
                         ],
@@ -190,7 +191,9 @@ def test_http_octet_stream_file_reaches_graph_with_inferred_mime(
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("filename", [None, "file.unknownextension", "image.png"])
+@pytest.mark.parametrize(
+    "filename", [None, "file.unknownextension", "image.png", "calendar.ics"]
+)
 def test_http_rejects_unresolvable_octet_stream(
     streaming: bool, filename: str | None
 ) -> None:
