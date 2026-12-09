@@ -30,6 +30,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route, request_response
 
 from .._checkpoint._checkpoint_reuse import _CheckpointReadContext
+from .._converters._request import InvalidFileMimeError, validate_input_file_mimes
 from .._storage import state_store_client_scope
 from .checkpoint_ref import CheckpointRef
 from .hosting_runnable_config import HostingRunnableConfig
@@ -234,6 +235,12 @@ def _validate_branch_state(state: StateSnapshot, config: RunnableConfig) -> None
 async def _validate_request(
     server: ResponsesHostServer, request: CreateResponse, context: ResponseContext
 ) -> None:
+    try:
+        validate_input_file_mimes(await context.get_input_items())
+    except InvalidFileMimeError as exc:
+        raise _RequestValidationError(
+            str(exc), "input", status_code=400, code="invalid_value"
+        ) from exc
     parent_id = request.get("previous_response_id")
     if not isinstance(parent_id, str) or not parent_id:
         return

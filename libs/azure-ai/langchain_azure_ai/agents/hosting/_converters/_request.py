@@ -26,6 +26,8 @@ from langchain_core.messages import (
 )
 from langchain_core.messages.tool import ToolCall
 
+from langchain_azure_ai.utils.utils import get_mime_from_path
+
 from ._hitl import hitl_call_ids
 
 logger = logging.getLogger(__name__)
@@ -38,6 +40,65 @@ _ROLE_TO_MESSAGE_CLS: dict[
     "developer": SystemMessage,
     "assistant": AIMessage,
 }
+
+_FILE_MIME_TYPES = {
+    "application/json",
+    "application/msword",
+    "application/pdf",
+    "application/rtf",
+    "application/vnd.ms-excel",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/xml",
+    "application/x-sh",
+    "application/typescript",
+}
+
+
+class InvalidFileMimeError(ValueError):
+    """An input file's generic MIME type cannot be resolved."""
+
+
+def _infer_file_data_mime(part: dict[str, Any]) -> str | None:
+    data = part.get("file_data")
+    if not isinstance(data, str):
+        return None
+    prefix = "data:application/octet-stream"
+    if data[: len(prefix)].lower() != prefix or data[
+        len(prefix) : len(prefix) + 1
+    ] not in {
+        ";",
+        ",",
+    }:
+        return None
+    filename = part.get("filename")
+    mime = get_mime_from_path(filename) if isinstance(filename, str) else ""
+    if not (mime.startswith("text/") or mime in _FILE_MIME_TYPES):
+        raise InvalidFileMimeError(
+            "Cannot infer a supported MIME type for input_file with "
+            "application/octet-stream; provide a filename with a supported "
+            "extension or a data URL with a supported MIME type."
+        )
+    return mime
+
+
+def validate_input_file_mimes(items: Sequence[Any]) -> None:
+    """Validate generic data URLs in request items before graph execution."""
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        content = (
+            item.get("output")
+            if _is_function_call_output(item)
+            else item.get("content")
+        )
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "input_file":
+                    _infer_file_data_mime(part)
 
 
 def _is_function_call(item: Any) -> TypeGuard[ItemFunctionToolCall]:
@@ -181,6 +242,12 @@ def _content_to_message_content(content: Any) -> str | list[str | dict[str, Any]
         for part in rich_parts:
             if isinstance(part, dict) and part.get("type") == "input_image":
                 part.setdefault("detail", "auto")
+            elif isinstance(part, dict) and part.get("type") == "input_file":
+                if (mime := _infer_file_data_mime(part)) is not None:
+                    part["file_data"] = (
+                        f"data:{mime}"
+                        + part["file_data"][len("data:application/octet-stream") :]
+                    )
         return rich_parts
     if isinstance(content, str):
         return content
