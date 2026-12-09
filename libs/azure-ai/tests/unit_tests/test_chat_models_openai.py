@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import openai
 import pytest
-from azure.core.credentials import AccessToken, TokenCredential
+from azure.core.credentials import AccessToken, AzureKeyCredential, TokenCredential
 from langchain_core.messages import ChatMessage, HumanMessage, SystemMessage
 
 from langchain_azure_ai.chat_models.openai import AzureAIOpenAIApiChatModel
@@ -324,3 +324,81 @@ class TestPrebuiltClientOptions:
         for client in (m.root_client, m.root_async_client):
             assert client._custom_query["api-version"] == "2025-01-01"
             assert client._custom_query["foo"] == "bar"
+
+
+class TestUseResponsesApiDefault:
+    """use_responses_api should default to True across all auth/client paths."""
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"endpoint": _SERVICE_ENDPOINT, "credential": "fake-key"},
+            {
+                "endpoint": _SERVICE_ENDPOINT,
+                "credential": AzureKeyCredential("fake-key"),
+            },
+            {
+                "endpoint": _SERVICE_ENDPOINT,
+                "credential": "fake-key",
+                "api_version": "2025-01-01",
+            },
+            {
+                "endpoint": _SERVICE_ENDPOINT,
+                "credential": _FakeTokenCredential(),
+            },
+            {
+                "project_endpoint": _PROJECT_ENDPOINT,
+                "credential": _FakeTokenCredential(),
+            },
+            {
+                "openai_api_base": _SERVICE_ENDPOINT,
+                "api_key": "fake-key",
+            },
+        ],
+        ids=[
+            "endpoint_str_key",
+            "endpoint_azure_key_credential",
+            "endpoint_key_api_version",
+            "endpoint_token_credential",
+            "project_endpoint_token_credential",
+            "direct_openai_kwargs",
+        ],
+    )
+    def test_defaults_to_true_for_all_paths(self, kwargs: dict) -> None:
+        with patch("langchain_azure_ai._resources.AIProjectClient") as mock_project:
+            mock_project.return_value.get_openai_client.return_value = openai.OpenAI(
+                api_key="unused", base_url=_SERVICE_ENDPOINT
+            )
+            m = AzureAIOpenAIApiChatModel(model="gpt-4o", **kwargs)
+
+        assert m.use_responses_api is True
+        payload = m._get_request_payload([HumanMessage(content="hi")])
+        assert "input" in payload
+        assert "messages" not in payload
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"endpoint": _SERVICE_ENDPOINT, "credential": "fake-key"},
+            {"endpoint": _SERVICE_ENDPOINT, "credential": _FakeTokenCredential()},
+        ],
+        ids=["endpoint_str_key", "endpoint_token_credential"],
+    )
+    def test_explicit_false_disables_responses_api(self, kwargs: dict) -> None:
+        m = AzureAIOpenAIApiChatModel(model="gpt-4o", use_responses_api=False, **kwargs)
+        assert m.use_responses_api is False
+        payload = m._get_request_payload([HumanMessage(content="hi")])
+        assert "messages" in payload
+        assert "input" not in payload
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"endpoint": _SERVICE_ENDPOINT, "credential": "fake-key"},
+            {"endpoint": _SERVICE_ENDPOINT, "credential": _FakeTokenCredential()},
+        ],
+        ids=["endpoint_str_key", "endpoint_token_credential"],
+    )
+    def test_explicit_none_is_preserved(self, kwargs: dict) -> None:
+        m = AzureAIOpenAIApiChatModel(model="gpt-4o", use_responses_api=None, **kwargs)
+        assert m.use_responses_api is None

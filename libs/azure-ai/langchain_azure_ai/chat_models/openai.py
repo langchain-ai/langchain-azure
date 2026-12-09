@@ -157,6 +157,14 @@ class AzureAIOpenAIApiChatModel(ChatOpenAI):
     clients directly (i.e. when ``endpoint`` is provided together with a
     ``credential``)."""
 
+    use_responses_api: Optional[bool] = Field(default=True)
+    """Whether to use the Responses API instead of the Chat Completions API.
+
+    Defaults to ``True``. Set to ``False`` to use the Chat Completions API
+    (for example, with models that do not support the Responses API), or
+    ``None`` to defer to :class:`~langchain_openai.ChatOpenAI` auto-detection.
+    """
+
     @model_validator(mode="before")
     @classmethod
     def _configure_clients(cls, values: Any) -> Any:
@@ -189,7 +197,6 @@ class AzureAIOpenAIApiChatModel(ChatOpenAI):
             values["async_client"] = async_openai.chat.completions
             values["root_client"] = sync_openai
             values["root_async_client"] = async_openai
-            values["use_responses_api"] = values.get("use_responses_api", True)
 
         return values
 
