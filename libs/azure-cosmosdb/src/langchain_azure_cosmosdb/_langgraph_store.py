@@ -726,14 +726,6 @@ class CosmosDBStore(BaseStore, BaseCosmosDBStore[CosmosClient]):
                     op, existing_created_at=existing_created_at
                 )
 
-                # Add TTL from config if not specified in op
-                if op.ttl is None and self.ttl_config:
-                    default_ttl = self.ttl_config.get("default_ttl")
-                    if default_ttl is not None:
-                        ttl_seconds = int(float(default_ttl) * 60)
-                        doc["ttl"] = ttl_seconds
-                        doc["ttl_minutes"] = float(default_ttl)
-
                 # Add embedding if available
                 embedding = embeddings_map.get((op.namespace, op.key))
                 if embedding is not None:
