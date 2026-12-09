@@ -204,7 +204,7 @@ def _attachment_to_content_block(part: Any) -> Any:
     if part.get("type") == "input_image":
         if not part.get("image_url"):
             # LangChain's OpenAI adapter cannot serialize standard image file IDs.
-            part.setdefault("detail", "auto")
+            part["detail"] = part.get("detail") or "auto"
             return part
         return {
             "type": "image_url",
@@ -222,14 +222,23 @@ def _attachment_to_content_block(part: Any) -> Any:
         elif part.get("file_url"):
             block["url"] = part["file_url"]
         elif file_data := part.get("file_data"):
-            if file_data.startswith("data:") and ";base64," in file_data:
+            if (
+                isinstance(file_data, str)
+                and file_data.startswith("data:")
+                and ";base64," in file_data
+            ):
                 header, data = file_data.split(";base64,", 1)
-                block.update(mime_type=header[5:], base64=data)
+                mime_type = header[5:].split(";", 1)[0].strip()
             else:
-                mime_type = mimetypes.guess_type(part.get("filename") or "")[0]
-                block.update(
-                    mime_type=mime_type or "application/octet-stream", base64=file_data
-                )
+                mime_type = ""
+                data = file_data
+            filename_str = filename if isinstance(filename, str) else ""
+            resolved_mime = (
+                mime_type
+                or mimetypes.guess_type(filename_str)[0]
+                or "application/octet-stream"
+            )
+            block.update(mime_type=resolved_mime, base64=data)
         else:
             return part
         return block

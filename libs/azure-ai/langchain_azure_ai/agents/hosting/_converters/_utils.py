@@ -97,21 +97,48 @@ def _tool_attachment(part: Any) -> dict[str, Any] | None:
     kind = part.get("type")
     if kind in {"input_image", "input_file"}:
         if kind == "input_image":
-            part.setdefault("detail", "auto")
+            part["detail"] = part.get("detail") or "auto"
         return part
-    if kind == "image_url" and isinstance(part.get("image_url"), dict):
-        image = part["image_url"]
-        if image.get("url"):
+    if kind == "image_url":
+        image = part.get("image_url")
+        if isinstance(image, str) and image:
+            return {
+                "type": "input_image",
+                "image_url": image,
+                "detail": part.get("detail") or "auto",
+            }
+        if isinstance(image, dict) and image.get("url"):
             return {
                 "type": "input_image",
                 "image_url": image["url"],
                 "detail": image.get("detail") or "auto",
             }
+        return None
+    if kind == "file" and isinstance(part.get("file"), dict):
+        file_part = part["file"]
+        result: dict[str, Any] = {"type": "input_file"}
+        if file_id := file_part.get("file_id"):
+            result["file_id"] = file_id
+        elif file_url := file_part.get("file_url") or file_part.get("url"):
+            result["file_url"] = file_url
+        elif file_data := file_part.get("file_data"):
+            result["file_data"] = file_data
+        else:
+            return None
+        if filename := file_part.get("filename"):
+            result["filename"] = filename
+        return result
     if kind not in {"image", "file"}:
         return None
-    extras = part.get("extras") or {}
-    result: dict[str, Any] = {"type": f"input_{kind}"}
-    if file_id := part.get("file_id"):
+    raw_extras = part.get("extras")
+    extras = raw_extras if isinstance(raw_extras, dict) else {}
+    raw_metadata = part.get("metadata")
+    metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
+    result = {"type": f"input_{kind}"}
+    file_id = part.get("file_id") or (
+        part.get("id") if part.get("source_type") == "id" else None
+    )
+    if file_id:
         result["file_id"] = file_id
     elif url := part.get("url"):
         result["image_url" if kind == "image" else "file_url"] = url
@@ -122,8 +149,10 @@ def _tool_attachment(part: Any) -> dict[str, Any] | None:
     else:
         return None
     if kind == "image":
-        result["detail"] = extras.get("detail", "auto")
-    elif filename := part.get("filename") or extras.get("filename"):
+        result["detail"] = extras.get("detail") or metadata.get("detail") or "auto"
+    elif filename := (
+        part.get("filename") or extras.get("filename") or metadata.get("filename")
+    ):
         result["filename"] = filename
     return result
 

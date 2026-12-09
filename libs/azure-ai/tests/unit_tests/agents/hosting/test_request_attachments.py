@@ -133,6 +133,55 @@ def test_attachments_reach_anthropic(
     assert model._get_request_payload(messages)["messages"][0]["content"] == [expected]
 
 
+@pytest.mark.parametrize(
+    "attachment,expected_mime",
+    [
+        (
+            {
+                "type": "input_file",
+                "file_data": "data:text/plain;charset=utf-8;base64,aGVsbG8=",
+                "filename": "notes.txt",
+            },
+            "text/plain",
+        ),
+        (
+            {
+                "type": "input_file",
+                "file_data": "data:;base64,aGVsbG8=",
+                "filename": "report.pdf",
+            },
+            "application/pdf",
+        ),
+        (
+            {"type": "input_file", "file_data": "data:;base64,aGVsbG8="},
+            "application/octet-stream",
+        ),
+    ],
+)
+def test_file_data_url_mime_normalization(
+    attachment: dict[str, Any], expected_mime: str
+) -> None:
+    messages = items_to_messages(
+        [{"type": "message", "role": "user", "content": [attachment]}]
+    )
+    assert isinstance(messages[0].content, list)
+    block = messages[0].content[0]
+    assert isinstance(block, dict)
+    assert block["mime_type"] == expected_mime
+    assert block["base64"] == "aGVsbG8="
+
+
+@pytest.mark.parametrize("detail", [None, ""])
+def test_preserved_input_image_normalizes_empty_detail(detail: Any) -> None:
+    item = {"type": "input_image", "file_id": "file-image", "detail": detail}
+    messages = items_to_messages(
+        [{"type": "message", "role": "user", "content": [item]}]
+    )
+    assert messages[0].content == [
+        {"type": "input_image", "file_id": "file-image", "detail": "auto"}
+    ]
+
+
 def expected_attachment(attachment: dict[str, Any]) -> dict[str, Any]:
     result = deepcopy(attachment)
     if result["type"] == "input_image":

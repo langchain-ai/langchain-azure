@@ -64,6 +64,24 @@ def test_replayed_tool_attachments_round_trip(block: dict[str, Any]) -> None:
     assert content == original
 
 
+def test_replayed_empty_mime_data_url_round_trips() -> None:
+    attachment = {
+        "type": "input_file",
+        "file_data": "data:;base64,aGVsbG8=",
+        "filename": "report.pdf",
+    }
+    message = items_to_messages(
+        [{"type": "function_call_output", "call_id": "call-1", "output": [attachment]}]
+    )[0]
+    assert tool_output(message.content) == [
+        {
+            "type": "input_file",
+            "file_data": "data:application/pdf;base64,aGVsbG8=",
+            "filename": "report.pdf",
+        }
+    ]
+
+
 @pytest.mark.parametrize(
     "block,expected",
     [
@@ -92,6 +110,91 @@ def test_replayed_tool_attachments_round_trip(block: dict[str, Any]) -> None:
                 "filename": "report.pdf",
             },
         ),
+        (
+            {
+                "type": "image",
+                "base64": "aGVsbG8=",
+                "mime_type": "image/png",
+                "extras": {"detail": None},
+            },
+            {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,aGVsbG8=",
+                "detail": "auto",
+            },
+        ),
+        (
+            {
+                "type": "image",
+                "base64": "aGVsbG8=",
+                "mime_type": "image/png",
+                "extras": "not-a-dict",
+            },
+            {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,aGVsbG8=",
+                "detail": "auto",
+            },
+        ),
+        (
+            {"type": "input_image", "file_id": "file-image", "detail": None},
+            {"type": "input_image", "file_id": "file-image", "detail": "auto"},
+        ),
+        (
+            {"type": "input_image", "file_id": "file-image", "detail": ""},
+            {"type": "input_image", "file_id": "file-image", "detail": "auto"},
+        ),
+        (
+            {"type": "image_url", "image_url": "https://example.com/chart.png"},
+            {
+                "type": "input_image",
+                "image_url": "https://example.com/chart.png",
+                "detail": "auto",
+            },
+        ),
+        (
+            {
+                "type": "file",
+                "file": {
+                    "file_data": "data:application/pdf;base64,aGVsbG8=",
+                    "filename": "report.pdf",
+                },
+            },
+            {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,aGVsbG8=",
+                "filename": "report.pdf",
+            },
+        ),
+        (
+            {"type": "file", "file": {"file_id": "file-report"}},
+            {"type": "input_file", "file_id": "file-report"},
+        ),
+        (
+            {"type": "image", "source_type": "id", "id": "file-image"},
+            {"type": "input_image", "file_id": "file-image", "detail": "auto"},
+        ),
+        (
+            {
+                "type": "file",
+                "source_type": "id",
+                "id": "file-report",
+                "metadata": {"filename": "report.pdf"},
+            },
+            {
+                "type": "input_file",
+                "file_id": "file-report",
+                "filename": "report.pdf",
+            },
+        ),
+        (
+            {
+                "type": "file",
+                "id": "lc_block_1",
+                "url": "https://example.com/report.pdf",
+            },
+            {"type": "input_file", "file_url": "https://example.com/report.pdf"},
+        ),
     ],
 )
 def test_standard_tool_attachments_reach_client(
@@ -99,7 +202,18 @@ def test_standard_tool_attachments_reach_client(
 ) -> None:
     content = [{"type": "text", "text": "before"}, block]
     original = deepcopy(content)
-    assert tool_output(content) == [{"type": "input_text", "text": "before"}, expected]
+    output = tool_output(content)
+    assert output == [{"type": "input_text", "text": "before"}, expected]
+    TypeAdapter(ResponseOutputItem).validate_python(
+        {
+            "id": "fco_1",
+            "type": "function_call_output",
+            "call_id": "call-1",
+            "status": "completed",
+            "output": output,
+        },
+        strict=True,
+    )
     assert content == original
 
 
