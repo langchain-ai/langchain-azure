@@ -502,6 +502,9 @@ class ResponsesHostServer:
         self._steerable_conversations = bool(
             options is not None and options.steerable_conversations
         )
+        self._resilient_background = bool(
+            options is not None and options.resilient_background
+        )
         self._hosting_features = HostingFeature.RESPONSES
         if options is not None and options.resilient_background:
             from langchain_azure_ai._api.base import warn_experimental
@@ -901,6 +904,16 @@ class ResponsesHostServer:
             and not (get_conversation_id(request) or context.conversation_id)
         )
 
+    def _is_one_shot(self, request: CreateResponse, context: ResponseContext) -> bool:
+        """Return whether no later turn or recovery reads this chain's checkpoint."""
+        return not (
+            self._steerable_conversations
+            or self._resilient_background
+            or request.get("previous_response_id")
+            or get_conversation_id(request)
+            or context.conversation_id
+        )
+
     def _parent_checkpoint_ref(
         self, request: CreateResponse, context: ResponseContext
     ) -> CheckpointRef | None:
@@ -1139,6 +1152,7 @@ class ResponsesHostServer:
         updates_conversation_chain = not (
             self._is_response_branch(request, context)
             or self._uses_parent_checkpoint(request, context)
+            or self._is_one_shot(request, context)
         )
         yield stream.emit_created()
 
