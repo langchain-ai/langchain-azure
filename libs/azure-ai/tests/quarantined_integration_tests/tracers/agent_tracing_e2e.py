@@ -26,8 +26,13 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.types import Command
+from opentelemetry.instrumentation.utils import suppress_instrumentation
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import ConfigDict, SecretStr
 
+import langchain_azure_ai.callbacks.tracers.inference_tracing as tracing
 from langchain_azure_ai.callbacks.tracers.inference_tracing import (
     Attrs,
     AzureAIOpenTelemetryTracer,
@@ -299,8 +304,16 @@ def test_static_retriever_records_results() -> None:
 
 
 @pytest.mark.block_network()
-def test_goto_command_keeps_nodes_under_the_graph() -> None:
-    tracer = RecordingTracer(auto_configure_azure_monitor=False, name="goto-parent")
+def test_goto_command_keeps_nodes_under_the_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(tracing.otel_trace, "get_tracer", provider.get_tracer)
+    tracer = AzureAIOpenTelemetryTracer(
+        auto_configure_azure_monitor=False, name="goto-parent"
+    )
 
     def agent_a(state: MessagesState) -> Command:
         return Command(
@@ -319,18 +332,27 @@ def test_goto_command_keeps_nodes_under_the_graph() -> None:
     app = workflow.compile(name="goto-parent").with_config({"callbacks": [tracer]})
 
     config = cast(RunnableConfig, {"configurable": {"thread_id": "goto-thread"}})
-    result = app.invoke(_messages_state(HumanMessage(content="hi")), config=config)  # type: ignore[arg-type]
+    try:
+        with suppress_instrumentation():
+            result = app.invoke(
+                _messages_state(HumanMessage(content="hi")), config=config
+            )  # type: ignore[arg-type]
+    finally:
+        provider.shutdown()
     assert result["messages"][-1].content
 
-    agent_spans = {
-        span.attributes.get(Attrs.AGENT_NAME): span
-        for span in tracer.completed_spans
-        if span.operation == "invoke_agent"
-    }
-    graph_run_id = agent_spans["goto-parent"].run_id
-    assert agent_spans["agent_a"].parent_run_id == graph_run_id
-    assert agent_spans["agent_b"].parent_run_id == graph_run_id
-    assert agent_spans["agent_a"].attributes["metadata.langgraph.goto"] == "agent_b"
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    graph_span = spans["invoke_agent goto-parent"]
+    assert graph_span.context is not None
+    for name in ("invoke_agent agent_a", "invoke_agent agent_b"):
+        span = spans[name]
+        assert span.context is not None
+        assert span.context.trace_id == graph_span.context.trace_id
+        assert span.parent is not None
+        assert span.parent.span_id == graph_span.context.span_id
+    assert (spans["invoke_agent agent_a"].attributes or {})[
+        "metadata.langgraph.goto"
+    ] == "agent_b"
 
 
 @pytest.mark.asyncio

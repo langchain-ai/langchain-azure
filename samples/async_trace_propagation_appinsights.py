@@ -19,10 +19,10 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from typing import Any, Dict, TypedDict
+from typing import Any, Annotated, Dict, Sequence, TypedDict
+from uuid import uuid4
 
 import dotenv
-from opentelemetry import propagate, trace as otel_trace
 
 dotenv.load_dotenv(os.environ.get("ENV_FILE", ".env"))
 
@@ -32,6 +32,8 @@ from langchain_openai import AzureChatOpenAI
 from langgraph.graph import END, START, StateGraph, MessagesState
 from langgraph.prebuilt import ToolNode
 from langgraph.types import Command
+from opentelemetry import propagate
+from opentelemetry import trace as otel_trace
 
 from langchain_azure_ai.callbacks.tracers.inference_tracing import (
     AzureAIOpenTelemetryTracer,
@@ -199,10 +201,7 @@ async def test_1_async_dispatch_with_tools(
     with otel_tracer.start_as_current_span("invoke_agent planner-with-tools"):
         headers: Dict[str, str] = {}
         propagate.inject(headers)
-        config = {
-            "callbacks": [tracer],
-            "metadata": {"thread_id": "test1-tools", **headers},
-        }
+        config = {"callbacks": [tracer], "metadata": headers}
         t1 = asyncio.create_task(
             worker_simple.ainvoke(
                 {"messages": [HumanMessage(content="Say hello")]}, config=config
@@ -246,7 +245,7 @@ async def test_2_goto_routing(tracer: AzureAIOpenTelemetryTracer) -> None:
         config=config,
     )
     print(f"  General route: {r2['messages'][-1].content[:60]}")
-    print("  ✓ Expect: 2 traces, with the route recorded on the router span\n")
+    print("  ✓ Expect: 2 traces, each with router + specialist under graph + goto attr\n")
 
 
 async def test_3_traceparent_propagation(
@@ -256,23 +255,44 @@ async def test_3_traceparent_propagation(
     print("=== Test 3: Explicit traceparent header propagation ===")
 
     worker = _make_simple_agent("traceparent-worker", "Reply in 1 sentence.")
-    otel_tracer = otel_trace.get_tracer(__name__)
+    config = {"callbacks": [tracer]}
 
-    with otel_tracer.start_as_current_span("invoke_agent remote-orchestrator"):
-        headers: Dict[str, str] = {}
-        propagate.inject(headers)
-        print(f"  Traceparent: {headers.get('traceparent', '')[:50]}...")
+    # Start a "remote" parent span manually.
+    remote_parent_run = uuid4()
+    tracer.on_chain_start(
+        {},
+        {"messages": [{"role": "user", "content": "remote dispatch"}]},
+        run_id=remote_parent_run,
+        metadata={
+            "thread_id": "traceparent-test",
+            "otel_agent_span": True,
+            "agent_name": "remote-orchestrator",
+        },
+    )
+
+    # Extract the traceparent from the span we just created.
+    parent_record = tracer._spans.get(str(remote_parent_run))
+    if parent_record:
+        span_ctx = parent_record.span.get_span_context()
+        traceparent = (
+            f"00-{format(span_ctx.trace_id, '032x')}-"
+            f"{format(span_ctx.span_id, '016x')}-01"
+        )
+        print(f"  Traceparent: {traceparent[:50]}...")
 
         # Worker receives the traceparent in metadata (simulating cross-process).
         r = await worker.ainvoke(
             {"messages": [HumanMessage(content="I was dispatched via traceparent")]},
             config={
                 "callbacks": [tracer],
-                "metadata": {"thread_id": "traceparent-test", **headers},
+                "metadata": {"traceparent": traceparent},
             },
         )
         print(f"  Worker: {r['messages'][-1].content[:60]}")
+    else:
+        print("  ⚠ Could not extract parent span context")
 
+    tracer.on_chain_end({"messages": []}, run_id=remote_parent_run)
     print("  ✓ Expect: worker parented under remote-orchestrator via traceparent\n")
 
 
@@ -298,10 +318,7 @@ async def test_4_concurrent_planners(
             await asyncio.sleep(0.1)  # Let B start
             r = await worker_a.ainvoke(
                 {"messages": [HumanMessage(content="Compute the value")]},
-                config={
-                    "callbacks": [tracer],
-                    "metadata": {"thread_id": "planner-a-concurrent", **headers},
-                },
+                config={"callbacks": [tracer], "metadata": headers},
             )
             return f"A: {r['messages'][-1].content[:40]}"
 
@@ -311,10 +328,7 @@ async def test_4_concurrent_planners(
             propagate.inject(headers)
             r = await worker_b.ainvoke(
                 {"messages": [HumanMessage(content="Hi there")]},
-                config={
-                    "callbacks": [tracer],
-                    "metadata": {"thread_id": "planner-b-concurrent", **headers},
-                },
+                config={"callbacks": [tracer], "metadata": headers},
             )
             return f"B: {r['messages'][-1].content[:40]}"
 
@@ -328,25 +342,19 @@ async def test_4_concurrent_planners(
 
 
 async def test_5_late_worker(tracer: AzureAIOpenTelemetryTracer) -> None:
-    """Worker starts after planner ends — links via W3C traceparent headers."""
+    """Worker starts after planner ends — links via W3C traceparent."""
     print("=== Test 5: Late worker (planner already ended) ===")
 
     worker = _make_simple_agent("late-worker", "Reply in 1 sentence.")
     otel_tracer = otel_trace.get_tracer(__name__)
-
     headers: Dict[str, str] = {}
     with otel_tracer.start_as_current_span("invoke_agent fast-planner"):
         propagate.inject(headers)
 
-    # Planner has ended; late worker still links via explicit W3C headers.
-    result = await asyncio.create_task(
-        worker.ainvoke(
-            {"messages": [HumanMessage(content="Am I late?")]},
-            config={
-                "callbacks": [tracer],
-                "metadata": {"thread_id": "late-thread", **headers},
-            },
-        )
+    # Worker runs after the planner span has ended, carrying its W3C header.
+    result = await worker.ainvoke(
+        {"messages": [HumanMessage(content="Am I late?")]},
+        config={"callbacks": [tracer], "metadata": headers},
     )
     print(f"  Late worker: {result['messages'][-1].content[:60]}")
     print("  ✓ Expect: worker linked under fast-planner's trace_id\n")

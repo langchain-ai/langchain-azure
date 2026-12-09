@@ -3,8 +3,8 @@
 Architecture (from the issue):
   Planner agent dispatches multiple worker agents via asyncio.create_task().
   Workers run concurrently — each has LLM calls and tool use.
-  WITHOUT the fix, each worker gets a separate trace_id (fragmentation).
-  WITH the fix, all workers share the planner's trace_id (unified trace).
+  WITHOUT W3C trace propagation, each worker gets a separate trace_id (fragmentation).
+  WITH W3C traceparent metadata propagation, all workers share the planner's trace_id (unified trace).
 
 Usage:
     cd libs/azure-ai
@@ -19,7 +19,6 @@ import time
 from typing import Any, Dict
 
 import dotenv
-from opentelemetry import propagate, trace as otel_trace
 
 # Load .env from the standard location (override with ENV_FILE env var)
 dotenv.load_dotenv(os.environ.get("ENV_FILE", ".env"))
@@ -29,6 +28,8 @@ from langchain_core.tools import tool
 from langchain_openai import AzureChatOpenAI
 from langgraph.graph import END, START, StateGraph, MessagesState
 from langgraph.prebuilt import ToolNode
+from opentelemetry import propagate
+from opentelemetry import trace as otel_trace
 
 from langchain_azure_ai.callbacks.tracers.inference_tracing import (
     AzureAIOpenTelemetryTracer,
@@ -187,16 +188,14 @@ async def planner_dispatch(tracer: AzureAIOpenTelemetryTracer) -> list[str]:
     eitl_worker = _make_interview_worker("eitl-review")
     summary_agent = _make_summary_agent("summary-llm")
 
+    # --- Planner span (application-owned OTel span) ---
     otel_tracer = otel_trace.get_tracer(__name__)
     with otel_tracer.start_as_current_span("invoke_agent recruitment-planner"):
-        headers: Dict[str, str] = {}
-        propagate.inject(headers)
-        config = {
-            "callbacks": [tracer],
-            "metadata": {"thread_id": "job-12345", **headers},
-        }
+        trace_headers: dict[str, str] = {}
+        propagate.inject(trace_headers)
+        config = {"callbacks": [tracer], "metadata": trace_headers}
 
-        # --- Fire-and-forget dispatch with explicit W3C traceparent headers ---
+        # --- Fire-and-forget dispatch (the core of issue #290) ---
         tasks = [
             asyncio.create_task(
                 worker_rose.ainvoke(
@@ -363,7 +362,6 @@ async def main() -> None:
 
     # --- Set up in-memory exporter BEFORE configure_azure_monitor ---
     from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry import trace as otel_trace
 
     exporter = MemoryExporter()
     provider = TracerProvider()

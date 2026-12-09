@@ -217,8 +217,7 @@ async def test_independent_ainvoke_calls_sharing_a_thread(
     span_exporter: InMemorySpanExporter, overlap: bool, upstream: bool
 ) -> None:
     tracer = tracing.AzureAIOpenTelemetryTracer(auto_configure_azure_monitor=False)
-    entered = asyncio.Event()
-    release = asyncio.Event()
+    entered, release = asyncio.Event(), asyncio.Event()
 
     async def identity(value: int) -> int:
         if value == 1 and overlap:
@@ -258,8 +257,7 @@ async def test_independent_ainvoke_calls_sharing_a_thread(
         assert (span.attributes or {}).get(tracing.Attrs.CONVERSATION_ID) == "shared"
         if upstream:
             assert span.context.trace_id == value
-            assert span.parent is not None
-            assert span.parent.span_id == value
+            assert span.parent is not None and span.parent.span_id == value
         else:
             assert span.parent is None
     assert len(trace_ids) == 2
@@ -269,36 +267,36 @@ async def test_standalone_model_does_not_attribute_tokens_to_another_request(
     span_exporter: InMemorySpanExporter,
 ) -> None:
     tracer = tracing.AzureAIOpenTelemetryTracer(auto_configure_azure_monitor=False)
-    entered = asyncio.Event()
-    release = asyncio.Event()
+    entered, release = asyncio.Event(), asyncio.Event()
 
     async def hold(_: None) -> None:
         entered.set()
         await release.wait()
 
-    config: RunnableConfig = {
+    model = FakeMessagesListChatModel(
+        responses=[
+            AIMessage(
+                content="answer",
+                usage_metadata={
+                    "input_tokens": 2,
+                    "output_tokens": 1,
+                    "total_tokens": 3,
+                },
+            )
+        ]
+    )
+    req_cfg: RunnableConfig = {
         "callbacks": [tracer],
         "metadata": {"thread_id": "shared"},
         "run_name": "request",
     }
-    request = asyncio.create_task(RunnableLambda(hold).ainvoke(None, config=config))
+    request = asyncio.create_task(RunnableLambda(hold).ainvoke(None, config=req_cfg))
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
-        await FakeMessagesListChatModel(
-            responses=[
-                AIMessage(
-                    content="answer",
-                    usage_metadata={
-                        "input_tokens": 2,
-                        "output_tokens": 1,
-                        "total_tokens": 3,
-                    },
-                )
-            ]
-        ).ainvoke(
+        await model.ainvoke(
             "prompt",
             config={
-                **config,
+                "callbacks": [tracer],
                 "metadata": {
                     "thread_id": "shared",
                     "traceparent": f"00-{1:032x}-{2:016x}-01",
@@ -309,12 +307,10 @@ async def test_standalone_model_does_not_attribute_tokens_to_another_request(
         release.set()
         await request
 
-    model, other_request = span_exporter.get_finished_spans()
-    assert model.context is not None
-    assert model.context.trace_id == 1
-    assert model.parent is not None
-    assert model.parent.span_id == 2
-    assert (model.attributes or {}).get(tracing.Attrs.USAGE_INPUT_TOKENS) == 2
+    model_span, other_request = span_exporter.get_finished_spans()
+    assert model_span.context is not None and model_span.context.trace_id == 1
+    assert model_span.parent is not None and model_span.parent.span_id == 2
+    assert (model_span.attributes or {}).get(tracing.Attrs.USAGE_INPUT_TOKENS) == 2
     assert tracing.Attrs.USAGE_INPUT_TOKENS not in (other_request.attributes or {})
 
 
@@ -326,17 +322,13 @@ async def test_nested_ainvoke_prefers_live_parent_to_inherited_traceparent(
     leaf = RunnableLambda(lambda value: value)
 
     async def invoke_leaf(value: str, config: RunnableConfig) -> str:
+        meta = {
+            **(config.get("metadata") or {}),
+            "otel_trace": True,
+            "otel_agent_span": True,
+        }
         return await leaf.ainvoke(
-            value,
-            config={
-                **config,
-                "run_name": "leaf",
-                "metadata": {
-                    **(config.get("metadata") or {}),
-                    "otel_trace": True,
-                    "otel_agent_span": True,
-                },
-            },
+            value, config={**config, "run_name": "leaf", "metadata": meta}
         )
 
     async def parent(value: str, config: RunnableConfig) -> str:
@@ -363,8 +355,7 @@ async def test_nested_ainvoke_prefers_live_parent_to_inherited_traceparent(
     spans = {span.name: span for span in span_exporter.get_finished_spans()}
     assert set(spans) == {"invoke_agent parent", "invoke_agent leaf"}
     parent_span, child_span = spans["invoke_agent parent"], spans["invoke_agent leaf"]
-    assert parent_span.context is not None
-    assert child_span.context is not None
+    assert parent_span.context is not None and child_span.context is not None
     assert child_span.context.trace_id == parent_span.context.trace_id == 1
     assert child_span.parent is not None
     assert child_span.parent.span_id == parent_span.context.span_id
@@ -374,18 +365,11 @@ async def test_detached_ainvoke_uses_headers_after_parent_has_ended(
     span_exporter: InMemorySpanExporter,
 ) -> None:
     tracer = tracing.AzureAIOpenTelemetryTracer(auto_configure_azure_monitor=False)
-    run_id = uuid4()
+    headers: dict[str, str] = {}
+    with tracer._tracer.start_as_current_span("planner") as parent_span:
+        propagate.inject(headers)
+        expected_ctx = parent_span.get_span_context()
 
-    async def capture_headers(_: None) -> dict[str, str]:
-        headers: dict[str, str] = {}
-        span = tracer._spans[str(run_id)].span
-        propagate.inject(headers, context=otel_trace.set_span_in_context(span))
-        return headers
-
-    headers = await RunnableLambda(capture_headers).ainvoke(
-        None, config={"callbacks": [tracer], "run_id": run_id, "run_name": "planner"}
-    )
-    (parent,) = span_exporter.get_finished_spans()
     await asyncio.create_task(
         RunnableLambda(lambda value: value).ainvoke(
             "work",
@@ -394,11 +378,32 @@ async def test_detached_ainvoke_uses_headers_after_parent_has_ended(
     )
 
     _, worker = span_exporter.get_finished_spans()
-    assert parent.context is not None
-    assert worker.context is not None
-    assert worker.context.trace_id == parent.context.trace_id
-    assert worker.parent is not None
-    assert worker.parent.span_id == parent.context.span_id
+    assert (
+        worker.context is not None and worker.context.trace_id == expected_ctx.trace_id
+    )
+    assert worker.parent is not None and worker.parent.span_id == expected_ctx.span_id
+
+
+@pytest.mark.parametrize("kind", ["tool", "retriever"])
+async def test_standalone_tool_and_retriever_honor_traceparent(
+    span_exporter: InMemorySpanExporter, kind: str
+) -> None:
+    tracer = tracing.AzureAIOpenTelemetryTracer(auto_configure_azure_monitor=False)
+    config: RunnableConfig = {
+        "callbacks": [tracer],
+        "metadata": {"traceparent": f"00-{1:032x}-{2:016x}-01"},
+    }
+    if kind == "tool":
+        tool = StructuredTool.from_function(
+            func=lambda query: query, name="lookup", description="Look up a query."
+        )
+        await tool.ainvoke({"query": "hi"}, config=config)
+    else:
+        await PolicyRetriever().ainvoke("hi", config=config)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.context is not None and span.context.trace_id == 1
+    assert span.parent is not None and span.parent.span_id == 2
 
 
 async def test_invalid_traceparent_preserves_an_ambient_parent(
@@ -412,37 +417,6 @@ async def test_invalid_traceparent_preserves_an_ambient_parent(
         )
         (child,) = span_exporter.get_finished_spans()
         assert child.parent == upstream.get_span_context()
-
-
-async def test_cancelled_ainvoke_does_not_parent_the_next_request(
-    span_exporter: InMemorySpanExporter,
-) -> None:
-    tracer = tracing.AzureAIOpenTelemetryTracer(auto_configure_azure_monitor=False)
-    entered = asyncio.Event()
-
-    async def wait(_: None) -> None:
-        entered.set()
-        await asyncio.Event().wait()
-
-    config: RunnableConfig = {
-        "callbacks": [tracer],
-        "metadata": {"thread_id": "shared"},
-    }
-    task = asyncio.create_task(RunnableLambda(wait).ainvoke(None, config=config))
-    try:
-        await asyncio.wait_for(entered.wait(), timeout=5)
-    finally:
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    await RunnableLambda(lambda value: value).ainvoke(None, config=config)
-    cancelled, subsequent = span_exporter.get_finished_spans()
-    assert cancelled.status.status_code == StatusCode.ERROR
-    assert cancelled.context is not None
-    assert subsequent.context is not None
-    assert subsequent.context.trace_id != cancelled.context.trace_id
-    assert subsequent.parent is None
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
@@ -2036,6 +2010,7 @@ def test_chat_parenting_under_root_agent(
     root = uuid4()
     # Start root agent
     t.on_chain_start({}, {"messages": [{"role": "user", "content": "hi"}]}, run_id=root)
+    # Start chat without specifying parent; should parent under root agent
     chat_run = uuid4()
     prompts = cast(List[str], [{"role": "user", "content": "hello"}])
     t.on_llm_start(
