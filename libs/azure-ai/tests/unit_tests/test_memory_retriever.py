@@ -251,3 +251,73 @@ class TestRetrieverSearch:
 
         # Should return empty list rather than crashing
         assert docs == []
+
+
+class TestFoundryItems:
+    """Test the message items sent to Foundry Memory search."""
+
+    def test_search_items_are_typed_messages(self) -> None:
+        """Every search item, including the query, should have type "message"."""
+        mock_client = Mock()
+        mock_client.beta.memory_stores.begin_update_memories = Mock(return_value=Mock())
+        mock_result = Mock()
+        mock_result.memories = []
+        mock_result.search_id = "search_abc"
+        mock_client.beta.memory_stores.search_memories = Mock(return_value=mock_result)
+
+        with patch("azure.ai.projects.AIProjectClient", return_value=mock_client):
+            history = AzureAIMemoryChatMessageHistory(
+                project_endpoint="https://test.api.azureml.ms",
+                store_name="test_store",
+                scope="user:test",
+                base_history=InMemoryChatMessageHistory(),
+            )
+            history.add_message(HumanMessage(content="My name is Bob."))
+            history.add_message(AIMessage(content="Nice to meet you, Bob."))
+            retriever = AzureAIMemoryRetriever(history_ref=history, k=5)
+
+        retriever.invoke("What is my name?")
+
+        items = mock_client.beta.memory_stores.search_memories.call_args[1]["items"]
+        assert items == [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": "Nice to meet you, Bob.",
+            },
+            {"type": "message", "role": "user", "content": "What is my name?"},
+        ]
+
+    def test_search_item_uses_text_of_content_blocks(self) -> None:
+        """Content blocks should be sent as their text, not the list repr."""
+        mock_client = Mock()
+        mock_client.beta.memory_stores.begin_update_memories = Mock(return_value=Mock())
+        mock_result = Mock()
+        mock_result.memories = []
+        mock_client.beta.memory_stores.search_memories = Mock(return_value=mock_result)
+
+        with patch("azure.ai.projects.AIProjectClient", return_value=mock_client):
+            history = AzureAIMemoryChatMessageHistory(
+                project_endpoint="https://test.api.azureml.ms",
+                store_name="test_store",
+                scope="user:test",
+                base_history=InMemoryChatMessageHistory(),
+            )
+            history.add_message(
+                AIMessage(
+                    content=[
+                        {"type": "reasoning", "reasoning": "The user is Bob."},
+                        {"type": "text", "text": "Hi Bob!"},
+                    ]
+                )
+            )
+            retriever = AzureAIMemoryRetriever(history_ref=history, k=5)
+
+        retriever.invoke("What is my name?")
+
+        items = mock_client.beta.memory_stores.search_memories.call_args[1]["items"]
+        assert items[0] == {
+            "type": "message",
+            "role": "assistant",
+            "content": "Hi Bob!",
+        }

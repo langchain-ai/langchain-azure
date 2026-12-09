@@ -182,8 +182,47 @@ def test_memory_middleware_defaults_to_user_role() -> None:
         mock_client.beta.memory_stores.begin_update_memories.call_args_list
     )
     call_kwargs = update_memory_calls[0][1]
-    assert len(call_kwargs["items"]) == 1
-    assert call_kwargs["items"][0]["role"] == "user"
+    assert call_kwargs["items"] == [
+        {"type": "message", "role": "user", "content": "user"}
+    ]
+
+
+def test_memory_middleware_sends_text_of_content_blocks() -> None:
+    """Assistant content blocks should be stored as their text."""
+    mock_client = Mock()
+    mock_client.beta.memory_stores.begin_update_memories = Mock(return_value=Mock())
+
+    with patch(
+        "langchain_azure_ai.agents.middleware.azure_ai_memory.AIProjectClient",
+        return_value=mock_client,
+    ):
+        middleware = AzureAIMemoryMiddleware(
+            store_name="test_store",
+            scope="user:test",
+            project_endpoint="https://test.api.azureml.ms",
+            roles=["user", "assistant"],
+        )
+
+    middleware.after_agent(
+        {
+            "messages": [
+                HumanMessage(content="My name is Bob."),
+                AIMessage(
+                    content=[
+                        {"type": "reasoning", "reasoning": "The user is Bob."},
+                        {"type": "text", "text": "Hi Bob!"},
+                    ]
+                ),
+            ]
+        },
+        Mock(),
+    )
+
+    call_kwargs = mock_client.beta.memory_stores.begin_update_memories.call_args[1]
+    assert call_kwargs["items"] == [
+        {"type": "message", "role": "user", "content": "My name is Bob."},
+        {"type": "message", "role": "assistant", "content": "Hi Bob!"},
+    ]
 
 
 def test_memory_middleware_resolves_project_endpoint_from_env_alias() -> None:
