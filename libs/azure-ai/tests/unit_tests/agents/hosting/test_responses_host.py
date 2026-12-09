@@ -2260,6 +2260,173 @@ async def test_checkpointed_graph_removes_non_adjacent_tool_messages() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "stale_messages",
+    [
+        [
+            AIMessage(
+                id="stale-ai",
+                content="",
+                tool_calls=[{"id": "call_stale", "name": "tool", "args": {}}],
+            )
+        ],
+        [
+            AIMessage(
+                id="stale-ai",
+                content="",
+                tool_calls=[{"id": "call_stale", "name": "tool", "args": {}}],
+            ),
+            ToolMessage(content="orphan-no-id", tool_call_id="call_other"),
+        ],
+    ],
+    ids=["with-ids", "without-ids-remove-all-fallback"],
+)
+async def test_checkpointed_last_value_messages_channel_skips_remove_messages(
+    stale_messages: list[Any],
+) -> None:
+    from typing import TypedDict
+
+    from langchain_core.messages import RemoveMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, StateGraph
+
+    ReplacementState = TypedDict("ReplacementState", {"messages": list[Any]})
+
+    seen_messages: list[Any] = []
+
+    async def reply(state: Any) -> dict[str, Any]:
+        seen_messages.extend(state["messages"])
+        return {"messages": [AIMessage(content="done")]}
+
+    builder = StateGraph(ReplacementState)
+    builder.add_node("reply", reply)
+    builder.add_edge(START, "reply")
+    builder.add_edge("reply", END)
+    server = ResponsesHostServer(builder.compile(checkpointer=InMemorySaver()))
+    request = _request()
+    context = _context(response_id="thread-last-value-stale", conversation_id=None)
+    config = await server.build_runnable_config(request, context)
+    await server.graph.aupdate_state(
+        config,
+        {"messages": stale_messages},
+    )
+
+    _ = [
+        event
+        async for event in server.handle_create(
+            request,
+            context,
+            asyncio.Event(),
+        )
+    ]
+
+    assert [message.content for message in seen_messages] == ["hello"]
+    assert not any(isinstance(message, RemoveMessage) for message in seen_messages)
+
+
+async def test_checkpointed_incompatible_reducer_skips_remove_messages() -> None:
+    import operator
+    from typing import Annotated, TypedDict
+
+    from langchain_core.messages import RemoveMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, StateGraph
+
+    AppendState = TypedDict(
+        "AppendState", {"messages": Annotated[list[Any], operator.add]}
+    )
+
+    seen_messages: list[Any] = []
+
+    async def reply(state: Any) -> dict[str, Any]:
+        seen_messages.extend(state["messages"])
+        return {"messages": [AIMessage(content="done")]}
+
+    builder = StateGraph(AppendState)
+    builder.add_node("reply", reply)
+    builder.add_edge(START, "reply")
+    builder.add_edge("reply", END)
+    server = ResponsesHostServer(builder.compile(checkpointer=InMemorySaver()))
+    request = _request()
+    context = _context(response_id="thread-append-stale", conversation_id=None)
+    config = await server.build_runnable_config(request, context)
+    await server.graph.aupdate_state(
+        config,
+        {
+            "messages": [
+                AIMessage(
+                    id="stale-ai",
+                    content="",
+                    tool_calls=[{"id": "call_stale", "name": "tool", "args": {}}],
+                )
+            ]
+        },
+    )
+
+    _ = [
+        event
+        async for event in server.handle_create(
+            request,
+            context,
+            asyncio.Event(),
+        )
+    ]
+
+    assert not any(isinstance(message, RemoveMessage) for message in seen_messages)
+
+
+async def test_checkpointed_configured_add_messages_reducer_sanitizes_history() -> None:
+    from typing import Annotated, TypedDict
+
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, StateGraph, add_messages
+
+    ConfiguredMessagesState = TypedDict(
+        "ConfiguredMessagesState",
+        {"messages": Annotated[list[Any], add_messages(format="langchain-openai")]},
+    )
+
+    seen_messages: list[Any] = []
+
+    async def reply(state: Any) -> dict[str, Any]:
+        seen_messages.extend(state["messages"])
+        return {"messages": [AIMessage(content="done")]}
+
+    builder = StateGraph(ConfiguredMessagesState)
+    builder.add_node("reply", reply)
+    builder.add_edge(START, "reply")
+    builder.add_edge("reply", END)
+    server = ResponsesHostServer(builder.compile(checkpointer=InMemorySaver()))
+    request = _request()
+    context = _context(
+        response_id="thread-configured-add-messages", conversation_id=None
+    )
+    config = await server.build_runnable_config(request, context)
+    await server.graph.aupdate_state(
+        config,
+        {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "call_stale", "name": "tool", "args": {}}],
+                ),
+                HumanMessage(content="kept"),
+            ]
+        },
+    )
+
+    _ = [
+        event
+        async for event in server.handle_create(
+            request,
+            context,
+            asyncio.Event(),
+        )
+    ]
+
+    assert [message.content for message in seen_messages] == ["kept", "hello"]
+
+
 async def test_non_checkpointed_graph_uses_responses_history() -> None:
     server = ResponsesHostServer(make_echo_graph())
     context = _context(history=[_message_item("from history")])

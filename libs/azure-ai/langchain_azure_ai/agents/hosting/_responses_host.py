@@ -34,7 +34,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, closing
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 
@@ -63,7 +63,7 @@ except ImportError as exc:
 from langchain_core.messages import RemoveMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
-from langgraph.graph.message import REMOVE_ALL_MESSAGES
+from langgraph.graph.message import REMOVE_ALL_MESSAGES, add_messages
 
 from langchain_azure_ai.agents.hosting import (
     HostingFeature,
@@ -281,6 +281,24 @@ def _message_count(
     return len(build_messages_input(items, skip_call_ids=skip_call_ids)["messages"])
 
 
+_ADD_MESSAGES_PARTIAL_FUNC = getattr(cast(Any, add_messages)(), "func", None)
+
+
+def _messages_channel_supports_remove(graph: Any) -> bool:
+    """Return True when the graph's ``messages`` channel uses ``add_messages``."""
+    channels = getattr(graph, "channels", None)
+    if not isinstance(channels, dict):
+        return False
+    channel = channels.get("messages")
+    operator = getattr(channel, "operator", None)
+    if isinstance(operator, partial):
+        operator = operator.func
+    return operator is add_messages or (
+        _ADD_MESSAGES_PARTIAL_FUNC is not None
+        and operator is _ADD_MESSAGES_PARTIAL_FUNC
+    )
+
+
 def _sanitize_checkpointed_graph_input(snapshot: Any | None, graph_input: Any) -> None:
     if snapshot is None or not isinstance(graph_input, dict):
         return
@@ -305,7 +323,7 @@ def _sanitize_checkpointed_graph_input(snapshot: Any | None, graph_input: Any) -
     remove_ids = [
         message_id
         for message in removed_messages
-        if isinstance((message_id := getattr(message, "id", None)), str)
+        if isinstance((message_id := getattr(message, "id", None)), str) and message_id
     ]
     if len(remove_ids) == len(removed_messages):
         graph_input["messages"] = [
@@ -512,6 +530,9 @@ class ResponsesHostServer:
             graph = graph.copy({"checkpointer": _RequestCheckpointSaver(saver)})
         self._graph = graph
         self._graph_has_checkpointer = _uses_langgraph_checkpointer(graph)
+        self._messages_channel_supports_remove = _messages_channel_supports_remove(
+            graph
+        )
         self._enable_response_branching = enable_response_branching
         if enable_response_branching and (
             not self._graph_has_checkpointer
@@ -1311,7 +1332,10 @@ class ResponsesHostServer:
                     graph_input = await self.build_input(
                         request, context, skip_call_ids=consumed_call_ids
                     )
-                    if self._graph_has_checkpointer:
+                    if (
+                        self._graph_has_checkpointer
+                        and self._messages_channel_supports_remove
+                    ):
                         _sanitize_checkpointed_graph_input(
                             checkpoint_snapshot, graph_input
                         )
