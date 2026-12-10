@@ -330,7 +330,7 @@ For direct REST calls, use the agent's protocol endpoints (note the plural
 | Protocol | Operation | REST endpoint |
 | --- | --- | --- |
 | Responses | Create response | `POST {project_endpoint}/agents/{name}/endpoint/protocols/openai/responses?api-version=v1` |
-| Responses | Create conversation (platform-managed) | `POST {project_endpoint}/agents/{name}/endpoint/protocols/openai/conversations?api-version=v1` |
+| Responses | Create conversation | `POST {project_endpoint}/agents/{name}/endpoint/protocols/openai/conversations?api-version=v1` |
 | Invocations | Invoke agent | `POST {project_endpoint}/agents/{name}/endpoint/protocols/invocations?api-version=v1` |
 
 > **Local vs. Foundry `conversation` IDs:** Local hosts
