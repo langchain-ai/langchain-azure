@@ -198,7 +198,7 @@ class AzureAIOpenAIApiChatModel(ChatOpenAI):
             values["async_client"] = async_openai.chat.completions
             values["root_client"] = sync_openai
             values["root_async_client"] = async_openai
-            values.setdefault("use_responses_api", True)
+            values["use_responses_api"] = values.get("use_responses_api", True)
 
         return values
 
