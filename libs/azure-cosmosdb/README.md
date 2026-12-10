@@ -314,6 +314,10 @@ requirements.
 
 ## Changelog
 
+### 1.1.1
+
+- We replaced the direct `orjson` dependency with `meteorjson` to address disclosed security vulnerabilities. If your custom store deserializer accepts `orjson.Fragment`, use `meteorjson.Fragment` or raw bytes instead. [#1471](https://github.com/langchain-ai/langchain-azure/pull/1471)
+
 ### 1.1.0
 
 - We introduced bulk delta-channel history loading for synchronous and asynchronous LangGraph checkpointers, replacing per-ancestor reads with two bulk queries while preserving history reconstruction behavior. **[NEW]** [#840](https://github.com/langchain-ai/langchain-azure/pull/840)
