@@ -81,9 +81,15 @@ except ImportError as exc:
         "`pip install langchain-azure-ai[hosting]`."
     ) from exc
 
+import anthropic
+import httpx
+import openai
+from azure.core.exceptions import HttpResponseError
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import Runnable, RunnableConfig
 from langgraph.types import Command
+from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
@@ -123,8 +129,88 @@ _METADATA_CHECKPOINT_ID = "langgraph_checkpoint_id"
 _METADATA_CHECKPOINT_THREAD_ID = "langgraph_thread_id"
 _METADATA_GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id"
 _REPLAY_EVENT_TTL_SECONDS = 600.0
+_PRODUCER_EXIT_DRAIN_SECONDS = 0.2
 _USER_ID_HEADER = "x-agent-user-id"
 _FOUNDRY_CALL_ID_HEADER = "x-agent-foundry-call-id"
+_INTERNAL_ERROR_MESSAGE = "Internal server error."
+_OPENAI_BAD_REQUEST_ERRORS = {
+    "context_length_exceeded": (
+        "context_length_exceeded",
+        "The request exceeds the model's context limit.",
+    ),
+    "content_filter": (
+        "content_filter",
+        "The model provider blocked the request under its content policy.",
+    ),
+    "unsupported_value": (
+        "unsupported_value",
+        "The model provider rejected an unsupported request value.",
+    ),
+}
+_AZURE_HTTP_STATUS_ERRORS = {
+    429: ("rate_limit_exceeded", "An upstream service rate limit was exceeded."),
+    401: (
+        "authentication_error",
+        "The agent could not authenticate to an upstream service.",
+    ),
+    403: ("permission_denied", "An upstream service denied access."),
+}
+
+
+def _map_invocation_error(exc: Exception) -> tuple[str, str]:
+    """Return a sanitized Invocations ``(code, message)`` pair for *exc*."""
+    if isinstance(exc, ContextOverflowError):
+        return (
+            "context_length_exceeded",
+            "The request exceeds the model's context limit.",
+        )
+    if isinstance(exc, openai.BadRequestError):
+        if isinstance(exc.code, str) and exc.code in _OPENAI_BAD_REQUEST_ERRORS:
+            return _OPENAI_BAD_REQUEST_ERRORS[exc.code]
+        return "invalid_request_error", "The model provider rejected the request."
+    if isinstance(exc, anthropic.BadRequestError):
+        return "invalid_request_error", "The model provider rejected the request."
+    if isinstance(exc, (openai.RateLimitError, anthropic.RateLimitError)):
+        return "rate_limit_exceeded", "An upstream service rate limit was exceeded."
+    if isinstance(exc, (openai.AuthenticationError, anthropic.AuthenticationError)):
+        return (
+            "authentication_error",
+            "The agent could not authenticate to an upstream service.",
+        )
+    if isinstance(exc, (openai.PermissionDeniedError, anthropic.PermissionDeniedError)):
+        return "permission_denied", "An upstream service denied access."
+    if isinstance(
+        exc,
+        (openai.APITimeoutError, anthropic.APITimeoutError, httpx.TimeoutException),
+    ):
+        return "timeout", "An upstream request timed out."
+    if isinstance(exc, TimeoutError):
+        return "timeout", "Execution timed out."
+    if isinstance(exc, HttpResponseError):
+        status_code = exc.status_code
+        if isinstance(status_code, int) and status_code in _AZURE_HTTP_STATUS_ERRORS:
+            return _AZURE_HTTP_STATUS_ERRORS[status_code]
+    if isinstance(exc, ValidationError):
+        return "validation_error", "Validation failed during agent execution."
+    return "internal_error", _INTERNAL_ERROR_MESSAGE
+
+
+def _encode_direct_sse_error(code: str, message: str) -> bytes:
+    payload = json.dumps(
+        {"error": message, "code": code, "message": message},
+        ensure_ascii=False,
+    )
+    return f"event: error\ndata: {payload}\n\n".encode("utf-8")
+
+
+def _encode_task_sse_error(code: str, message: str) -> bytes:
+    payload = json.dumps({"code": code, "message": message}, ensure_ascii=False)
+    return f"event: error\ndata: {payload}\n\n".encode("utf-8")
+
+
+def _encode_output_item_sse(item: Any) -> bytes:
+    payload = json.dumps(item, ensure_ascii=False)
+    return f"event: output_item\ndata: {payload}\n\n".encode("utf-8")
 
 
 class _HITLRequestError(ValueError):
@@ -348,10 +434,119 @@ async def _next_async_item(iterator: AsyncIterator[Any]) -> Any:
     return await anext(iterator)
 
 
+_STREAM_ENDED = object()
+
+
+class _TaskCompletionSignal:
+    """Signals producer exit and fallback error for attached SSE readers."""
+
+    __slots__ = ("done", "fallback_error")
+
+    def __init__(self) -> None:
+        self.done = asyncio.Event()
+        self.fallback_error: tuple[str, str] = (
+            "internal_error",
+            _INTERNAL_ERROR_MESSAGE,
+        )
+
+
+async def _next_stream_event(
+    subscriber: AsyncIterator[Any],
+    producer_done: Optional[asyncio.Event],
+) -> Any:
+    if producer_done is None:
+        try:
+            return await anext(subscriber)
+        except StopAsyncIteration:
+            return _STREAM_ENDED
+
+    next_event = asyncio.create_task(_next_async_item(subscriber))
+    done_waiter: Optional[asyncio.Task[bool]] = None
+    try:
+        if not producer_done.is_set():
+            done_waiter = asyncio.create_task(producer_done.wait())
+            done, _ = await asyncio.wait(
+                {next_event, done_waiter},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            done_waiter.cancel()
+            await asyncio.gather(done_waiter, return_exceptions=True)
+            done_waiter = None
+            if next_event in done:
+                return next_event.result()
+
+        done, _ = await asyncio.wait(
+            {next_event},
+            timeout=_PRODUCER_EXIT_DRAIN_SECONDS,
+        )
+        if next_event not in done:
+            next_event.cancel()
+            await asyncio.gather(next_event, return_exceptions=True)
+            return _STREAM_ENDED
+        return next_event.result()
+    except StopAsyncIteration:
+        return _STREAM_ENDED
+    except BaseException:
+        next_event.cancel()
+        if done_waiter is not None:
+            done_waiter.cancel()
+            await asyncio.gather(next_event, done_waiter, return_exceptions=True)
+        else:
+            await asyncio.gather(next_event, return_exceptions=True)
+        raise
+
+
 async def _close_async_iterator(iterator: AsyncIterator[Any]) -> None:
     close = getattr(iterator, "aclose", None)
     if close is not None:
         await close()
+
+
+async def _close_async_iterators_safely(
+    *iterators: Optional[AsyncIterator[Any]],
+    log_message: str,
+) -> Optional[BaseException]:
+    """Close distinct iterators; re-raise genuine caller cancellation."""
+    task = asyncio.current_task()
+    cancelling_before = task.cancelling() if task is not None else 0
+    seen: set[int] = set()
+    first_error: Optional[BaseException] = None
+    caller_cancel: Optional[asyncio.CancelledError] = None
+    for iterator in iterators:
+        if iterator is None or id(iterator) in seen:
+            continue
+        seen.add(id(iterator))
+        try:
+            await _close_async_iterator(iterator)
+        except asyncio.CancelledError as exc:
+            if task is not None and task.cancelling() > cancelling_before:
+                if caller_cancel is None:
+                    caller_cancel = exc
+            else:
+                logger.exception(log_message)
+                if first_error is None:
+                    first_error = exc
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(log_message)
+            if first_error is None:
+                first_error = exc
+    if caller_cancel is not None:
+        raise caller_cancel
+    return first_error
+
+
+async def _close_event_stream_quietly(
+    event_stream: EventStream,
+    invocation_id: str,
+) -> None:
+    try:
+        await event_stream.close()
+    except Exception:  # noqa: BLE001
+        logger.debug(
+            "Failed to close replay stream for invocation %s",
+            invocation_id,
+            exc_info=True,
+        )
 
 
 class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
@@ -1086,12 +1281,14 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         stream: bool,
         previous_invocation_id: Optional[str],
     ) -> Response:
+        producer_completion = _TaskCompletionSignal() if stream else None
         try:
             task_run, event_stream, _, _ = await self._start_task_invocation(
                 request,
                 message,
                 stream=stream,
                 previous_invocation_id=previous_invocation_id,
+                completion=producer_completion,
             )
         except (TaskConflictError, LastInputIdPreconditionFailed) as exc:
             invocation_id = str(request.state.invocation_id)
@@ -1138,7 +1335,9 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
 
         if stream:
             return StreamingResponse(
-                self._stream_task_events(event_stream),
+                self._stream_task_events(
+                    event_stream, producer_completion=producer_completion
+                ),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -1177,6 +1376,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         *,
         stream: bool,
         previous_invocation_id: Optional[str],
+        completion: Optional[_TaskCompletionSignal] = None,
     ) -> tuple[TaskRun[dict[str, Any]], EventStream, str, str]:
         if self._invocation_task is None:
             raise RuntimeError("Task-backed invocation hosting is not configured.")
@@ -1212,7 +1412,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         task_run = await self._invocation_task.start(**start_kwargs)
         self._active_runs[invocation_id] = task_run
         cleanup_task = asyncio.create_task(
-            self._remove_active_run_when_done(invocation_id, task_run)
+            self._remove_active_run_when_done(invocation_id, task_run, completion)
         )
         self._run_cleanup_tasks.add(cleanup_task)
         cleanup_task.add_done_callback(self._run_cleanup_tasks.discard)
@@ -1222,12 +1422,21 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         self,
         invocation_id: str,
         task_run: TaskRun[dict[str, Any]],
+        completion: Optional[_TaskCompletionSignal] = None,
     ) -> None:
         try:
             await task_run.result()
+        except TaskCancelled:
+            if completion is not None:
+                completion.fallback_error = (
+                    "cancelled",
+                    "Invocation was cancelled.",
+                )
         except (Exception, asyncio.CancelledError):
             pass
         finally:
+            if completion is not None:
+                completion.done.set()
             if self._active_runs.get(invocation_id) is task_run:
                 self._active_runs.pop(invocation_id, None)
 
@@ -1347,14 +1556,29 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             return result
 
         if cancel_request.is_set():
-            result = await self._complete_cancelled_invocation(
-                event_stream,
-                invocation_id=invocation_id,
-                session_id=session_id,
-                steered=False,
+            try:
+                return await self._complete_cancelled_invocation(
+                    event_stream,
+                    invocation_id=invocation_id,
+                    session_id=session_id,
+                    steered=False,
+                )
+            finally:
+                self._cancel_requests.pop(invocation_id, None)
+
+        raw_graph_stream: Optional[AsyncIterator[Any]] = None
+        graph_iterator: Optional[AsyncIterator[Any]] = None
+        publishing_terminal = False
+
+        async def _close_task_streams() -> Optional[BaseException]:
+            nonlocal graph_iterator, raw_graph_stream
+            iterators = (graph_iterator, raw_graph_stream)
+            graph_iterator = None
+            raw_graph_stream = None
+            return await _close_async_iterators_safely(
+                *iterators,
+                log_message="Task-backed invocation stream close failed",
             )
-            self._cancel_requests.pop(invocation_id, None)
-            return result
 
         try:
             await self._emit_invocation_status(
@@ -1363,114 +1587,108 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 session_id=session_id,
                 status="in_progress",
             )
-        except (EventStreamClosedError, EventStreamNotFoundError):
-            terminal_result = await self._terminal_invocation_result(invocation_id)
-            if terminal_result is not None:
-                self._cancel_requests.pop(invocation_id, None)
-                return terminal_result
-            if cancel_request.is_set():
-                result = await self._complete_cancelled_invocation(
-                    event_stream,
-                    invocation_id=invocation_id,
-                    session_id=session_id,
-                    steered=False,
-                )
-                self._cancel_requests.pop(invocation_id, None)
-                return result
-            raise
 
-        config = self.build_task_runnable_config(session_id, context)
-        recovery_checkpoint = (
-            _checkpoint_from_recovery_state(recovery_state)
-            if context.entry_mode == "recovered"
-            else None
-        )
-        if recovery_checkpoint is not None:
-            checkpoint_thread_id, checkpoint_id = recovery_checkpoint
-            configurable = cast(
-                dict[str, Any],
-                config.setdefault("configurable", {}),
+            config = self.build_task_runnable_config(session_id, context)
+            recovery_checkpoint = (
+                _checkpoint_from_recovery_state(recovery_state)
+                if context.entry_mode == "recovered"
+                else None
             )
-            configurable.update(
-                thread_id=checkpoint_thread_id,
-                checkpoint_id=checkpoint_id,
-                checkpoint_ns="",
-            )
-        resume_from_checkpoint = recovery_checkpoint is not None
-        pending_items: list[dict[str, Any]] = []
-        if resume_from_checkpoint:
-            graph_input = None
-        else:
-            try:
-                graph_input, pending_items = await self._prepare_graph_input(
-                    message, config
+            if recovery_checkpoint is not None:
+                checkpoint_thread_id, checkpoint_id = recovery_checkpoint
+                configurable = cast(
+                    dict[str, Any],
+                    config.setdefault("configurable", {}),
                 )
-            except _HITLRequestError as exc:
-                return await self._complete_failed_task_invocation(
-                    event_stream,
-                    invocation_id=invocation_id,
-                    session_id=session_id,
-                    error={"code": exc.code, "message": str(exc)},
+                configurable.update(
+                    thread_id=checkpoint_thread_id,
+                    checkpoint_id=checkpoint_id,
+                    checkpoint_ns="",
                 )
-            if graph_input is None:
-                response_text = ""
-                recovery_state[_METADATA_RESPONSE] = response_text
-                recovery_state[_METADATA_OUTPUT] = pending_items
-                await self._set_task_recovery_state(
-                    invocation_id,
-                    recovery_state,
-                )
-                return await self._complete_task_invocation(
-                    event_stream,
-                    invocation_id=invocation_id,
-                    session_id=session_id,
-                    response_text=response_text,
-                    output_items=pending_items,
-                    cancel_request=cancel_request,
-                )
-        latest_state: Any = None
-        active_interrupts: list[Any] = []
+            resume_from_checkpoint = recovery_checkpoint is not None
+            pending_items: list[dict[str, Any]] = []
+            if resume_from_checkpoint:
+                graph_input: Optional[GraphInputT] = None
+            else:
+                try:
+                    graph_input, pending_items = await self._prepare_graph_input(
+                        message, config
+                    )
+                except _HITLRequestError as exc:
+                    publishing_terminal = True
+                    return await self._complete_failed_task_invocation(
+                        event_stream,
+                        invocation_id=invocation_id,
+                        session_id=session_id,
+                        error={"code": exc.code, "message": str(exc)},
+                    )
+                if graph_input is None:
+                    response_text = ""
+                    recovery_state[_METADATA_RESPONSE] = response_text
+                    recovery_state[_METADATA_OUTPUT] = pending_items
+                    await self._set_task_recovery_state(
+                        invocation_id,
+                        recovery_state,
+                    )
+                    publishing_terminal = True
+                    return await self._complete_task_invocation(
+                        event_stream,
+                        invocation_id=invocation_id,
+                        session_id=session_id,
+                        response_text=response_text,
+                        output_items=pending_items,
+                        cancel_request=cancel_request,
+                    )
+            latest_state: Any = None
+            active_interrupts: list[Any] = []
 
-        if self._supports_langgraph_stream_modes:
-            stream_modes = ["values", "updates"]
-            if stream_tokens:
-                stream_modes.append("messages")
-            graph_stream_kwargs: dict[str, Any] = {}
-            if self._graph_has_checkpointer:
-                stream_modes.append("checkpoints")
-                graph_stream_kwargs["durability"] = "sync"
-            raw_graph_stream = self._graph.astream(
-                cast(GraphInputT, graph_input),
-                config=config,
-                stream_mode=stream_modes,
-                **graph_stream_kwargs,
-            )
-            graph_stream = track_pending_interrupts(
-                raw_graph_stream,
-                active_interrupts,
-            )
-        else:
-            graph_stream = self._graph.astream(
-                cast(GraphInputT, graph_input),
-                config=config,
-            )
-        graph_iterator = aiter(cast(AsyncIterator[Any], graph_stream))
+            if self._supports_langgraph_stream_modes:
+                stream_modes = ["values", "updates"]
+                if stream_tokens:
+                    stream_modes.append("messages")
+                graph_stream_kwargs: dict[str, Any] = {}
+                if self._graph_has_checkpointer:
+                    stream_modes.append("checkpoints")
+                    graph_stream_kwargs["durability"] = "sync"
+                raw_graph_stream = self._graph.astream(
+                    cast(GraphInputT, graph_input),
+                    config=config,
+                    stream_mode=stream_modes,
+                    **graph_stream_kwargs,
+                )
+                graph_stream = track_pending_interrupts(
+                    raw_graph_stream,
+                    active_interrupts,
+                )
+            else:
+                raw_graph_stream = self._graph.astream(
+                    cast(GraphInputT, graph_input),
+                    config=config,
+                )
+                graph_stream = raw_graph_stream
+            graph_iterator = aiter(cast(AsyncIterator[Any], graph_stream))
 
-        try:
             while True:
                 next_chunk = asyncio.create_task(_next_async_item(graph_iterator))
                 cancel_waiter = asyncio.create_task(context.cancel.wait())
                 request_cancel_waiter = asyncio.create_task(cancel_request.wait())
                 shutdown_waiter = asyncio.create_task(context.shutdown.wait())
-                done, pending = await asyncio.wait(
-                    {
-                        next_chunk,
-                        cancel_waiter,
-                        request_cancel_waiter,
-                        shutdown_waiter,
-                    },
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
+                all_waiters = {
+                    next_chunk,
+                    cancel_waiter,
+                    request_cancel_waiter,
+                    shutdown_waiter,
+                }
+                try:
+                    done, pending = await asyncio.wait(
+                        all_waiters,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                except BaseException:
+                    for waiter in all_waiters:
+                        waiter.cancel()
+                    await asyncio.gather(*all_waiters, return_exceptions=True)
+                    raise
                 for waiter in pending:
                     waiter.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
@@ -1533,23 +1751,26 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 if context.shutdown.is_set():
                     next_chunk.cancel()
                     await asyncio.gather(next_chunk, return_exceptions=True)
-                    await _close_async_iterator(graph_iterator)
+                    await _close_task_streams()
                     return await context.exit_for_recovery()
 
                 if cancel_request.is_set() or context.cancel.is_set():
                     next_chunk.cancel()
                     await asyncio.gather(next_chunk, return_exceptions=True)
-                    await _close_async_iterator(graph_iterator)
-                    result = await self._complete_cancelled_invocation(
-                        event_stream,
-                        invocation_id=invocation_id,
-                        session_id=session_id,
-                        steered=(
-                            not cancel_request.is_set() and not context.cancel_requested
-                        ),
-                    )
-                    self._cancel_requests.pop(invocation_id, None)
-                    return result
+                    await _close_task_streams()
+                    publishing_terminal = True
+                    try:
+                        return await self._complete_cancelled_invocation(
+                            event_stream,
+                            invocation_id=invocation_id,
+                            session_id=session_id,
+                            steered=(
+                                not cancel_request.is_set()
+                                and not context.cancel_requested
+                            ),
+                        )
+                    finally:
+                        self._cancel_requests.pop(invocation_id, None)
 
                 if chunk_error is not None:
                     raise chunk_error
@@ -1557,6 +1778,13 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 if stream_finished:
                     break
 
+            close_exc = await _close_task_streams()
+            if close_exc is not None:
+                if isinstance(close_exc, Exception):
+                    raise close_exc
+                raise RuntimeError(
+                    "Task-backed invocation stream close failed."
+                ) from close_exc
             if latest_state is None:
                 raise RuntimeError("LangGraph invocation produced no output state.")
             response_text = self.parse_output(cast(GraphOutputT, latest_state))
@@ -1568,31 +1796,44 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 recovery_state,
             )
         except (EventStreamClosedError, EventStreamNotFoundError):
-            await _close_async_iterator(graph_iterator)
+            if publishing_terminal:
+                raise
+            await _close_task_streams()
             terminal_result = await self._terminal_invocation_result(invocation_id)
             if terminal_result is not None:
                 self._cancel_requests.pop(invocation_id, None)
                 return terminal_result
             if cancel_request.is_set():
-                result = await self._complete_cancelled_invocation(
-                    event_stream,
-                    invocation_id=invocation_id,
-                    session_id=session_id,
-                    steered=False,
-                )
-                self._cancel_requests.pop(invocation_id, None)
-                return result
+                try:
+                    return await self._complete_cancelled_invocation(
+                        event_stream,
+                        invocation_id=invocation_id,
+                        session_id=session_id,
+                        steered=False,
+                    )
+                finally:
+                    self._cancel_requests.pop(invocation_id, None)
             self._cancel_requests.pop(invocation_id, None)
             raise
-        except Exception as exc:
+        except asyncio.CancelledError:
+            await _close_task_streams()
+            if not context.shutdown.is_set():
+                await _close_event_stream_quietly(event_stream, invocation_id)
+                self._cancel_requests.pop(invocation_id, None)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if publishing_terminal:
+                raise
             logger.exception("Task-backed LangGraph invocation failed")
+            await _close_task_streams()
+            code, error_message = _map_invocation_error(exc)
             try:
                 await self._emit_invocation_status(
                     event_stream,
                     invocation_id=invocation_id,
                     session_id=session_id,
                     status="failed",
-                    error={"code": "internal_error", "message": str(exc)},
+                    error={"code": code, "message": error_message},
                     close=True,
                 )
             except (EventStreamClosedError, EventStreamNotFoundError):
@@ -1600,6 +1841,12 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     "Invocation %s already has a terminal replay stream",
                     invocation_id,
                 )
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "Failed to publish failed status for invocation %s",
+                    invocation_id,
+                )
+                await _close_event_stream_quietly(event_stream, invocation_id)
             finally:
                 self._cancel_requests.pop(invocation_id, None)
             raise
@@ -1656,6 +1903,9 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 )
             else:
                 raise
+        except Exception:
+            await _close_event_stream_quietly(event_stream, invocation_id)
+            raise
         finally:
             self._cancel_requests.pop(invocation_id, None)
         return result
@@ -1687,6 +1937,9 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             terminal_result = await self._terminal_invocation_result(invocation_id)
             if terminal_result is not None:
                 result = terminal_result
+        except Exception:
+            await _close_event_stream_quietly(event_stream, invocation_id)
+            raise
         finally:
             self._cancel_requests.pop(invocation_id, None)
         return result
@@ -1729,6 +1982,9 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             terminal_result = await self._terminal_invocation_result(invocation_id)
             if terminal_result is not None:
                 return terminal_result
+        except Exception:
+            await _close_event_stream_quietly(event_stream, invocation_id)
+            raise
         return result
 
     async def _handle_get_invocation(self, request: Request) -> Response:
@@ -1946,25 +2202,74 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
     async def _stream_task_events(
         self,
         event_stream: EventStream,
+        *,
+        producer_completion: Optional[_TaskCompletionSignal] = None,
     ) -> AsyncIterator[bytes]:
-        async for event in event_stream.subscribe():
-            if not isinstance(event, dict):
-                continue
-            token = event.get("token")
-            if isinstance(token, str) and token:
-                payload = json.dumps({"token": token}, ensure_ascii=False)
-                yield f"data: {payload}\n\n".encode("utf-8")
-            status = event.get("status")
-            if status == "completed":
-                for item in event.get("output") or []:
-                    payload = json.dumps(item, ensure_ascii=False)
-                    yield f"event: output_item\ndata: {payload}\n\n".encode("utf-8")
-                yield b"event: done\ndata: {}\n\n"
-                return
-            if status in {"failed", "cancelled"}:
-                payload = json.dumps(event.get("error") or {}, ensure_ascii=False)
-                yield f"event: error\ndata: {payload}\n\n".encode("utf-8")
-                return
+        subscriber: Optional[AsyncIterator[Any]] = None
+        terminal_frames: Optional[list[bytes]] = None
+        error_frame: Optional[bytes] = None
+        stream_ended_without_terminal = False
+        producer_done = (
+            producer_completion.done if producer_completion is not None else None
+        )
+        try:
+            subscriber = event_stream.subscribe()
+            while True:
+                event = await _next_stream_event(subscriber, producer_done)
+                if event is _STREAM_ENDED:
+                    stream_ended_without_terminal = True
+                    break
+
+                if not isinstance(event, dict):
+                    continue
+                token = event.get("token")
+                if isinstance(token, str) and token:
+                    payload = json.dumps({"token": token}, ensure_ascii=False)
+                    yield f"data: {payload}\n\n".encode("utf-8")
+                status = event.get("status")
+                if status == "completed":
+                    frames = [
+                        _encode_output_item_sse(item)
+                        for item in event.get("output") or []
+                    ]
+                    frames.append(b"event: done\ndata: {}\n\n")
+                    terminal_frames = frames
+                    break
+                if status in {"failed", "cancelled"}:
+                    payload = json.dumps(event.get("error") or {}, ensure_ascii=False)
+                    terminal_frames = [
+                        f"event: error\ndata: {payload}\n\n".encode("utf-8")
+                    ]
+                    break
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Task-backed invocation SSE stream failed")
+            code, message = _map_invocation_error(exc)
+            error_frame = _encode_task_sse_error(code, message)
+        finally:
+            if subscriber is not None:
+                await _close_async_iterators_safely(
+                    subscriber,
+                    log_message="Invocation SSE subscriber close failed",
+                )
+                subscriber = None
+
+        if terminal_frames is not None:
+            for frame in terminal_frames:
+                yield frame
+            return
+        if error_frame is not None:
+            yield error_frame
+            return
+        if stream_ended_without_terminal:
+            fallback_code, fallback_message = (
+                producer_completion.fallback_error
+                if producer_completion is not None
+                else ("internal_error", _INTERNAL_ERROR_MESSAGE)
+            )
+            logger.warning(
+                "Task-backed invocation SSE stream ended without a terminal event"
+            )
+            yield _encode_task_sse_error(fallback_code, fallback_message)
 
     async def _stream_tokens(
         self,
@@ -1973,27 +2278,35 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
     ) -> AsyncIterator[bytes]:
         with _hosting_feature_scope(self._hosting_features):
             active_interrupts: list[Any] = []
+            raw_graph_stream: Optional[AsyncIterator[Any]] = None
+            graph_stream: Optional[AsyncIterator[Any]] = None
+            output_frames: list[bytes] = []
+            error_frame: Optional[bytes] = None
+            base_exc_active = False
             try:
                 if (
                     self._supports_langgraph_stream_modes
                     and self._graph_has_checkpointer
                 ):
+                    raw_graph_stream = self._graph.astream(
+                        graph_input,
+                        config=config,
+                        stream_mode=["messages", "updates"],
+                    )
                     graph_stream = track_pending_interrupts(
-                        self._graph.astream(
-                            graph_input,
-                            config=config,
-                            stream_mode=["messages", "updates"],
-                        ),
+                        raw_graph_stream,
                         active_interrupts,
                     )
                 elif self._supports_langgraph_stream_modes:
-                    graph_stream = self._graph.astream(
+                    raw_graph_stream = self._graph.astream(
                         graph_input,
                         config=config,
                         stream_mode="messages",
                     )
+                    graph_stream = raw_graph_stream
                 else:
-                    graph_stream = self._graph.astream(graph_input, config=config)
+                    raw_graph_stream = self._graph.astream(graph_input, config=config)
+                    graph_stream = raw_graph_stream
                 async for chunk in graph_stream:
                     mode, payload = _classify_graph_stream_chunk(chunk)
                     ai_message = _extract_ai_message(
@@ -2004,32 +2317,62 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     text = extract_text(ai_message.content)
                     if not text:
                         continue
-                    payload = json.dumps({"token": text}, ensure_ascii=False)
-                    yield f"data: {payload}\n\n".encode("utf-8")
+                    encoded = json.dumps({"token": text}, ensure_ascii=False)
+                    yield f"data: {encoded}\n\n".encode("utf-8")
+
+                if not (
+                    self._supports_langgraph_stream_modes
+                    and self._graph_has_checkpointer
+                ):
+                    active_interrupts.extend(
+                        await detect_pending_interrupts(self._graph, config)
+                    )
+                for item in interrupt_output_items(active_interrupts):
+                    output_frames.append(_encode_output_item_sse(item))
             except Exception as exc:  # noqa: BLE001
                 logger.exception("LangGraph streaming invocation failed")
-                payload = json.dumps({"error": str(exc)}, ensure_ascii=False)
-                yield f"event: error\ndata: {payload}\n\n".encode("utf-8")
-                return
-
-            if not (
-                self._supports_langgraph_stream_modes and self._graph_has_checkpointer
-            ):
-                active_interrupts.extend(
-                    await detect_pending_interrupts(self._graph, config)
+                code, message = _map_invocation_error(exc)
+                error_frame = _encode_direct_sse_error(code, message)
+            except BaseException:
+                base_exc_active = True
+                raise
+            finally:
+                close_exc = await _close_async_iterators_safely(
+                    graph_stream,
+                    raw_graph_stream,
+                    log_message="LangGraph streaming invocation cleanup failed",
                 )
-            for item in interrupt_output_items(active_interrupts):
-                payload = json.dumps(item, ensure_ascii=False)
-                yield f"event: output_item\ndata: {payload}\n\n".encode("utf-8")
+                if (
+                    close_exc is not None
+                    and error_frame is None
+                    and not base_exc_active
+                ):
+                    if isinstance(close_exc, Exception):
+                        code, message = _map_invocation_error(close_exc)
+                    else:
+                        code, message = "internal_error", _INTERNAL_ERROR_MESSAGE
+                    error_frame = _encode_direct_sse_error(code, message)
+
+            if error_frame is not None:
+                yield error_frame
+                return
+            for frame in output_frames:
+                yield frame
             yield b"event: done\ndata: {}\n\n"
 
     @staticmethod
     async def _stream_pending_items(
         pending_items: list[dict[str, Any]],
     ) -> AsyncIterator[bytes]:
-        for item in pending_items:
-            payload = json.dumps(item, ensure_ascii=False)
-            yield f"event: output_item\ndata: {payload}\n\n".encode("utf-8")
+        try:
+            frames = [_encode_output_item_sse(item) for item in pending_items]
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Failed to encode pending HITL items for streaming")
+            code, message = _map_invocation_error(exc)
+            yield _encode_direct_sse_error(code, message)
+            return
+        for frame in frames:
+            yield frame
         yield b"event: done\ndata: {}\n\n"
 
     # ------------------------------------------------------------------
