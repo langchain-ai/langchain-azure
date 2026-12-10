@@ -1986,12 +1986,14 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                         ),
                         active_interrupts,
                     )
-                else:
+                elif self._supports_langgraph_stream_modes:
                     graph_stream = self._graph.astream(
                         graph_input,
                         config=config,
                         stream_mode="messages",
                     )
+                else:
+                    graph_stream = self._graph.astream(graph_input, config=config)
                 async for chunk in graph_stream:
                     mode, payload = _classify_graph_stream_chunk(chunk)
                     ai_message = _extract_ai_message(
