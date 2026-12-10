@@ -26,17 +26,10 @@ class AzureAIOpenAIApiChatModel(ChatOpenAI):
     unified authentication, single configuration, and seamless integration
     with other Azure services.
 
-    Set ``use_responses_api=True`` to use the Responses API or
-    ``use_responses_api=False`` to use Chat Completions explicitly.  For
-    backwards compatibility when ``use_responses_api`` is omitted,
-    project-endpoint configurations, direct endpoints with Entra token
-    credentials, and direct endpoints with ``credential`` plus a resolved
-    ``api_version`` (including via ``AZURE_OPENAI_API_VERSION``) default to
-    the Responses API; other paths (such as an unversioned direct API key)
-    defer to :class:`~langchain_openai.ChatOpenAI`, where ordinary requests
-    normally use Chat Completions.  Explicit ``use_responses_api=None`` is
-    preserved on all paths and uses upstream ``ChatOpenAI`` selection based
-    on model/request options (not backend capability detection).
+    Set ``use_responses_api=True`` for the Responses API or ``False`` for Chat
+    Completions. If omitted, Responses is the default with a project endpoint,
+    an Entra credential, or ``credential`` plus a resolved API version.
+    Otherwise (or if set to ``None``), ``ChatOpenAI`` selects the API.
 
     **Project-endpoint pattern (recommended for Azure AI Foundry):**
 
