@@ -319,15 +319,19 @@ response = openai_client.responses.create(
 print(response.output_text)
 ```
 
-For direct REST or OpenAI SDK calls, use the agent's protocol endpoint
-(note the plural `protocols` segment and `api-version=v1`):
+`get_openai_client(agent_name="<agent-name>")` configures the OpenAI SDK with
+`base_url="{project_endpoint}/agents/{name}/endpoint/protocols/openai"` and
+default query `api-version=v1`. Use the same `base_url` and query parameter if
+you instantiate the `OpenAI` client directly.
 
-| Protocol / operation | Endpoint URL |
-| --- | --- |
-| Responses | `{project_endpoint}/agents/{name}/endpoint/protocols/openai/responses?api-version=v1` |
-| OpenAI SDK `base_url` | `{project_endpoint}/agents/{name}/endpoint/protocols/openai` (with default query `api-version=v1`) |
-| Conversations | `{project_endpoint}/agents/{name}/endpoint/protocols/openai/conversations?api-version=v1` |
-| Invocations | `{project_endpoint}/agents/{name}/endpoint/protocols/invocations?api-version=v1` |
+For direct REST calls, use the agent's protocol endpoints (note the plural
+`protocols` segment and `api-version=v1`):
+
+| Protocol | Operation | REST endpoint |
+| --- | --- | --- |
+| Responses | Create response | `POST {project_endpoint}/agents/{name}/endpoint/protocols/openai/responses?api-version=v1` |
+| Responses | Create conversation (platform-managed) | `POST {project_endpoint}/agents/{name}/endpoint/protocols/openai/conversations?api-version=v1` |
+| Invocations | Invoke agent | `POST {project_endpoint}/agents/{name}/endpoint/protocols/invocations?api-version=v1` |
 
 > **Local vs. Foundry `conversation` IDs:** Local hosts
 > (`http://127.0.0.1:8088/responses`) accept arbitrary strings for
