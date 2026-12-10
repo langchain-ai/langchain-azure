@@ -294,7 +294,7 @@ After deployment, invoke the agent through its dedicated agent endpoint
 (`{project_endpoint}/agents/{name}/endpoint/protocols/...`) rather than the
 shared project-level `{project_endpoint}/openai/v1/responses` route or a
 management URL such as `{project_endpoint}/agents/{name}/versions/<n>` (both
-return HTTP `400` or `404`).
+return HTTP `400`, `404`, or `405`).
 
 For Python Responses clients, use `azure-ai-projects>=2.3.0` to get an
 agent-scoped OpenAI client:
