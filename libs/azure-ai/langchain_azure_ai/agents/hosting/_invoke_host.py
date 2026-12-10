@@ -81,7 +81,7 @@ except ImportError as exc:
         "`pip install langchain-azure-ai[hosting]`."
     ) from exc
 
-from langchain_core.messages import AIMessageChunk
+from langchain_core.messages import AIMessage
 from langchain_core.runnables import Runnable, RunnableConfig
 from langgraph.types import Command
 from starlette.requests import Request
@@ -1494,9 +1494,9 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                                 payload,
                             )
                             if stream_tokens:
-                                message_chunk = _extract_message_chunk(payload)
-                                if message_chunk is not None:
-                                    token = extract_text(message_chunk.content)
+                                ai_message = _extract_ai_message(payload)
+                                if ai_message is not None:
+                                    token = extract_text(ai_message.content)
                                     if token:
                                         await self._emit_invocation_status(
                                             event_stream,
@@ -1506,9 +1506,9 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                                             token=token,
                                         )
                         elif mode == "messages" and stream_tokens:
-                            message_chunk = _extract_message_chunk(payload)
-                            if message_chunk is not None:
-                                token = extract_text(message_chunk.content)
+                            ai_message = _extract_ai_message(payload)
+                            if ai_message is not None:
+                                token = extract_text(ai_message.content)
                                 if token:
                                     await self._emit_invocation_status(
                                         event_stream,
@@ -1986,20 +1986,22 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                         ),
                         active_interrupts,
                     )
-                else:
+                elif self._supports_langgraph_stream_modes:
                     graph_stream = self._graph.astream(
                         graph_input,
                         config=config,
                         stream_mode="messages",
                     )
+                else:
+                    graph_stream = self._graph.astream(graph_input, config=config)
                 async for chunk in graph_stream:
                     mode, payload = _classify_graph_stream_chunk(chunk)
-                    message_chunk = _extract_message_chunk(
+                    ai_message = _extract_ai_message(
                         payload if mode == "messages" else chunk
                     )
-                    if message_chunk is None:
+                    if ai_message is None:
                         continue
-                    text = extract_text(message_chunk.content)
+                    text = extract_text(ai_message.content)
                     if not text:
                         continue
                     payload = json.dumps({"token": text}, ensure_ascii=False)
@@ -2058,11 +2060,13 @@ def _messages_from_state(state: Any) -> list[Any]:
     return list(getattr(state, "messages", None) or [])
 
 
-def _extract_message_chunk(chunk: Any) -> Optional[AIMessageChunk]:
-    if isinstance(chunk, AIMessageChunk):
+def _extract_ai_message(chunk: Any) -> Optional[AIMessage]:
+    # Models that don't stream, and nodes that return a message, produce a whole
+    # AIMessage instead of chunks.
+    if isinstance(chunk, AIMessage):
         return chunk
     if isinstance(chunk, tuple) and chunk:
         candidate = chunk[0]
-        if isinstance(candidate, AIMessageChunk):
+        if isinstance(candidate, AIMessage):
             return candidate
     return None

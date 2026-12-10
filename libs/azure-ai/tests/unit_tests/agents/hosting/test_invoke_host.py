@@ -10,6 +10,7 @@ import errno
 import json
 import threading
 import uuid
+from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,7 +35,7 @@ from azure.ai.agentserver.responses import (
     ResponsesAgentServerHost,
     ResponsesServerOptions,
 )
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.runnables import RunnableLambda
 from langgraph.types import Command, Interrupt
 from starlette.requests import Request
@@ -222,6 +223,26 @@ def test_non_streaming_invocation_accepts_runnable_without_builder() -> None:
     assert resp.json() == {"response": "Runnable response"}
 
 
+def test_streaming_invocation_accepts_runnable_without_builder() -> None:
+    async def stream(payload: dict[str, object]) -> AsyncIterator[AIMessageChunk]:
+        del payload
+        for token in ["Runnable", " response"]:
+            yield AIMessageChunk(content=token)
+
+    server = InvocationsHostServer(RunnableLambda(stream))
+    with _client(server) as client:
+        resp = client.post("/invocations", json={"message": "hi", "stream": True})
+
+    assert resp.status_code == 200, resp.text
+    tokens = [
+        json.loads(line.removeprefix("data: "))["token"]
+        for line in resp.text.splitlines()
+        if line.startswith('data: {"token"')
+    ]
+    assert tokens == ["Runnable", " response"]
+    assert "event: done" in resp.text
+
+
 def test_non_streaming_invocation_uses_output_parser() -> None:
     def invoke(payload: dict[str, object]) -> dict[str, str]:
         del payload
@@ -263,6 +284,36 @@ def test_streaming_invocation_emits_sse_tokens_and_done() -> None:
             saw_done = True
     assert "".join(tokens) == "Hello, world!"
     assert saw_done
+
+
+@pytest.mark.parametrize(
+    ("checkpointed", "options"),
+    [
+        (False, None),
+        (True, None),
+        (False, ResponsesServerOptions(steerable_conversations=True)),
+        (True, ResponsesServerOptions(resilient_background=True)),
+    ],
+    ids=["direct", "direct-checkpointed", "steering", "resilient"],
+)
+def test_streaming_invocation_emits_whole_ai_message(
+    checkpointed: bool,
+    options: ResponsesServerOptions | None,
+) -> None:
+    graph = make_checkpointed_echo_graph() if checkpointed else make_echo_graph()
+    server = InvocationsHostServer(graph, options=options)
+
+    with _client(server) as client:
+        resp = client.post("/invocations", json={"message": "hi", "stream": True})
+
+    assert resp.status_code == 200, resp.text
+    tokens = [
+        json.loads(line.removeprefix("data: "))["token"]
+        for line in resp.text.splitlines()
+        if line.startswith('data: {"token"')
+    ]
+    assert tokens == ["Echo: hi"]
+    assert "event: done" in resp.text
 
 
 def test_session_id_is_propagated_to_response_headers() -> None:

@@ -2,9 +2,11 @@ import asyncio
 import json
 import logging
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple, cast
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple, cast
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -1410,6 +1412,200 @@ def test_agent_span_accumulates_usage_tokens() -> None:
     attrs = agent_span.attributes
     assert attrs.get(tracing.Attrs.USAGE_INPUT_TOKENS) == 12
     assert attrs.get(tracing.Attrs.USAGE_OUTPUT_TOKENS) == 6
+
+
+def _llm_result_with_usage(input_tokens: int, output_tokens: int) -> LLMResult:
+    return LLMResult(
+        generations=[[ChatGeneration(message=AIMessage(content="ok"))]],
+        llm_output={
+            "token_usage": {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+            }
+        },
+    )
+
+
+def _run_concurrent_usage_write(
+    monkeypatch: pytest.MonkeyPatch,
+    tracer: tracing.AzureAIOpenTelemetryTracer,
+    target_run_id: Any,
+    attr_key: str,
+    first_fn: Callable[[], Any],
+    second_fn: Callable[[], Any],
+) -> None:
+    paused = threading.Event()
+    release = threading.Event()
+    orig_lock = tracer._lock
+
+    class _ContentionSignalingLock:
+        def __enter__(self) -> bool:
+            if not orig_lock.acquire(blocking=False):
+                release.set()
+                assert orig_lock.acquire(timeout=5.0)
+            return True
+
+        def __exit__(self, *args: Any) -> None:
+            orig_lock.release()
+
+    monkeypatch.setattr(tracer, "_lock", _ContentionSignalingLock())
+    target_span = tracer._spans[str(target_run_id)].span
+    orig_set_attribute = target_span.set_attribute
+
+    def coordinated_set_attribute(key: str, value: Any) -> None:
+        if key == attr_key and not paused.is_set():
+            paused.set()
+            assert release.wait(timeout=5.0)
+        orig_set_attribute(key, value)
+
+    monkeypatch.setattr(target_span, "set_attribute", coordinated_set_attribute)
+
+    def run_second() -> None:
+        try:
+            second_fn()
+        finally:
+            release.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(first_fn)
+        try:
+            assert paused.wait(timeout=5.0)
+            second = pool.submit(run_second)
+            first.result(timeout=5.0)
+            second.result(timeout=5.0)
+        finally:
+            release.set()
+
+
+def test_concurrent_sibling_models_aggregate_nested_agent_usage(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracer = tracing.AzureAIOpenTelemetryTracer(auto_configure_azure_monitor=False)
+    outer_run, inner_run = uuid4(), uuid4()
+    llm_one, llm_two = uuid4(), uuid4()
+    prompts = cast(List[str], [{"role": "user", "content": "hi"}])
+
+    tracer.on_chain_start(
+        {},
+        {},
+        run_id=outer_run,
+        metadata={"otel_agent_span": True, "agent_name": "outer"},
+    )
+    tracer.on_chain_start(
+        {},
+        {},
+        run_id=inner_run,
+        parent_run_id=outer_run,
+        metadata={"otel_agent_span": True, "agent_name": "inner"},
+    )
+    for llm_run in (llm_one, llm_two):
+        tracer.on_llm_start(
+            {"kwargs": {"model": "gpt-4o"}},
+            prompts,
+            run_id=llm_run,
+            parent_run_id=inner_run,
+            invocation_params={"model": "gpt-4o"},
+        )
+
+    _run_concurrent_usage_write(
+        monkeypatch,
+        tracer,
+        inner_run,
+        tracing.Attrs.USAGE_INPUT_TOKENS,
+        lambda: tracer.on_llm_end(
+            _llm_result_with_usage(2, 10), run_id=llm_one, parent_run_id=inner_run
+        ),
+        lambda: tracer.on_llm_end(
+            _llm_result_with_usage(3, 20), run_id=llm_two, parent_run_id=inner_run
+        ),
+    )
+
+    tracer.on_chain_end({}, run_id=inner_run, parent_run_id=outer_run)
+    tracer.on_chain_end({}, run_id=outer_run)
+
+    agent_usage = {
+        s.name: (
+            (s.attributes or {}).get(tracing.Attrs.USAGE_INPUT_TOKENS),
+            (s.attributes or {}).get(tracing.Attrs.USAGE_OUTPUT_TOKENS),
+        )
+        for s in span_exporter.get_finished_spans()
+        if s.name.startswith("invoke_agent ")
+    }
+    assert agent_usage == {
+        "invoke_agent inner": (5, 30),
+        "invoke_agent outer": (5, 30),
+    }
+
+
+def test_concurrent_child_agents_propagate_usage_without_double_counting(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracer = tracing.AzureAIOpenTelemetryTracer(auto_configure_azure_monitor=False)
+    outer_run, branch_a, branch_b = uuid4(), uuid4(), uuid4()
+    prompts = cast(List[str], [{"role": "user", "content": "hi"}])
+
+    tracer.on_chain_start(
+        {},
+        {},
+        run_id=outer_run,
+        metadata={"otel_agent_span": True, "agent_name": "outer"},
+    )
+    for branch_run, name, direct_in, direct_out, llm_in, llm_out in (
+        (branch_a, "branch-a", 4, 6, 2, 10),
+        (branch_b, "branch-b", 5, 8, 3, 20),
+    ):
+        tracer.on_chain_start(
+            {},
+            {},
+            run_id=branch_run,
+            parent_run_id=outer_run,
+            metadata={
+                "otel_agent_span": True,
+                "agent_name": name,
+                tracing.Attrs.USAGE_INPUT_TOKENS: direct_in,
+                tracing.Attrs.USAGE_OUTPUT_TOKENS: direct_out,
+            },
+        )
+        llm_run = uuid4()
+        tracer.on_llm_start(
+            {"kwargs": {"model": "gpt-4o"}},
+            prompts,
+            run_id=llm_run,
+            parent_run_id=branch_run,
+            invocation_params={"model": "gpt-4o"},
+        )
+        tracer.on_llm_end(
+            _llm_result_with_usage(llm_in, llm_out),
+            run_id=llm_run,
+            parent_run_id=branch_run,
+        )
+
+    _run_concurrent_usage_write(
+        monkeypatch,
+        tracer,
+        outer_run,
+        tracing.Attrs.USAGE_OUTPUT_TOKENS,
+        lambda: tracer.on_chain_end({}, run_id=branch_a, parent_run_id=outer_run),
+        lambda: tracer.on_chain_end({}, run_id=branch_b, parent_run_id=outer_run),
+    )
+
+    tracer.on_chain_end({}, run_id=outer_run)
+
+    agent_usage = {
+        s.name: (
+            (s.attributes or {}).get(tracing.Attrs.USAGE_INPUT_TOKENS),
+            (s.attributes or {}).get(tracing.Attrs.USAGE_OUTPUT_TOKENS),
+        )
+        for s in span_exporter.get_finished_spans()
+        if s.name.startswith("invoke_agent ")
+    }
+    assert agent_usage == {
+        "invoke_agent branch-a": (6, 16),
+        "invoke_agent branch-b": (8, 28),
+        "invoke_agent outer": (14, 44),
+    }
 
 
 def test_streaming_token_event(monkeypatch: pytest.MonkeyPatch) -> None:

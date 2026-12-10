@@ -1611,6 +1611,20 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         if input_tokens is None and output_tokens is None and total_tokens is None:
             return
 
+        with self._lock:
+            self._accumulate_usage_to_agent_spans_locked(
+                record, input_tokens, output_tokens, total_tokens
+            )
+
+    def _accumulate_usage_to_agent_spans_locked(
+        self,
+        record: _SpanRecord,
+        input_tokens: Optional[int],
+        output_tokens: Optional[int],
+        total_tokens: Optional[int],
+    ) -> None:
+        # Caller holds self._lock so ancestor totals, child_usage_propagated,
+        # and span.set_attribute updates stay ordered across sibling threads.
         parent_key = record.parent_run_id or self._run_parent_override.get(
             record.run_id
         )
@@ -1707,6 +1721,10 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
     def _propagate_agent_usage_totals(self, record: _SpanRecord) -> None:
         if record.operation != "invoke_agent":
             return
+        with self._lock:
+            self._propagate_agent_usage_totals_locked(record)
+
+    def _propagate_agent_usage_totals_locked(self, record: _SpanRecord) -> None:
         parent_key = record.parent_run_id or self._run_parent_override.get(
             record.run_id
         )
@@ -1748,7 +1766,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         if delta_input is None and delta_output is None and delta_total is None:
             return
 
-        self._accumulate_usage_to_agent_spans(
+        self._accumulate_usage_to_agent_spans_locked(
             record, delta_input, delta_output, delta_total
         )
 
@@ -2955,8 +2973,8 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             span_record.stash["suppress_conversation_id"] = True
         if _is_model_operation(operation):
             span_record.stash["started_at"] = time.perf_counter()
-        self._spans[run_key] = span_record
         with self._lock:
+            self._spans[run_key] = span_record
             self._run_parent_override[run_key] = resolved_parent_key
         if thread_key:
             span_record.stash["thread_id"] = thread_key
@@ -2977,7 +2995,8 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         status: Optional[Status] = None,
         error: Optional[BaseException] = None,
     ) -> None:
-        record = self._spans.pop(str(run_id), None)
+        with self._lock:
+            record = self._spans.pop(str(run_id), None)
         if not record:
             return
         if error is not None:
