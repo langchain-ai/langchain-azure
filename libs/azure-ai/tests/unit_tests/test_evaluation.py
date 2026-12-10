@@ -441,7 +441,7 @@ class TestTracerEvalEvent:
     the Logs API is not available.
     """
 
-    def _make_tracer(self) -> Any:
+    def _make_tracer(self, *, enable_content_recording: bool = True) -> Any:
         with patch(
             "langchain_azure_ai.callbacks.tracers.inference_tracing.configure_azure_monitor"
         ):
@@ -451,7 +451,7 @@ class TestTracerEvalEvent:
 
             return AzureAIOpenTelemetryTracer(
                 connection_string=None,
-                enable_content_recording=True,
+                enable_content_recording=enable_content_recording,
             )
 
     def test_emit_with_no_spans_logs_warning(self) -> None:
@@ -574,8 +574,9 @@ class TestTracerEvalEvent:
         mock_span_2.add_event.assert_called_once()
         mock_span_1.add_event.assert_not_called()
 
-    def test_emit_attributes_content(self) -> None:
-        tracer = self._make_tracer()
+    @pytest.mark.parametrize("enable_content_recording", [True, False])
+    def test_emit_attributes_content(self, enable_content_recording: bool) -> None:
+        tracer = self._make_tracer(enable_content_recording=enable_content_recording)
 
         mock_span = MagicMock()
         from langchain_azure_ai.callbacks.tracers.inference_tracing import (
@@ -602,8 +603,11 @@ class TestTracerEvalEvent:
         assert attrs[Attrs.EVALUATION_NAME] == "task_adherence"
         assert attrs[Attrs.EVALUATION_SCORE_VALUE] == 3.0
         assert attrs[Attrs.EVALUATION_SCORE_LABEL] == "fail"
-        assert attrs[Attrs.EVALUATION_EXPLANATION] == "Missing risk section"
         assert attrs[Attrs.RESPONSE_ID] == "resp-123"
+        if enable_content_recording:
+            assert attrs[Attrs.EVALUATION_EXPLANATION] == "Missing risk section"
+        else:
+            assert Attrs.EVALUATION_EXPLANATION not in attrs
 
     def test_logs_api_activates_span_context(self) -> None:
         """The Logs API path should activate the target span's context
