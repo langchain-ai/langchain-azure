@@ -26,8 +26,10 @@ class AzureAIOpenAIApiChatModel(ChatOpenAI):
     unified authentication, single configuration, and seamless integration
     with other Azure services.
 
-    By default, this class uses Responses API. Set `use_responses_api=False`
-    to disable it and use the standard chat completions API instead.
+    Set ``use_responses_api=True`` for the Responses API or ``False`` for Chat
+    Completions. If omitted, Responses is the default with a project endpoint,
+    an Entra credential, or ``credential`` plus a resolved API version.
+    Otherwise (or if set to ``None``), ``ChatOpenAI`` selects the API.
 
     **Project-endpoint pattern (recommended for Azure AI Foundry):**
 

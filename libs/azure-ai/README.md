@@ -133,9 +133,9 @@ from langchain_azure_ai.chat_models import AzureAIOpenAIApiChatModel
 
 model = AzureAIOpenAIApiChatModel(
     endpoint="https://{your-resource-name}.services.ai.azure.com/openai/v1",
-    # With DefaultAzureCredential(), explicitly set use_responses_api=False.
     credential="your-api-key",
     model="Mistral-Large-3",  # your model deployment name
+    use_responses_api=False,
 )
 
 model.invoke("Translate 'hi!' from English into Italian.").pretty_print()
