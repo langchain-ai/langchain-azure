@@ -26,8 +26,17 @@ class AzureAIOpenAIApiChatModel(ChatOpenAI):
     unified authentication, single configuration, and seamless integration
     with other Azure services.
 
-    By default, this class uses Responses API. Set `use_responses_api=False`
-    to disable it and use the standard chat completions API instead.
+    Set ``use_responses_api=True`` to use the Responses API or
+    ``use_responses_api=False`` to use Chat Completions explicitly.  For
+    backwards compatibility when ``use_responses_api`` is omitted,
+    project-endpoint configurations, direct endpoints with Entra token
+    credentials, and direct endpoints with ``credential`` plus a resolved
+    ``api_version`` (including via ``AZURE_OPENAI_API_VERSION``) default to
+    the Responses API; other paths (such as an unversioned direct API key)
+    defer to :class:`~langchain_openai.ChatOpenAI`, where ordinary requests
+    normally use Chat Completions.  Explicit ``use_responses_api=None`` is
+    preserved on all paths and uses upstream ``ChatOpenAI`` selection based
+    on model/request options (not backend capability detection).
 
     **Project-endpoint pattern (recommended for Azure AI Foundry):**
 
@@ -157,14 +166,6 @@ class AzureAIOpenAIApiChatModel(ChatOpenAI):
     clients directly (i.e. when ``endpoint`` is provided together with a
     ``credential``)."""
 
-    use_responses_api: Optional[bool] = Field(default=True)
-    """Whether to use the Responses API instead of the Chat Completions API.
-
-    Defaults to ``True``. Set to ``False`` to use the Chat Completions API
-    (for example, with models that do not support the Responses API), or
-    ``None`` to defer to :class:`~langchain_openai.ChatOpenAI` auto-detection.
-    """
-
     @model_validator(mode="before")
     @classmethod
     def _configure_clients(cls, values: Any) -> Any:
@@ -197,6 +198,7 @@ class AzureAIOpenAIApiChatModel(ChatOpenAI):
             values["async_client"] = async_openai.chat.completions
             values["root_client"] = sync_openai
             values["root_async_client"] = async_openai
+            values.setdefault("use_responses_api", True)
 
         return values
 

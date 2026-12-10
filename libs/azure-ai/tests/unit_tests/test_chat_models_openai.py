@@ -4,9 +4,10 @@ import importlib
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import httpx
 import openai
 import pytest
-from azure.core.credentials import AccessToken, AzureKeyCredential, TokenCredential
+from azure.core.credentials import AccessToken, TokenCredential
 from langchain_core.messages import ChatMessage, HumanMessage, SystemMessage
 
 from langchain_azure_ai.chat_models.openai import AzureAIOpenAIApiChatModel
@@ -326,79 +327,113 @@ class TestPrebuiltClientOptions:
             assert client._custom_query["foo"] == "bar"
 
 
-class TestUseResponsesApiDefault:
-    """use_responses_api should default to True across all auth/client paths."""
+_OPENAI_ENV_VARS = (
+    "AZURE_AI_PROJECT_ENDPOINT",
+    "FOUNDRY_PROJECT_ENDPOINT",
+    "AZURE_AI_OPENAI_ENDPOINT",
+    "AZURE_OPENAI_ENDPOINT",
+    "AZURE_OPENAI_API_VERSION",
+    "AZURE_OPENAI_DEPLOYMENT_NAME",
+    "LC_OUTPUT_VERSION",
+    "OPENAI_API_KEY",
+    "OPENAI_API_BASE",
+    "OPENAI_BASE_URL",
+    "OPENAI_PROXY",
+)
+
+
+async def _capture_dispatch_paths(model: AzureAIOpenAIApiChatModel) -> list[str]:
+    """Capture sync and async request paths via a non-retryable mock HTTP response."""
+    paths: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(404, json={"error": {"message": "stop"}}, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as sync_http:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond)
+        ) as async_http:
+            sync_client = model.root_client.with_options(http_client=sync_http)
+            async_client = model.root_async_client.with_options(http_client=async_http)
+            model.root_client = sync_client
+            model.client = sync_client.chat.completions
+            model.root_async_client = async_client
+            model.async_client = async_client.chat.completions
+
+            with pytest.raises(openai.NotFoundError):
+                model.invoke([HumanMessage(content="hi")])
+            with pytest.raises(openai.NotFoundError):
+                await model.ainvoke([HumanMessage(content="hi")])
+
+    return paths
+
+
+class TestUseResponsesApiSelection:
+    """Verify sync/async API routing for omitted and explicit use_responses_api."""
 
     @pytest.mark.parametrize(
-        "kwargs",
+        ("kwargs", "expected_path"),
         [
-            {"endpoint": _SERVICE_ENDPOINT, "credential": "fake-key"},
-            {
-                "endpoint": _SERVICE_ENDPOINT,
-                "credential": AzureKeyCredential("fake-key"),
-            },
-            {
-                "endpoint": _SERVICE_ENDPOINT,
-                "credential": "fake-key",
-                "api_version": "2025-01-01",
-            },
-            {
-                "endpoint": _SERVICE_ENDPOINT,
-                "credential": _FakeTokenCredential(),
-            },
-            {
-                "project_endpoint": _PROJECT_ENDPOINT,
-                "credential": _FakeTokenCredential(),
-            },
-            {
-                "openai_api_base": _SERVICE_ENDPOINT,
-                "api_key": "fake-key",
-            },
+            (
+                {"endpoint": _SERVICE_ENDPOINT, "credential": "fake-key"},
+                "/openai/v1/chat/completions",
+            ),
+            (
+                {"endpoint": _SERVICE_ENDPOINT, "credential": _FakeTokenCredential()},
+                "/openai/v1/responses",
+            ),
+            (
+                {
+                    "endpoint": _SERVICE_ENDPOINT,
+                    "credential": _FakeTokenCredential(),
+                    "use_responses_api": False,
+                    "output_version": "responses/v1",
+                },
+                "/openai/v1/chat/completions",
+            ),
+            (
+                {
+                    "endpoint": _SERVICE_ENDPOINT,
+                    "credential": _FakeTokenCredential(),
+                    "use_responses_api": None,
+                },
+                "/openai/v1/chat/completions",
+            ),
+            (
+                {
+                    "endpoint": _SERVICE_ENDPOINT,
+                    "credential": "fake-key",
+                    "output_version": "responses/v1",
+                },
+                "/openai/v1/responses",
+            ),
+            (
+                {
+                    "endpoint": _SERVICE_ENDPOINT,
+                    "credential": "fake-key",
+                    "use_responses_api": True,
+                },
+                "/openai/v1/responses",
+            ),
         ],
         ids=[
-            "endpoint_str_key",
-            "endpoint_azure_key_credential",
-            "endpoint_key_api_version",
-            "endpoint_token_credential",
-            "project_endpoint_token_credential",
-            "direct_openai_kwargs",
+            "direct_key_omitted",
+            "prebuilt_entra_omitted",
+            "explicit_false_overrides_prebuilt_and_hint",
+            "prebuilt_explicit_none_without_hint",
+            "direct_key_omitted_with_hint",
+            "direct_key_explicit_true",
         ],
     )
-    def test_defaults_to_true_for_all_paths(self, kwargs: dict) -> None:
-        with patch("langchain_azure_ai._resources.AIProjectClient") as mock_project:
-            mock_project.return_value.get_openai_client.return_value = openai.OpenAI(
-                api_key="unused", base_url=_SERVICE_ENDPOINT
-            )
-            m = AzureAIOpenAIApiChatModel(model="gpt-4o", **kwargs)
+    async def test_api_routing(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        kwargs: dict[str, Any],
+        expected_path: str,
+    ) -> None:
+        for var in _OPENAI_ENV_VARS:
+            monkeypatch.delenv(var, raising=False)
 
-        assert m.use_responses_api is True
-        payload = m._get_request_payload([HumanMessage(content="hi")])
-        assert "input" in payload
-        assert "messages" not in payload
-
-    @pytest.mark.parametrize(
-        "kwargs",
-        [
-            {"endpoint": _SERVICE_ENDPOINT, "credential": "fake-key"},
-            {"endpoint": _SERVICE_ENDPOINT, "credential": _FakeTokenCredential()},
-        ],
-        ids=["endpoint_str_key", "endpoint_token_credential"],
-    )
-    def test_explicit_false_disables_responses_api(self, kwargs: dict) -> None:
-        m = AzureAIOpenAIApiChatModel(model="gpt-4o", use_responses_api=False, **kwargs)
-        assert m.use_responses_api is False
-        payload = m._get_request_payload([HumanMessage(content="hi")])
-        assert "messages" in payload
-        assert "input" not in payload
-
-    @pytest.mark.parametrize(
-        "kwargs",
-        [
-            {"endpoint": _SERVICE_ENDPOINT, "credential": "fake-key"},
-            {"endpoint": _SERVICE_ENDPOINT, "credential": _FakeTokenCredential()},
-        ],
-        ids=["endpoint_str_key", "endpoint_token_credential"],
-    )
-    def test_explicit_none_is_preserved(self, kwargs: dict) -> None:
-        m = AzureAIOpenAIApiChatModel(model="gpt-4o", use_responses_api=None, **kwargs)
-        assert m.use_responses_api is None
+        model = AzureAIOpenAIApiChatModel(model="gpt-4o", **kwargs)
+        assert await _capture_dispatch_paths(model) == [expected_path, expected_path]
