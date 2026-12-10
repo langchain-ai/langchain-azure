@@ -10,6 +10,7 @@ import errno
 import json
 import threading
 import uuid
+from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,7 +35,7 @@ from azure.ai.agentserver.responses import (
     ResponsesAgentServerHost,
     ResponsesServerOptions,
 )
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.runnables import RunnableLambda
 from langgraph.types import Command, Interrupt
 from starlette.requests import Request
@@ -220,6 +221,26 @@ def test_non_streaming_invocation_accepts_runnable_without_builder() -> None:
         resp = client.post("/invocations", json={"message": "hi"})
     assert resp.status_code == 200, resp.text
     assert resp.json() == {"response": "Runnable response"}
+
+
+def test_streaming_invocation_accepts_runnable_without_builder() -> None:
+    async def stream(payload: dict[str, object]) -> AsyncIterator[AIMessageChunk]:
+        del payload
+        for token in ["Runnable", " response"]:
+            yield AIMessageChunk(content=token)
+
+    server = InvocationsHostServer(RunnableLambda(stream))
+    with _client(server) as client:
+        resp = client.post("/invocations", json={"message": "hi", "stream": True})
+
+    assert resp.status_code == 200, resp.text
+    tokens = [
+        json.loads(line.removeprefix("data: "))["token"]
+        for line in resp.text.splitlines()
+        if line.startswith('data: {"token"')
+    ]
+    assert tokens == ["Runnable", " response"]
+    assert "event: done" in resp.text
 
 
 def test_non_streaming_invocation_uses_output_parser() -> None:
