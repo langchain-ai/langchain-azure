@@ -213,14 +213,13 @@ def build_messages_input(
     item lists yield an empty messages list — callers should typically have
     at least one user message before invoking the graph.
 
-    Incomplete tool-call sequences are filtered out: any ``AIMessage`` with
-    unanswered ``tool_calls`` and any orphan ``ToolMessage`` (whose
-    ``tool_call_id`` has no matching preceding ``AIMessage.tool_calls``
-    entry) are dropped. This prevents poisoned conversation history —
-    e.g. one containing a ``function_call_output`` from a prior failed
-    request — from producing a message list the chat model would reject
-    ("messages with role 'tool' must be a response to a preceding message
-    with 'tool_calls'").
+    Incomplete tool-call sequences are filtered out: any ``AIMessage`` whose
+    ``tool_calls`` are not answered by contiguous ``ToolMessage`` responses,
+    and any orphan or out-of-order ``ToolMessage``, are dropped. This prevents
+    poisoned conversation history — e.g. one containing a
+    ``function_call_output`` from a prior failed request — from producing a
+    message list the chat model would reject ("messages with role 'tool' must
+    be a response to a preceding message with 'tool_calls'").
 
     Args:
         items: Resolved input items from the request.
@@ -245,45 +244,55 @@ def build_messages_input(
 def _filter_incomplete_tool_calls(messages: Sequence[AnyMessage]) -> list[AnyMessage]:
     """Drop incomplete tool-call sequences from a message list.
 
-    Walks the messages once and keeps only those that participate in a
-    matched ``AIMessage.tool_calls`` ↔ ``ToolMessage`` pair (or aren't
-    tool-call related at all). Specifically:
+    Keeps only contiguous, matched ``AIMessage.tool_calls`` and
+    ``ToolMessage`` groups (or messages that aren't tool-call related).
+    Specifically:
 
-    - An ``AIMessage`` whose ``tool_calls`` are not all answered by a
-      subsequent ``ToolMessage`` is dropped.
-    - A ``ToolMessage`` whose ``tool_call_id`` has no matching prior
-      ``AIMessage.tool_calls`` entry is dropped.
+    - An ``AIMessage`` is kept only when each distinct call ID has exactly
+      one response in the immediately following ``ToolMessage`` group.
+    - Any orphan, out-of-order, or duplicate ``ToolMessage`` is dropped.
 
     This mirrors the defensive filter used by
     ``azure-ai-agentserver-langgraph``.
     """
-    tool_responses: set[str] = set()
-    for msg in messages:
-        if isinstance(msg, ToolMessage):
-            call_id = getattr(msg, "tool_call_id", None)
-            if isinstance(call_id, str) and call_id:
-                tool_responses.add(call_id)
-
-    valid_tool_calls: set[str] = set()
     result: list[AnyMessage] = []
-    for msg in messages:
-        if isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
-            call_ids = [
-                _tool_call_id(tc)
-                for tc in msg.tool_calls
-                if _tool_call_id(tc) is not None
-            ]
-            if not call_ids or not all(cid in tool_responses for cid in call_ids):
-                continue
-            valid_tool_calls.update(call_ids)  # type: ignore[arg-type]
+    index = 0
+    while index < len(messages):
+        msg = messages[index]
+        if not isinstance(msg, AIMessage) or not getattr(msg, "tool_calls", None):
+            if not isinstance(msg, ToolMessage):
+                result.append(msg)
+            index += 1
+            continue
+
+        call_ids = [_tool_call_id(call) for call in msg.tool_calls]
+        valid_call_ids = [
+            call_id for call_id in call_ids if isinstance(call_id, str) and call_id
+        ]
+        response_end = index + 1
+        while response_end < len(messages) and isinstance(
+            messages[response_end], ToolMessage
+        ):
+            response_end += 1
+        responses = messages[index + 1 : response_end]
+        response_counts: dict[str, int] = {}
+        for response in responses:
+            call_id = getattr(response, "tool_call_id", None)
+            if isinstance(call_id, str) and call_id:
+                response_counts[call_id] = response_counts.get(call_id, 0) + 1
+
+        if (
+            len(valid_call_ids) == len(call_ids)
+            and len(set(valid_call_ids)) == len(valid_call_ids)
+            and all(response_counts.get(call_id) == 1 for call_id in valid_call_ids)
+        ):
             result.append(msg)
-        elif isinstance(msg, ToolMessage):
-            call_id = getattr(msg, "tool_call_id", None)
-            if not isinstance(call_id, str) or call_id not in valid_tool_calls:
-                continue
-            result.append(msg)
-        else:
-            result.append(msg)
+            result.extend(
+                response
+                for response in responses
+                if getattr(response, "tool_call_id", None) in valid_call_ids
+            )
+        index = response_end
     return result
 
 

@@ -34,7 +34,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, closing
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 
@@ -60,8 +60,10 @@ except ImportError as exc:
         "`pip install langchain-azure-ai[hosting]`."
     ) from exc
 
+from langchain_core.messages import RemoveMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.graph.message import REMOVE_ALL_MESSAGES, add_messages
 
 from langchain_azure_ai.agents.hosting import (
     HostingFeature,
@@ -79,7 +81,6 @@ from ._converters import (
     HITL_FUNCTION_NAME,
     UsageAccumulator,
     build_messages_input,
-    detect_pending_interrupts,
     emit_interrupts,
     is_messages_state_schema,
     parse_resume_command,
@@ -87,6 +88,8 @@ from ._converters import (
     track_pending_interrupts,
     validate_approval_responses,
 )
+from ._converters._hitl import _get_state_snapshot, _pending_interrupts
+from ._converters._request import _filter_incomplete_tool_calls
 from ._responses import (
     CONVERSATION_CHECKPOINT_KEY,
     METADATA_LANGGRAPH_ROOT_RESPONSE_ID,
@@ -276,6 +279,63 @@ def _message_count(
     skip_call_ids: frozenset[str] = frozenset(),
 ) -> int:
     return len(build_messages_input(items, skip_call_ids=skip_call_ids)["messages"])
+
+
+_ADD_MESSAGES_PARTIAL_FUNC = getattr(cast(Any, add_messages)(), "func", None)
+
+
+def _messages_channel_supports_remove(graph: Any) -> bool:
+    """Return True when the graph's ``messages`` channel uses ``add_messages``."""
+    channels = getattr(graph, "channels", None)
+    if not isinstance(channels, dict):
+        return False
+    channel = channels.get("messages")
+    operator = getattr(channel, "operator", None)
+    if isinstance(operator, partial):
+        operator = operator.func
+    return operator is add_messages or (
+        _ADD_MESSAGES_PARTIAL_FUNC is not None
+        and operator is _ADD_MESSAGES_PARTIAL_FUNC
+    )
+
+
+def _sanitize_checkpointed_graph_input(snapshot: Any | None, graph_input: Any) -> None:
+    if snapshot is None or not isinstance(graph_input, dict):
+        return
+    state = getattr(snapshot, "values", None)
+    if not isinstance(state, dict):
+        return
+    checkpoint_messages = state.get("messages")
+    current_messages = graph_input.get("messages")
+    if not isinstance(checkpoint_messages, Sequence) or not isinstance(
+        current_messages, list
+    ):
+        return
+
+    filtered_messages = _filter_incomplete_tool_calls(checkpoint_messages)
+    retained = {id(message) for message in filtered_messages}
+    removed_messages = [
+        message for message in checkpoint_messages if id(message) not in retained
+    ]
+    if not removed_messages:
+        return
+
+    remove_ids = [
+        message_id
+        for message in removed_messages
+        if isinstance((message_id := getattr(message, "id", None)), str) and message_id
+    ]
+    if len(remove_ids) == len(removed_messages):
+        graph_input["messages"] = [
+            *(RemoveMessage(id=message_id) for message_id in remove_ids),
+            *current_messages,
+        ]
+    else:
+        graph_input["messages"] = [
+            RemoveMessage(id=REMOVE_ALL_MESSAGES),
+            *filtered_messages,
+            *current_messages,
+        ]
 
 
 def _response_field(response: Any, name: str) -> str | None:
@@ -470,6 +530,9 @@ class ResponsesHostServer:
             graph = graph.copy({"checkpointer": _RequestCheckpointSaver(saver)})
         self._graph = graph
         self._graph_has_checkpointer = _uses_langgraph_checkpointer(graph)
+        self._messages_channel_supports_remove = _messages_channel_supports_remove(
+            graph
+        )
         self._enable_response_branching = enable_response_branching
         if enable_response_branching and (
             not self._graph_has_checkpointer
@@ -1235,7 +1298,8 @@ class ResponsesHostServer:
                 if recovering:
                     logger.debug("Recovery: replaying request input")
                 # Detect a pause from a previous turn and try to resume it.
-                pending = await detect_pending_interrupts(self._graph, config)
+                checkpoint_snapshot = await _get_state_snapshot(self._graph, config)
+                pending = _pending_interrupts(checkpoint_snapshot)
                 if pending:
                     _add_request_hosting_features(HostingFeature.HITL)
                     # HITL:
@@ -1282,6 +1346,13 @@ class ResponsesHostServer:
                     graph_input = await self.build_input(
                         request, context, skip_call_ids=consumed_call_ids
                     )
+                    if (
+                        self._graph_has_checkpointer
+                        and self._messages_channel_supports_remove
+                    ):
+                        _sanitize_checkpointed_graph_input(
+                            checkpoint_snapshot, graph_input
+                        )
 
             active_interrupts: list["Interrupt"] = []
             async with _closing_stream(
