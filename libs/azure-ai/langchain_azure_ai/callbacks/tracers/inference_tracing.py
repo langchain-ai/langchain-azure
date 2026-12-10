@@ -577,11 +577,11 @@ def _extract_messages_payload(
 def _scrub_value(value: Any, record_content: bool) -> Any:
     if value is None:
         return None
+    if not record_content:
+        return "[redacted]"
     if isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
-        if not record_content:
-            return "[redacted]"
         stripped = value.strip()
         if stripped and stripped[0] in "{[":
             try:
@@ -589,8 +589,6 @@ def _scrub_value(value: Any, record_content: bool) -> Any:
             except Exception:
                 pass
         return value
-    if not record_content:
-        return "[redacted]"
     if isinstance(value, BaseMessage):
         return {
             "type": value.type,
@@ -2448,11 +2446,12 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
     ) -> Any:
         """Finalize a tool span with results and close it.
 
-        Records the tool output.  If the output is a LangGraph
-        ``Command``-like object, GOTO routing metadata is also captured.
-        A ``ToolMessage`` with ``status="error"`` marks the span as failed,
-        using ``error.type="_OTHER"`` because the original exception type
-        is unavailable.
+        Records the tool output, redacting values (including scalar outputs)
+        when ``enable_content_recording`` is ``False``.  If the output is a
+        LangGraph ``Command``-like object, GOTO routing metadata is also
+        captured.  A ``ToolMessage`` with ``status="error"`` marks the span as
+        failed, using ``error.type="_OTHER"`` because the original exception
+        type is unavailable.
 
         Args:
             output: The tool result (string, dict, ``ToolMessage``, or
@@ -3063,7 +3062,8 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             score_value: Numeric score returned by the evaluator.
             score_label: Human-readable label such as ``"pass"`` or
                 ``"fail"``.
-            explanation: Free-form explanation of the score.
+            explanation: Free-form explanation of the score.  Omitted from the
+                emitted event when ``enable_content_recording`` is ``False``.
             response_id: The ``gen_ai.response.id`` of the completion
                 being evaluated, when available.
             error_type: Set when the evaluation itself errored.
@@ -3101,7 +3101,7 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
             attributes[Attrs.EVALUATION_SCORE_VALUE] = score_value
         if score_label is not None:
             attributes[Attrs.EVALUATION_SCORE_LABEL] = score_label
-        if explanation is not None:
+        if explanation is not None and self._content_recording:
             attributes[Attrs.EVALUATION_EXPLANATION] = explanation
         if response_id is not None:
             attributes[Attrs.RESPONSE_ID] = response_id

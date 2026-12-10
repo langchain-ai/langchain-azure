@@ -534,6 +534,40 @@ async def test_structured_tool_success_span(
     assert not tracer._spans
 
 
+@pytest.mark.parametrize("record_content", [False, True], ids=["redacted", "content"])
+@pytest.mark.parametrize("output", [True, False, 42, 3.14])
+def test_structured_tool_scalar_result_recording(
+    span_exporter: InMemorySpanExporter,
+    record_content: bool,
+    output: Any,
+) -> None:
+    tracer = tracing.AzureAIOpenTelemetryTracer(
+        auto_configure_azure_monitor=False,
+        enable_content_recording=record_content,
+    )
+
+    def return_scalar(value: int) -> Any:
+        return output
+
+    tool = StructuredTool.from_function(
+        return_scalar,
+        name="scalar_tool",
+        description="Return a scalar value.",
+    )
+    result = tool.invoke({"value": 1}, config={"callbacks": [tracer]})
+    assert type(result) is type(output)
+    assert result == output
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.attributes is not None
+    recorded = json.loads(str(span.attributes[tracing.Attrs.TOOL_CALL_RESULT]))
+    if record_content:
+        assert type(recorded) is type(output)
+        assert recorded == output
+    else:
+        assert recorded == "[redacted]"
+
+
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("record_content", [False, True], ids=["redacted", "content"])
 @pytest.mark.parametrize("failure", ["tool_error", "validation_error"])
