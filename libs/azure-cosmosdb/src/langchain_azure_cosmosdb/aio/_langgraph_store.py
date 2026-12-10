@@ -18,6 +18,7 @@ from typing import (
     cast,
 )
 
+import meteorjson
 from azure.cosmos.aio import ContainerProxy as AsyncContainerProxy
 from azure.cosmos.aio import CosmosClient as AsyncCosmosClient
 from azure.cosmos.aio import DatabaseProxy as AsyncDatabaseProxy
@@ -100,7 +101,8 @@ class AsyncCosmosDBStore(AsyncBatchedBaseStore, BaseCosmosDBStore[AsyncCosmosCli
         *,
         database_name: str = "langgraph",
         container_name: str = "store",
-        deserializer: Callable[[str | bytes], dict[str, Any]] | None = None,
+        deserializer: Callable[[bytes | meteorjson.Fragment], dict[str, Any]]
+        | None = None,
         index: CosmosDBIndexConfig | None = None,
         ttl: TTLConfig | None = None,
     ) -> None:
