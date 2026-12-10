@@ -55,7 +55,7 @@ The `langchain-azure-ai` package connects LangChain, LangGraph, and Deep Agents 
 This package includes:
 
 * **Calling Microsoft Foundry models:** use the [chat model integrations](https://github.com/langchain-ai/langchain-azure/tree/main/libs/azure-ai/langchain_azure_ai/chat_models) via the [Responses API](#responses-api), [Chat Completions API](#chat-completions-api), or [Anthropic Messages API](#anthropic-messages-api), or use [Decision models](#decision-models) (`langchain_azure_ai.decisions`).
-* **Accessing agents on Microsoft Foundry Agent Service:** use [managed agents](https://github.com/langchain-ai/langchain-azure/tree/main/libs/azure-ai/langchain_azure_ai/agents) as nodes in your graph.
+* **Accessing agents on Microsoft Foundry Agent Service:** use [Foundry prompt agents](https://github.com/langchain-ai/langchain-azure/tree/main/libs/azure-ai/langchain_azure_ai/agents) as nodes in your graph.
 * **Applying Content Safety guardrails via middleware:** check agent, model, and tool inputs and outputs with [Microsoft Foundry Content Safety](https://github.com/langchain-ai/langchain-azure/tree/main/libs/azure-ai/langchain_azure_ai/agents/middleware).
 * **Hosting LangGraph agents on Microsoft Foundry (server):** serve your own [LangGraph agents on Microsoft Foundry](https://github.com/langchain-ai/langchain-azure/tree/main/libs/azure-ai/langchain_azure_ai/agents/hosting) through Responses or Invocations HTTP endpoints.
 * **Storing long-term memory:** capture and retrieve cross-session memories with [Foundry Memory (experimental)](#storing-long-term-memory-with-foundry-memory).
@@ -250,7 +250,11 @@ document_vectors = embeddings.embed_documents(
 
 ### Accessing agents on Microsoft Foundry Agent Service
 
-Create a managed Foundry agent and add it as a LangGraph node.
+Create or reference a Microsoft Foundry prompt agent and add it as a LangGraph node.
+`AgentServiceFactory` (including `get_agent_node`) currently supports Foundry prompt
+agents only. To invoke a deployed Foundry hosted agent from Python, use
+`AIProjectClient.get_openai_client(agent_name="<agent-name>")` with
+`azure-ai-projects>=2.3.0`.
 
 For local development, install the package and sign in:
 

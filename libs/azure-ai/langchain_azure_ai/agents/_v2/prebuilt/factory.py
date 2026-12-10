@@ -303,14 +303,19 @@ def _make_agent_routing_condition(
 
 
 class AgentServiceFactory(BaseModel):
-    """Builds agent nodes from agents running in Azure AI Foundry.
+    """Builds agent nodes from prompt agents running in Azure AI Foundry.
 
-    You can create or deploy agents in the Azure AI Foundry Agent
-    Service and then reference agents from LangGraph to compose complex
-    workflows.  This factory provides methods to create new agents in the
-    foundry and to get references to existing agents as LangGraph nodes.
+    You can create prompt agents in the Azure AI Foundry Agent Service and then
+    reference them from LangGraph to compose complex workflows. This factory
+    provides methods to create new prompt agents in Foundry and to get
+    references to existing prompt agents as LangGraph nodes.
 
-    To reference an existing agent version in the foundry, use:
+    This factory (including :meth:`get_agent_node`) currently supports Foundry
+    prompt agents only. To invoke a deployed Foundry hosted agent, use
+    ``AIProjectClient.get_openai_client(agent_name="<agent-name>")`` with
+    ``azure-ai-projects>=2.3.0``.
+
+    To reference an existing prompt agent version in Foundry, use:
 
     ```python
     from langchain_azure_ai.agents import AgentServiceFactory
@@ -487,11 +492,18 @@ class AgentServiceFactory(BaseModel):
         extra_headers: Optional[Dict[str, str]] = None,
         trace: bool = False,
     ) -> ResponsesAgentNode:
-        """Get a reference to an existing agent version as a ResponsesAgentNode.
+        """Get a reference to an existing prompt agent version as a ResponsesAgentNode.
+
+        This method currently supports Foundry prompt agents only, invoking the
+        agent through the project-level OpenAI client with an
+        ``agent_reference`` payload. To invoke a deployed Foundry hosted agent,
+        use ``AIProjectClient.get_openai_client(agent_name="<agent-name>")``
+        with ``azure-ai-projects>=2.3.0``.
 
         Args:
-            name: The name of the agent.
-            version: The version of the agent.  If None, the latest version is used.
+            name: The name of the prompt agent.
+            version: The version of the prompt agent. If None, the latest version
+                is used.
             extra_headers: Optional dict of extra HTTP headers to include in requests
                 to the agent.  This can be used to pass custom information to the agent
                 service, and will be included in the metadata of the agent node for
@@ -499,7 +511,7 @@ class AgentServiceFactory(BaseModel):
             trace: Whether to enable tracing.
 
         Returns:
-            A ResponsesAgentNode referencing the specified agent version.
+            A ResponsesAgentNode referencing the specified prompt agent version.
         """
         client = self._initialize_client()
         return ResponsesAgentNode(
