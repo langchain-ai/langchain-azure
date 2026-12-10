@@ -22,7 +22,6 @@ from typing import (
     cast,
 )
 
-import orjson
 from azure.cosmos import ContainerProxy, CosmosClient, DatabaseProxy, PartitionKey
 from azure.cosmos.exceptions import CosmosResourceNotFoundError
 from azure.identity import DefaultAzureCredential
@@ -106,7 +105,7 @@ class BaseCosmosDBStore(Generic[C]):
     """Shared query/logic between sync and async Cosmos DB stores."""
 
     conn: C
-    _deserializer: Callable[[bytes | orjson.Fragment], dict[str, Any]] | None
+    _deserializer: Callable[[str | bytes], dict[str, Any]] | None
     index_config: CosmosDBIndexConfig | None
 
     def _make_doc_id(self, namespace: tuple[str, ...], key: str) -> str:
@@ -409,7 +408,7 @@ class CosmosDBStore(BaseStore, BaseCosmosDBStore[CosmosClient]):
         *,
         database_name: str = "langgraph",
         container_name: str = "store",
-        deserializer: Callable[[bytes | orjson.Fragment], dict[str, Any]] | None = None,
+        deserializer: Callable[[str | bytes], dict[str, Any]] | None = None,
         index: CosmosDBIndexConfig | None = None,
         ttl: TTLConfig | None = None,
     ) -> None:

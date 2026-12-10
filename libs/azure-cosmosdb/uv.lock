@@ -1204,7 +1204,6 @@ dependencies = [
     { name = "langgraph-checkpoint" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "orjson" },
 ]
 
 [package.dev-dependencies]
@@ -1250,7 +1249,6 @@ requires-dist = [
     { name = "langgraph", specifier = ">=1.0.0" },
     { name = "langgraph-checkpoint", specifier = ">=4.1.0,<5.0.0" },
     { name = "numpy", specifier = ">=1.26.2" },
-    { name = "orjson", specifier = ">=3.10.1" },
 ]
 
 [package.metadata.requires-dev]
