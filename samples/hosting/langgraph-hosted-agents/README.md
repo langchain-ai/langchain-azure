@@ -288,6 +288,56 @@ hosted-agent runtime.
 > Each sample's `main.py` reads these names directly, so no code
 > changes are required between local-dev and deployed.
 
+### Invoke the Deployed Agent
+
+After deployment, invoke the agent through its dedicated endpoint rather than
+the project-level `/openai/v1/responses` route or a management URL ending in
+`/versions/<n>` (both return HTTP `400` or `404`).
+
+For Python Responses clients, use `azure-ai-projects>=2.3.0` to get an
+agent-scoped OpenAI client:
+
+```python
+import os
+
+from azure.ai.projects import AIProjectClient
+from azure.identity import DefaultAzureCredential
+
+project = AIProjectClient(
+    endpoint=os.environ["FOUNDRY_PROJECT_ENDPOINT"],
+    credential=DefaultAzureCredential(),
+)
+openai_client = project.get_openai_client(agent_name="<agent-name>")
+
+conversation = openai_client.conversations.create()
+response = openai_client.responses.create(
+    input="Hello!",
+    extra_body={"conversation": conversation.id},
+)
+print(response.output_text)
+```
+
+For direct REST or OpenAI SDK calls, use the agent's protocol endpoint
+(note the plural `protocols` segment and `api-version=v1`):
+
+| Protocol / operation | Endpoint URL |
+| --- | --- |
+| Responses | `{project_endpoint}/agents/{name}/endpoint/protocols/openai/responses?api-version=v1` |
+| OpenAI SDK `base_url` | `{project_endpoint}/agents/{name}/endpoint/protocols/openai` (with default query `api-version=v1`) |
+| Conversations | `{project_endpoint}/agents/{name}/endpoint/protocols/openai/conversations?api-version=v1` |
+| Invocations | `{project_endpoint}/agents/{name}/endpoint/protocols/invocations?api-version=v1` |
+
+> **Local vs. Foundry `conversation` IDs:** Local hosts
+> (`http://127.0.0.1:8088/responses`) accept arbitrary strings for
+> `conversation` or `conversation.id`. Deployed Foundry endpoints require
+> platform-created IDs (`conv_...`) from `conversations.create()` (or
+> `POST .../endpoint/protocols/openai/conversations`). Do not pass raw UUIDs or
+> custom strings as `conversation`, and do not send `conversation` and
+> `previous_response_id` in the same request—either triggers HTTP `400` or
+> `404`. Alternatively, omit `conversation` and chain turns with
+> `previous_response_id` (plus `agent_session_id` when later turns need the
+> same sandbox filesystem).
+
 For the full deployment guide, see the [official deployment
 docs](https://learn.microsoft.com/azure/foundry/agents/how-to/deploy-hosted-agent).
 Once deployed, learn more about how to manage deployed agents in the

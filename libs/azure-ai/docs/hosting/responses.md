@@ -149,6 +149,17 @@ the host resolves the parent's conversation or root thread. Threads are scoped
 to the platform user when that identity is available. An in-memory saver keeps
 state within one process; a persistent saver is needed across restarts.
 
+> [!NOTE]
+> Local hosts accept arbitrary strings for `conversation` and
+> `conversation.id`. When hosted in Microsoft Foundry, clients must create
+> conversations through the platform (`openai_client.conversations.create()` or
+> `POST {project_endpoint}/agents/{name}/endpoint/protocols/openai/conversations`)
+> and pass the returned `conv_...` ID. Do not pass client-generated strings or
+> UUIDs, and do not send `conversation` and `previous_response_id` together in
+> the same Foundry request. To target a deployed hosted agent, use
+> `project.get_openai_client(agent_name="<name>")` or
+> `{project_endpoint}/agents/{name}/endpoint/protocols/openai/responses?api-version=v1`.
+
 With `conversation` or steering, ordinary checkpointed continuation uses the
 saved conversation-chain checkpoint. With only `previous_response_id`, it uses
 the checkpoint saved with the completed parent response. When no such checkpoint
@@ -240,7 +251,9 @@ For one pause, routing fields from the emitted SSE events look like this:
 ```
 
 Continue the same conversation with branching disabled. To provide a resume
-value, send a `function_call_output` using the emitted `call_id`:
+value, send a `function_call_output` using the emitted `call_id` (on Foundry,
+`<same-conversation-id>` must be a platform-created `conv_...` ID, or omit
+`conversation` and pass `previous_response_id` instead):
 
 ```json
 {
