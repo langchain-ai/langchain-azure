@@ -27,7 +27,11 @@ from azure.ai.agentserver.core import (
     reset_request_context,
     set_request_context,
 )
-from azure.ai.agentserver.core.streaming import EventStream, streams
+from azure.ai.agentserver.core.streaming import (
+    EventStream,
+    EventStreamClosedError,
+    streams,
+)
 from azure.ai.agentserver.core.tasks import TaskContext
 from azure.ai.agentserver.invocations import InvocationAgentServerHost
 from azure.ai.agentserver.responses import (
@@ -1852,3 +1856,1178 @@ def test_previous_invocation_id_mismatch_returns_conflict() -> None:
 
     assert second.status_code == 409, second.text
     assert "previous_invocation_id" in second.json()["error"]
+
+
+def _parse_invocation_sse(body: str) -> list[tuple[str, dict[str, Any]]]:
+    events: list[tuple[str, dict[str, Any]]] = []
+    event_name = ""
+    for line in body.splitlines():
+        if not line:
+            event_name = ""
+            continue
+        if line.startswith("event:"):
+            event_name = line.split(":", 1)[1].strip()
+        elif line.startswith("data:"):
+            events.append((event_name, json.loads(line.split(":", 1)[1].strip())))
+    return events
+
+
+async def _collect_chunks(iterator: AsyncIterator[bytes]) -> list[bytes]:
+    return [chunk async for chunk in iterator]
+
+
+def _httpx_response(status_code: int) -> Any:
+    import httpx
+
+    return httpx.Response(
+        status_code,
+        request=httpx.Request("POST", "https://example.invalid/v1/invocations"),
+    )
+
+
+def _task_context(
+    invocation_id: str, session_id: str, *, message: str = "hello", stream: bool = True
+) -> TaskContext[dict[str, Any]]:
+    return TaskContext(
+        task_id=session_id,
+        session_id=session_id,
+        input={
+            "invocation_id": invocation_id,
+            "session_id": session_id,
+            "message": message,
+            "stream": stream,
+        },
+        input_id=invocation_id,
+    )
+
+
+def test_map_invocation_error_is_allowlisted_and_static() -> None:
+    import anthropic
+    import httpx
+    import openai
+    from azure.core.exceptions import HttpResponseError
+    from langchain_core.exceptions import ContextOverflowError
+    from pydantic import BaseModel, ValidationError
+
+    from langchain_azure_ai.agents.hosting._invoke_host import _map_invocation_error
+
+    secret = "SECRET-INVOCATION-999"
+
+    class _AdapterOverflowError(ContextOverflowError, openai.BadRequestError):
+        pass
+
+    class _SecretModel(BaseModel):
+        count: int
+
+    try:
+        _SecretModel(count=secret)  # type: ignore[arg-type]
+    except ValidationError as exc:
+        validation_err = exc
+    else:
+        raise AssertionError("Expected ValidationError")
+
+    def _azure(status_code: int) -> HttpResponseError:
+        err = HttpResponseError(message=secret)
+        err.status_code = status_code
+        return err
+
+    req: Any = httpx.Request("POST", f"https://internal.local/{secret}")
+    cases: list[tuple[Exception, str]] = [
+        (ContextOverflowError(secret), "context_length_exceeded"),
+        (
+            _AdapterOverflowError(
+                secret, response=_httpx_response(400), body={"code": "other"}
+            ),
+            "context_length_exceeded",
+        ),
+        (
+            openai.BadRequestError(
+                secret,
+                response=_httpx_response(400),
+                body={"code": "context_length_exceeded", "message": secret},
+            ),
+            "context_length_exceeded",
+        ),
+        (
+            openai.BadRequestError(
+                secret,
+                response=_httpx_response(400),
+                body={"code": "content_filter", "message": secret},
+            ),
+            "content_filter",
+        ),
+        (
+            openai.BadRequestError(
+                secret,
+                response=_httpx_response(400),
+                body={"code": "unsupported_value", "message": secret},
+            ),
+            "unsupported_value",
+        ),
+        (
+            openai.BadRequestError(
+                secret, response=_httpx_response(400), body={"code": "unknown"}
+            ),
+            "invalid_request_error",
+        ),
+        (
+            anthropic.BadRequestError(
+                secret, response=_httpx_response(400), body={"error": {}}
+            ),
+            "invalid_request_error",
+        ),
+        (
+            openai.RateLimitError(secret, response=_httpx_response(429), body={}),
+            "rate_limit_exceeded",
+        ),
+        (
+            anthropic.RateLimitError(secret, response=_httpx_response(429), body={}),
+            "rate_limit_exceeded",
+        ),
+        (_azure(429), "rate_limit_exceeded"),
+        (
+            openai.AuthenticationError(secret, response=_httpx_response(401), body={}),
+            "authentication_error",
+        ),
+        (_azure(401), "authentication_error"),
+        (
+            openai.PermissionDeniedError(
+                secret, response=_httpx_response(403), body={}
+            ),
+            "permission_denied",
+        ),
+        (_azure(403), "permission_denied"),
+        (openai.APITimeoutError(request=req), "timeout"),
+        (httpx.ReadTimeout(secret), "timeout"),
+        (TimeoutError(secret), "timeout"),
+        (validation_err, "validation_error"),
+        (
+            openai.InternalServerError(secret, response=_httpx_response(500), body={}),
+            "internal_error",
+        ),
+        (_azure(500), "internal_error"),
+        (RuntimeError(secret), "internal_error"),
+    ]
+    for case_exc, expected_code in cases:
+        code, message = _map_invocation_error(case_exc)
+        assert code == expected_code
+        assert message
+        assert secret not in message
+
+
+@pytest.mark.parametrize(
+    "failure_stage", ["during_stream", "post_stream_encoding", "close_error"]
+)
+def test_direct_streaming_mid_stream_error_sanitizes_and_closes_raw_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_stage: str,
+) -> None:
+    import openai
+
+    secret = "SECRET-DIRECT-SSE-999"
+    server = InvocationsHostServer(make_checkpointed_echo_graph())
+    raw_closed = False
+
+    class _TrackingStream:
+        def __init__(self) -> None:
+            self._emitted = False
+
+        def __aiter__(self) -> "_TrackingStream":
+            return self
+
+        async def __anext__(self) -> tuple[str, Any]:
+            if not self._emitted:
+                self._emitted = True
+                return ("messages", (AIMessageChunk(content="hello "), {}))
+            if failure_stage == "during_stream":
+                raise openai.RateLimitError(
+                    secret, response=_httpx_response(429), body={"message": secret}
+                )
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            nonlocal raw_closed
+            raw_closed = True
+            if failure_stage == "close_error":
+                raise OSError(secret)
+
+    monkeypatch.setattr(server.graph, "astream", lambda *_, **__: _TrackingStream())
+    if failure_stage == "post_stream_encoding":
+        monkeypatch.setattr(
+            "langchain_azure_ai.agents.hosting._invoke_host.interrupt_output_items",
+            lambda _: [{"type": "function_call", "bad": object()}],
+        )
+
+    with _client(server) as client:
+        resp = client.post("/invocations", json={"message": "hi", "stream": True})
+
+    assert resp.status_code == 200, resp.text
+    assert secret not in resp.text
+    assert raw_closed is True
+    expected_code, expected_msg = (
+        ("rate_limit_exceeded", "An upstream service rate limit was exceeded.")
+        if failure_stage == "during_stream"
+        else ("internal_error", "Internal server error.")
+    )
+    assert _parse_invocation_sse(resp.text) == [
+        ("", {"token": "hello "}),
+        (
+            "error",
+            {"code": expected_code, "message": expected_msg, "error": expected_msg},
+        ),
+    ]
+
+
+async def test_direct_streaming_cancellation_and_pending_items_encoding_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Downstream internal CancelledError (request not cancelled) emits error frame.
+    async def _internal_cancel_runnable(_: Any) -> AsyncIterator[Any]:
+        yield AIMessageChunk(content="hello ")
+        child = asyncio.create_task(asyncio.sleep(10))
+        child.cancel()
+        await child
+
+    runnable_server = InvocationsHostServer(RunnableLambda(_internal_cancel_runnable))
+    internal_body = b"".join(
+        [chunk async for chunk in runnable_server._stream_tokens("hi", {})]
+    ).decode("utf-8")
+    assert _parse_invocation_sse(internal_body) == [
+        ("", {"token": "hello "}),
+        (
+            "error",
+            {
+                "code": "internal_error",
+                "message": "Internal server error.",
+                "error": "Internal server error.",
+            },
+        ),
+    ]
+
+    # 2. Genuine caller cancellation (during stream or bounded close) finishes cleanup.
+    for cancel_during_close in (False, True):
+        server = InvocationsHostServer(make_checkpointed_echo_graph())
+        gate = asyncio.Event()
+        release_close = asyncio.Event()
+        raw_closed = False
+
+        class _BlockingStream:
+            def __init__(self) -> None:
+                self._emitted = False
+
+            def __aiter__(self) -> "_BlockingStream":
+                return self
+
+            async def __anext__(self) -> tuple[str, Any]:
+                if not self._emitted:
+                    self._emitted = True
+                    return ("messages", (AIMessageChunk(content="hello "), {}))
+                if not cancel_during_close:
+                    gate.set()
+                    await asyncio.Event().wait()
+                raise StopAsyncIteration
+
+            async def aclose(self) -> None:
+                nonlocal raw_closed
+                if cancel_during_close:
+                    gate.set()
+                    await release_close.wait()
+                else:
+                    await asyncio.sleep(0.01)
+                raw_closed = True
+
+        monkeypatch.setattr(server.graph, "astream", lambda *_, **__: _BlockingStream())
+        chunks_seen: list[bytes] = []
+
+        async def _consume_until_cancelled(
+            target_server: InvocationsHostServer[Any, Any] = server,
+            sink: list[bytes] = chunks_seen,
+        ) -> None:
+            async for chunk in target_server._stream_tokens({"messages": []}, {}):
+                sink.append(chunk)
+
+        consumer: asyncio.Task[None] = asyncio.create_task(_consume_until_cancelled())
+        await asyncio.wait_for(gate.wait(), timeout=5)
+        assert consumer.cancel() is True
+        if cancel_during_close:
+            await asyncio.sleep(0.01)
+            assert not consumer.done()
+            release_close.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(consumer, timeout=5)
+        assert len(chunks_seen) == 1 and b'"token": "hello "' in chunks_seen[0]
+        assert raw_closed is True
+
+    # 3. Task-affine ContextVar reset succeeds on normal stream completion.
+    from contextvars import ContextVar
+
+    ctx_var: ContextVar[str] = ContextVar("direct_stream_ctx", default="unset")
+    ctx_reset_ok = False
+
+    async def _ctx_gen(*_: Any, **__: Any) -> AsyncIterator[tuple[str, Any]]:
+        nonlocal ctx_reset_ok
+        token = ctx_var.set("active")
+        try:
+            yield ("messages", (AIMessageChunk(content="ctx "), {}))
+        finally:
+            ctx_var.reset(token)
+            ctx_reset_ok = True
+
+    ctx_server = InvocationsHostServer(make_checkpointed_echo_graph())
+    monkeypatch.setattr(ctx_server.graph, "astream", _ctx_gen)
+    ctx_body = b"".join(
+        [chunk async for chunk in ctx_server._stream_tokens({"messages": []}, {})]
+    ).decode("utf-8")
+    assert ctx_reset_ok is True
+    assert _parse_invocation_sse(ctx_body) == [("", {"token": "ctx "}), ("done", {})]
+
+    pending_body = b"".join(
+        [
+            chunk
+            async for chunk in InvocationsHostServer._stream_pending_items(
+                [{"type": "function_call", "bad": object()}]
+            )
+        ]
+    ).decode("utf-8")
+    assert _parse_invocation_sse(pending_body) == [
+        (
+            "error",
+            {
+                "code": "internal_error",
+                "message": "Internal server error.",
+                "error": "Internal server error.",
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["subscribe_error", "premature_eof", "deferred_run", "slow_closed_replay"],
+)
+async def test_stream_task_events_guards_subscriber_error_and_premature_eof(
+    failure_mode: str,
+) -> None:
+    from azure.ai.agentserver.core.tasks import TaskDeferred
+
+    secret = "SECRET-SUBSCRIBER-ERR"
+    subscriber_closed = False
+    stream_closed = False
+
+    class _FakeSubscriber:
+        def __init__(self) -> None:
+            self._emitted = False
+
+        def __aiter__(self) -> "_FakeSubscriber":
+            return self
+
+        async def __anext__(self) -> dict[str, Any]:
+            if not self._emitted:
+                self._emitted = True
+                return {"status": "in_progress", "token": "hi "}
+            if failure_mode == "subscribe_error":
+                raise RuntimeError(secret)
+            if failure_mode == "deferred_run":
+                await asyncio.Event().wait()
+            if failure_mode == "slow_closed_replay":
+                await asyncio.sleep(0.25)
+                return {"status": "completed", "output": []}
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            nonlocal subscriber_closed
+            subscriber_closed = True
+
+    class _FakeEventStream:
+        def subscribe(self) -> _FakeSubscriber:
+            return _FakeSubscriber()
+
+        async def close(self) -> None:
+            nonlocal stream_closed
+            stream_closed = True
+
+    class _FakeRun:
+        async def result(self) -> dict[str, Any]:
+            if failure_mode == "deferred_run":
+                await asyncio.sleep(0.02)
+                raise TaskDeferred()
+            return {"status": "completed"}
+
+    server = InvocationsHostServer(make_echo_graph())
+    fake_stream = _FakeEventStream()
+    task_run: Any = None
+    if failure_mode == "deferred_run":
+        task_run = _FakeRun()
+    elif failure_mode == "slow_closed_replay":
+        server._mark_stream_closed(fake_stream)  # type: ignore[arg-type]
+        task_run = _FakeRun()
+
+    body = b"".join(
+        await asyncio.wait_for(
+            _collect_chunks(
+                server._stream_task_events(
+                    fake_stream,  # type: ignore[arg-type]
+                    task_run=task_run,
+                )
+            ),
+            timeout=5,
+        )
+    ).decode("utf-8")
+    assert secret not in body
+    assert subscriber_closed is True
+    assert stream_closed is False
+    expected_terminal = (
+        ("done", {})
+        if failure_mode == "slow_closed_replay"
+        else ("error", {"code": "internal_error", "message": "Internal server error."})
+    )
+    assert _parse_invocation_sse(body) == [("", {"token": "hi "}), expected_terminal]
+
+
+def test_task_backed_http_streaming_mid_stream_error_emits_single_sanitized_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import openai
+
+    secret = "SECRET-TASK-HTTP-SSE"
+    server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(steerable_conversations=True),
+    )
+
+    async def _failing_stream(*_: Any, **__: Any) -> AsyncIterator[tuple[str, Any]]:
+        yield ("messages", (AIMessageChunk(content="hello "), {}))
+        raise openai.RateLimitError(
+            secret, response=_httpx_response(429), body={"message": secret}
+        )
+
+    monkeypatch.setattr(server.graph, "astream", _failing_stream)
+
+    with _client(server) as client:
+        resp = client.post(
+            "/invocations?agent_session_id=task-http-sse-err",
+            json={"message": "hi", "stream": True},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert secret not in resp.text
+    assert _parse_invocation_sse(resp.text) == [
+        ("", {"token": "hello "}),
+        (
+            "error",
+            {
+                "code": "rate_limit_exceeded",
+                "message": "An upstream service rate limit was exceeded.",
+            },
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    "failure_point",
+    [
+        "in_progress",
+        "prepare_input",
+        "sync_astream",
+        "graph_stream_closed",
+        "post_drain_aclose",
+        "post_drain_stream_closed",
+        "output_parser",
+    ],
+)
+async def test_task_writer_failures_sanitize_and_close_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_point: str,
+) -> None:
+    import openai
+
+    secret = "SECRET-TASK-WRITER-777"
+    close_calls = 0
+    reader_saw_error = asyncio.Event()
+
+    class _DrainStream:
+        def __init__(self) -> None:
+            self._done = False
+
+        def __aiter__(self) -> "_DrainStream":
+            return self
+
+        async def __anext__(self) -> tuple[str, Any]:
+            if failure_point == "graph_stream_closed":
+                raise EventStreamClosedError(secret)
+            if not self._done:
+                self._done = True
+                return ("values", {"messages": [AIMessage(content="ok")]})
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+            if failure_point == "graph_stream_closed":
+                await asyncio.wait_for(reader_saw_error.wait(), timeout=5)
+            if failure_point == "post_drain_aclose":
+                raise OSError(secret)
+            if failure_point == "post_drain_stream_closed":
+                raise EventStreamClosedError(secret)
+
+    server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        output_parser=(
+            (lambda _: (_ for _ in ()).throw(RuntimeError(secret)))
+            if failure_point == "output_parser"
+            else None
+        ),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+    invocation_id = f"writer-fail-{failure_point}-{uuid.uuid4()}"
+    session_id = f"writer-fail-session-{failure_point}"
+    event_stream = await streams.get_or_create(invocation_id)
+    rate_limit = openai.RateLimitError(
+        secret, response=_httpx_response(429), body={"message": secret}
+    )
+
+    if failure_point == "in_progress":
+        original_emit = server._emit_invocation_status
+
+        async def _fail_in_progress(*args: Any, **kwargs: Any) -> None:
+            if kwargs.get("status") == "in_progress":
+                raise RuntimeError(secret)
+            await original_emit(*args, **kwargs)
+
+        monkeypatch.setattr(server, "_emit_invocation_status", _fail_in_progress)
+    elif failure_point == "prepare_input":
+
+        async def _fail_prepare(*_: Any, **__: Any) -> Any:
+            raise rate_limit
+
+        monkeypatch.setattr(server, "_prepare_graph_input", _fail_prepare)
+    elif failure_point == "sync_astream":
+        monkeypatch.setattr(
+            server.graph,
+            "astream",
+            lambda *_, **__: (_ for _ in ()).throw(rate_limit),
+        )
+    else:
+        monkeypatch.setattr(server.graph, "astream", lambda *_, **__: _DrainStream())
+
+    expected_exc: type[Exception] = (
+        openai.RateLimitError
+        if failure_point in {"prepare_input", "sync_astream"}
+        else OSError
+        if failure_point == "post_drain_aclose"
+        else EventStreamClosedError
+        if failure_point in {"graph_stream_closed", "post_drain_stream_closed"}
+        else RuntimeError
+    )
+    try:
+        reader_task: asyncio.Task[list[bytes]] | None = None
+        if failure_point == "graph_stream_closed":
+
+            async def _read_until_error() -> list[bytes]:
+                chunks = await _collect_chunks(server._stream_task_events(event_stream))
+                reader_saw_error.set()
+                return chunks
+
+            reader_task = asyncio.create_task(_read_until_error())
+        with pytest.raises(expected_exc):
+            await server._execute_task_invocation(
+                _task_context(invocation_id, session_id)
+            )
+
+        sse_chunks = await asyncio.wait_for(
+            reader_task
+            if reader_task is not None
+            else _collect_chunks(server._stream_task_events(event_stream)),
+            timeout=5,
+        )
+        sse_body = b"".join(sse_chunks).decode("utf-8")
+        assert secret not in sse_body
+        expected_error = (
+            {
+                "code": "rate_limit_exceeded",
+                "message": "An upstream service rate limit was exceeded.",
+            }
+            if failure_point in {"prepare_input", "sync_astream"}
+            else {"code": "internal_error", "message": "Internal server error."}
+        )
+        assert _parse_invocation_sse(sse_body) == [("error", expected_error)]
+        if failure_point in {
+            "graph_stream_closed",
+            "post_drain_aclose",
+            "post_drain_stream_closed",
+            "output_parser",
+        }:
+            assert close_calls == 1
+        with pytest.raises(EventStreamClosedError):
+            await event_stream.emit({"sequence_number": 999, "status": "failed"})
+    finally:
+        await streams.delete(invocation_id)
+
+
+async def test_task_completion_cancellation_and_post_drain_cancel_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Worker cancelled during final completion write closes replay & clears cancel.
+    server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+    invocation_id = f"cancel-complete-{uuid.uuid4()}"
+    event_stream = await streams.get_or_create(invocation_id)
+    write_started = asyncio.Event()
+    original_emit = server._emit_invocation_status
+
+    async def _block_completed(*args: Any, **kwargs: Any) -> None:
+        if kwargs.get("status") == "completed":
+            write_started.set()
+            await asyncio.Event().wait()
+        await original_emit(*args, **kwargs)
+
+    monkeypatch.setattr(server, "_emit_invocation_status", _block_completed)
+    try:
+        execution = asyncio.create_task(
+            server._execute_task_invocation(
+                _task_context(invocation_id, "cancel-complete-session")
+            )
+        )
+        await asyncio.wait_for(write_started.wait(), timeout=5)
+        assert execution.cancel() is True
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(execution, timeout=5)
+        assert invocation_id not in server._cancel_requests
+        with pytest.raises(EventStreamClosedError):
+            await event_stream.emit({"sequence_number": 999, "status": "completed"})
+    finally:
+        await streams.delete(invocation_id)
+
+    # 2. Cooperative cancellation arriving during post-drain aclose emits cancelled.
+    server2 = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+    invocation_id2 = f"cancel-post-drain-{uuid.uuid4()}"
+    event_stream2 = await streams.get_or_create(invocation_id2)
+
+    class _CancelDuringCloseStream:
+        def __init__(self) -> None:
+            self._done = False
+
+        def __aiter__(self) -> "_CancelDuringCloseStream":
+            return self
+
+        async def __anext__(self) -> tuple[str, Any]:
+            if not self._done:
+                self._done = True
+                return ("values", {"messages": [AIMessage(content="ok")]})
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            server2._cancel_requests[invocation_id2].set()
+
+    monkeypatch.setattr(
+        server2.graph, "astream", lambda *_, **__: _CancelDuringCloseStream()
+    )
+    try:
+        result = await server2._execute_task_invocation(
+            _task_context(invocation_id2, "cancel-post-drain-session")
+        )
+        assert result["status"] == "cancelled"
+        sse_chunks = await asyncio.wait_for(
+            _collect_chunks(server2._stream_task_events(event_stream2)),
+            timeout=5,
+        )
+        assert _parse_invocation_sse(b"".join(sse_chunks).decode("utf-8")) == [
+            ("error", {"code": "cancelled", "message": "Invocation was cancelled."})
+        ]
+    finally:
+        await streams.delete(invocation_id2)
+
+
+async def test_task_cancellation_write_failure_closes_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    turn_started = threading.Event()
+    server = InvocationsHostServer(
+        make_checkpointed_steering_graph(turn_started),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+    invocation_id = f"cancel-write-fail-{uuid.uuid4()}"
+    event_stream = await streams.get_or_create(invocation_id)
+    original_emit = server._emit_invocation_status
+
+    async def _fail_cancelled(*args: Any, **kwargs: Any) -> None:
+        if kwargs.get("status") == "cancelled":
+            raise OSError("disk full")
+        await original_emit(*args, **kwargs)
+
+    monkeypatch.setattr(server, "_emit_invocation_status", _fail_cancelled)
+    try:
+        execution = asyncio.create_task(
+            server._execute_task_invocation(
+                _task_context(invocation_id, "cancel-write-session", message="first")
+            )
+        )
+        assert await asyncio.to_thread(turn_started.wait, 5)
+        server._cancel_requests[invocation_id].set()
+
+        with pytest.raises(OSError, match="disk full"):
+            await asyncio.wait_for(execution, timeout=5)
+
+        assert invocation_id not in server._cancel_requests
+        with pytest.raises(EventStreamClosedError):
+            await event_stream.emit({"sequence_number": 999, "status": "cancelled"})
+    finally:
+        await streams.delete(invocation_id)
+
+
+@pytest.mark.parametrize("cancel_mode", ["worker_cancel_emit", "shutdown_emit"])
+async def test_error_teardown_cancellation_publishes_and_cleans_up_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_mode: str,
+) -> None:
+    emit_failed_started = asyncio.Event()
+    raw_closed = False
+
+    class _FailThenCloseStream:
+        def __aiter__(self) -> "_FailThenCloseStream":
+            return self
+
+        async def __anext__(self) -> tuple[str, Any]:
+            raise RuntimeError("graph boom")
+
+        async def aclose(self) -> None:
+            nonlocal raw_closed
+            raw_closed = True
+
+    server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+    monkeypatch.setattr(
+        server.graph, "astream", lambda *_, **__: _FailThenCloseStream()
+    )
+    original_emit = server._emit_invocation_status
+
+    async def _block_failed_emit(*args: Any, **kwargs: Any) -> None:
+        if kwargs.get("status") == "failed":
+            emit_failed_started.set()
+            await asyncio.Event().wait()
+        await original_emit(*args, **kwargs)
+
+    monkeypatch.setattr(server, "_emit_invocation_status", _block_failed_emit)
+
+    invocation_id = f"cancel-teardown-{cancel_mode}-{uuid.uuid4()}"
+    event_stream = await streams.get_or_create(invocation_id)
+    context = _task_context(invocation_id, f"cancel-teardown-session-{cancel_mode}")
+    try:
+        execution = asyncio.create_task(server._execute_task_invocation(context))
+        await asyncio.wait_for(emit_failed_started.wait(), timeout=5)
+        cancel_request = server._cancel_requests[invocation_id]
+        if cancel_mode == "shutdown_emit":
+            context.shutdown.set()
+        assert execution.cancel() is True
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(execution, timeout=5)
+
+        assert raw_closed is True
+        if cancel_mode == "shutdown_emit":
+            assert server._cancel_requests.get(invocation_id) is cancel_request
+            await event_stream.emit({"sequence_number": 999, "status": "in_progress"})
+        else:
+            assert invocation_id not in server._cancel_requests
+            with pytest.raises(EventStreamClosedError):
+                await event_stream.emit({"sequence_number": 999, "status": "failed"})
+    finally:
+        await streams.delete(invocation_id)
+
+
+async def test_cleanup_cancellation_distinguishes_internal_vs_caller_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import openai
+
+    class _FalseCancelCloseStream:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+            self._emitted = False
+
+        def __aiter__(self) -> "_FalseCancelCloseStream":
+            return self
+
+        async def __anext__(self) -> tuple[str, Any]:
+            if not self._emitted:
+                self._emitted = True
+                return ("messages", (AIMessageChunk(content="part "), {}))
+            raise self._exc
+
+        async def aclose(self) -> None:
+            child = asyncio.create_task(asyncio.sleep(10))
+            child.cancel()
+            await child
+
+    rate_limit = openai.RateLimitError(
+        "SECRET-CLEANUP-CANCEL",
+        response=_httpx_response(429),
+        body={"message": "SECRET-CLEANUP-CANCEL"},
+    )
+    direct_server = InvocationsHostServer(make_checkpointed_echo_graph())
+    monkeypatch.setattr(
+        direct_server.graph,
+        "astream",
+        lambda *_, **__: _FalseCancelCloseStream(rate_limit),
+    )
+    direct_body = b"".join(
+        [chunk async for chunk in direct_server._stream_tokens({"messages": []}, {})]
+    ).decode("utf-8")
+    assert _parse_invocation_sse(direct_body) == [
+        ("", {"token": "part "}),
+        (
+            "error",
+            {
+                "code": "rate_limit_exceeded",
+                "message": "An upstream service rate limit was exceeded.",
+                "error": "An upstream service rate limit was exceeded.",
+            },
+        ),
+    ]
+
+    second_close_started = asyncio.Event()
+    release_second_close = asyncio.Event()
+    second_close_finished = False
+
+    class _RawStream:
+        def __init__(self) -> None:
+            self._done = False
+
+        def __aiter__(self) -> "_RawStream":
+            return self
+
+        async def __anext__(self) -> tuple[str, Any]:
+            if not self._done:
+                self._done = True
+                return ("values", {"messages": [AIMessage(content="ok")]})
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            nonlocal second_close_finished
+            second_close_started.set()
+            await release_second_close.wait()
+            second_close_finished = True
+
+    class _FailingCloseWrapper:
+        def __init__(self, inner: _RawStream) -> None:
+            self._inner = inner
+
+        def __aiter__(self) -> "_FailingCloseWrapper":
+            return self
+
+        async def __anext__(self) -> tuple[str, Any]:
+            return await self._inner.__anext__()
+
+        async def aclose(self) -> None:
+            raise OSError("first close failed")
+
+    task_server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+    monkeypatch.setattr(task_server.graph, "astream", lambda *_, **__: _RawStream())
+    monkeypatch.setattr(
+        "langchain_azure_ai.agents.hosting._invoke_host.track_pending_interrupts",
+        lambda raw, _pending: _FailingCloseWrapper(raw),
+    )
+    invocation_id = f"cancel-second-close-{uuid.uuid4()}"
+    event_stream = await streams.get_or_create(invocation_id)
+    try:
+        execution = asyncio.create_task(
+            task_server._execute_task_invocation(
+                _task_context(invocation_id, "cancel-second-close", stream=False)
+            )
+        )
+        await asyncio.wait_for(second_close_started.wait(), timeout=5)
+        assert execution.cancel() is True
+        await asyncio.sleep(0.01)
+        assert not execution.done()
+        release_second_close.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(execution, timeout=5)
+        assert second_close_finished is True
+        assert invocation_id not in task_server._cancel_requests
+        with pytest.raises(EventStreamClosedError):
+            await event_stream.emit({"sequence_number": 999, "status": "completed"})
+    finally:
+        await streams.delete(invocation_id)
+
+
+async def test_task_streaming_terminates_on_file_backed_replay_enospc(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+    invocation_id = f"enospc-file-{uuid.uuid4()}"
+    event_stream = await streams.get_or_create(invocation_id)
+
+    supports_retryable_delete = hasattr(event_stream, "_remove_owned_backing")
+
+    class _FullDiskHandle:
+        def __init__(self, real_file: Any) -> None:
+            self._real = real_file
+            self.fail_writes = False
+            self._fail_first_close = supports_retryable_delete
+
+        def write(self, data: bytes) -> int:
+            if self.fail_writes:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return self._real.write(data)
+
+        def close(self) -> None:
+            self._real.close()
+            if self.fail_writes and self._fail_first_close:
+                self._fail_first_close = False
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._real, name)
+
+    wrapped_file = _FullDiskHandle(event_stream._file)  # type: ignore[attr-defined]
+    event_stream._file = wrapped_file  # type: ignore[attr-defined]
+    stream_log = tmp_path / "streams" / f"{invocation_id}.jsonl"
+    stream_lock = tmp_path / "streams" / f"{invocation_id}.jsonl.lock"
+    original_delete = streams.delete
+    delete_attempts = 0
+
+    async def _counting_delete(stream_id: str) -> None:
+        nonlocal delete_attempts
+        if stream_id == invocation_id:
+            delete_attempts += 1
+        await original_delete(stream_id)
+
+    monkeypatch.setattr(streams, "delete", _counting_delete)
+    token_seen = asyncio.Event()
+
+    async def _failing_stream(*_: Any, **__: Any) -> AsyncIterator[tuple[str, Any]]:
+        yield ("messages", (AIMessageChunk(content="partial "), {}))
+        await asyncio.wait_for(token_seen.wait(), timeout=5)
+        wrapped_file.fail_writes = True
+        raise RuntimeError("SECRET-ENOSPC")
+
+    monkeypatch.setattr(server.graph, "astream", _failing_stream)
+
+    async def _read_stream() -> list[bytes]:
+        chunks: list[bytes] = []
+        async for chunk in server._stream_task_events(event_stream):
+            chunks.append(chunk)
+            if b'"token": "partial "' in chunk:
+                token_seen.set()
+        return chunks
+
+    try:
+        reader = asyncio.create_task(_read_stream())
+        with pytest.raises(RuntimeError, match="SECRET-ENOSPC"):
+            await server._execute_task_invocation(
+                _task_context(invocation_id, "enospc-session")
+            )
+        sse_chunks = await asyncio.wait_for(reader, timeout=5)
+        sse_body = b"".join(sse_chunks).decode("utf-8")
+        assert "SECRET-ENOSPC" not in sse_body
+        assert _parse_invocation_sse(sse_body) == [
+            ("", {"token": "partial "}),
+            ("error", {"code": "internal_error", "message": "Internal server error."}),
+        ]
+        # Retirement removed backing files and tombstoned the stream.
+        assert delete_attempts == (2 if supports_retryable_delete else 1)
+        assert not stream_log.exists()
+        assert not stream_lock.exists()
+        from azure.ai.agentserver.core.streaming import EventStreamNotFoundError
+
+        with pytest.raises(EventStreamNotFoundError):
+            await streams.get(invocation_id)
+    finally:
+        wrapped_file.fail_writes = False
+        await streams.delete(invocation_id)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "initial_open_error",
+        "recovery_read_error",
+        "missing_replay_saved_recovery",
+        "uncommitted_completed",
+        "committed_completed",
+    ],
+)
+async def test_task_recovery_and_terminal_write_failure_terminalize_state(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    scenario: str,
+) -> None:
+    from langchain_azure_ai.agents.hosting._invocation_store import (
+        FileInvocationStateStore,
+    )
+
+    server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+    server._invocation_state_store = FileInvocationStateStore(tmp_path)
+    invocation_id = f"terminalize-{scenario}-{uuid.uuid4()}"
+    session_id = f"terminalize-session-{scenario}"
+    event_stream = await streams.get_or_create(invocation_id)
+    context = _task_context(invocation_id, session_id)
+
+    if scenario == "initial_open_error":
+        await server._invocation_state_store.set(
+            server._invocation_envelope(invocation_id, session_id, "in_progress")
+        )
+
+        async def _fail_open(*_: Any, **__: Any) -> Any:
+            raise OSError("SECRET-OPEN-ERR")
+
+        monkeypatch.setattr(
+            "langchain_azure_ai.agents.hosting._invoke_host."
+            "_get_or_create_invocation_event_stream",
+            _fail_open,
+        )
+    elif scenario == "recovery_read_error":
+        context.entry_mode = "recovered"
+
+        async def _fail_recovery(_: str) -> dict[str, Any]:
+            raise RuntimeError("SECRET-RECOVERY-ERR")
+
+        monkeypatch.setattr(server, "_get_task_recovery_state", _fail_recovery)
+    elif scenario == "missing_replay_saved_recovery":
+        context.entry_mode = "recovered"
+        await server._invocation_state_store.set(
+            server._invocation_envelope(invocation_id, session_id, "in_progress")
+        )
+
+        async def _saved_recovery(_: str) -> dict[str, Any]:
+            await streams.delete(invocation_id)
+            return {"invocation_response": "saved answer", "invocation_output": []}
+
+        monkeypatch.setattr(server, "_get_task_recovery_state", _saved_recovery)
+    elif scenario == "uncommitted_completed":
+        original_emit = server._emit_invocation_status
+        failed_once = False
+
+        async def _fail_completed_once(*args: Any, **kwargs: Any) -> None:
+            nonlocal failed_once
+            if kwargs.get("status") == "completed" and not failed_once:
+                failed_once = True
+                raise OSError("SECRET-TRANSIENT-WRITE")
+            await original_emit(*args, **kwargs)
+
+        monkeypatch.setattr(server, "_emit_invocation_status", _fail_completed_once)
+    else:
+        original_stream_emit = event_stream.emit
+
+        async def _fail_stream_completed(payload: Any, *, close: bool = False) -> None:
+            if isinstance(payload, dict) and payload.get("status") == "completed":
+                raise OSError("SECRET-STREAM-WRITE")
+            await original_stream_emit(payload, close=close)
+
+        monkeypatch.setattr(event_stream, "emit", _fail_stream_completed)
+
+    try:
+        if scenario == "missing_replay_saved_recovery":
+            result = await server._execute_task_invocation(context)
+            assert result["status"] == "completed"
+            assert result["response"] == "saved answer"
+        else:
+            expected_exc = (
+                RuntimeError if scenario == "recovery_read_error" else OSError
+            )
+            with pytest.raises(expected_exc):
+                await server._execute_task_invocation(context)
+
+        assert invocation_id not in server._cancel_requests
+        persisted = await server._invocation_state_store.get(invocation_id)
+        assert persisted is not None
+        if scenario in {"committed_completed", "missing_replay_saved_recovery"}:
+            assert persisted["status"] == "completed"
+        else:
+            assert persisted["status"] == "failed"
+            assert persisted["error"] == {
+                "code": "internal_error",
+                "message": "Internal server error.",
+            }
+        if scenario not in {"initial_open_error", "missing_replay_saved_recovery"}:
+            sse_chunks = await asyncio.wait_for(
+                _collect_chunks(server._stream_task_events(event_stream)), timeout=5
+            )
+            sse_body = b"".join(sse_chunks).decode("utf-8")
+            assert "SECRET-" not in sse_body
+            assert _parse_invocation_sse(sse_body)[-1] == (
+                "error",
+                {"code": "internal_error", "message": "Internal server error."},
+            )
+    finally:
+        await streams.delete(invocation_id)
+
+
+@pytest.mark.parametrize(
+    "cancel_source",
+    ["graph_cooperative", "graph_internal", "prepare_input_internal"],
+)
+async def test_task_writer_reconciles_graph_cancelled_error(
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_source: str,
+) -> None:
+    server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+    invocation_id = f"graph-cancel-{cancel_source}-{uuid.uuid4()}"
+    event_stream = await streams.get_or_create(invocation_id)
+    context = _task_context(invocation_id, f"graph-cancel-session-{cancel_source}")
+
+    if cancel_source == "prepare_input_internal":
+
+        async def _cancel_prepare(*_: Any, **__: Any) -> Any:
+            child = asyncio.create_task(asyncio.sleep(10))
+            child.cancel()
+            await child
+
+        monkeypatch.setattr(server, "_prepare_graph_input", _cancel_prepare)
+    else:
+
+        async def _cancelling_stream(
+            *_: Any, **__: Any
+        ) -> AsyncIterator[tuple[str, Any]]:
+            if cancel_source == "graph_cooperative":
+                context.cancel_requested = True
+                context.cancel.set()
+            raise asyncio.CancelledError()
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(server.graph, "astream", _cancelling_stream)
+
+    try:
+        if cancel_source == "graph_cooperative":
+            result = await server._execute_task_invocation(context)
+            assert result["status"] == "cancelled"
+            expected = ("cancelled", "Invocation was cancelled.")
+        else:
+            with pytest.raises(RuntimeError, match="cancelled internally"):
+                await server._execute_task_invocation(context)
+            latest = await server._latest_invocation_event(invocation_id)
+            assert latest is not None and latest["status"] == "failed"
+            expected = ("internal_error", "Internal server error.")
+
+        sse_chunks = await asyncio.wait_for(
+            _collect_chunks(server._stream_task_events(event_stream)),
+            timeout=5,
+        )
+        assert _parse_invocation_sse(b"".join(sse_chunks).decode("utf-8")) == [
+            ("error", {"code": expected[0], "message": expected[1]})
+        ]
+        with pytest.raises(EventStreamClosedError):
+            await event_stream.emit({"sequence_number": 999, "status": "completed"})
+    finally:
+        await streams.delete(invocation_id)

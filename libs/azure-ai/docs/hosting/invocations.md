@@ -210,8 +210,11 @@ data: {}
 Pending interrupts produce `event: output_item` before `done`. Its `data` is the
 HITL item itself, without a Responses `response.output_item.done` wrapper.
 On execution failure, the stream ends with `event: error` instead of `done`.
-Direct execution uses `data: {"error": "..."}`; task execution uses an error
-object with `code` and `message`.
+Mapped execution exceptions use a structured `code` and safe static `message`
+(raw exception text stays in server logs). Direct execution emits
+`data: {"error": "...", "code": "...", "message": "..."}` to keep the string
+`error` field for existing callers; task execution emits
+`data: {"code": "...", "message": "..."}`.
 
 ## 3. Conversation and state
 
