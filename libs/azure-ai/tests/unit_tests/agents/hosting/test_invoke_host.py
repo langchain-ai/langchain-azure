@@ -2828,3 +2828,65 @@ async def test_queued_streaming_cancellation_with_delayed_persistence_emits_canc
         ]
     finally:
         await streams.delete(invocation_id)
+
+
+@pytest.mark.parametrize("shutdown", [False, True], ids=["cancel", "shutdown"])
+async def test_error_teardown_cancellation_cleans_up_non_shutdown_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    shutdown: bool,
+) -> None:
+    close_started = asyncio.Event()
+
+    class _FailThenBlockCloseStream:
+        def __aiter__(self) -> "_FailThenBlockCloseStream":
+            return self
+
+        async def __anext__(self) -> tuple[str, Any]:
+            raise RuntimeError("graph boom")
+
+        async def aclose(self) -> None:
+            close_started.set()
+            await asyncio.Event().wait()
+
+    server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+    monkeypatch.setattr(
+        server.graph, "astream", lambda *_, **__: _FailThenBlockCloseStream()
+    )
+
+    invocation_id = f"cancel-error-teardown-{shutdown}-{uuid.uuid4()}"
+    session_id = f"cancel-error-teardown-session-{shutdown}"
+    event_stream = await streams.get_or_create(invocation_id)
+    context = TaskContext(
+        task_id=session_id,
+        session_id=session_id,
+        input={
+            "invocation_id": invocation_id,
+            "session_id": session_id,
+            "message": "hello",
+            "stream": True,
+        },
+        input_id=invocation_id,
+    )
+    try:
+        execution = asyncio.create_task(server._execute_task_invocation(context))
+        await asyncio.wait_for(close_started.wait(), timeout=5)
+        cancel_request = server._cancel_requests[invocation_id]
+        if shutdown:
+            context.shutdown.set()
+        assert execution.cancel() is True
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(execution, timeout=5)
+
+        if shutdown:
+            assert server._cancel_requests.get(invocation_id) is cancel_request
+            await event_stream.emit({"sequence_number": 999, "status": "in_progress"})
+        else:
+            assert invocation_id not in server._cancel_requests
+            with pytest.raises(EventStreamClosedError):
+                await event_stream.emit({"sequence_number": 999, "status": "failed"})
+    finally:
+        await streams.delete(invocation_id)

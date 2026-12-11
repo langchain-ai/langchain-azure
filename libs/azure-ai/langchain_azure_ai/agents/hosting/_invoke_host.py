@@ -38,6 +38,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import sys
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -81,9 +82,6 @@ except ImportError as exc:
         "`pip install langchain-azure-ai[hosting]`."
     ) from exc
 
-import anthropic
-import httpx
-import openai
 from azure.core.exceptions import HttpResponseError
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage
@@ -157,6 +155,12 @@ _AZURE_HTTP_STATUS_ERRORS = {
 }
 
 
+def _is_sdk_exception(exc: Exception, module_name: str, attr_name: str) -> bool:
+    module = sys.modules.get(module_name)
+    exc_type = getattr(module, attr_name, None) if module is not None else None
+    return isinstance(exc_type, type) and isinstance(exc, exc_type)
+
+
 def _map_invocation_error(exc: Exception) -> tuple[str, str]:
     """Return a sanitized Invocations ``(code, message)`` pair for *exc*."""
     if isinstance(exc, ContextOverflowError):
@@ -164,24 +168,32 @@ def _map_invocation_error(exc: Exception) -> tuple[str, str]:
             "context_length_exceeded",
             "The request exceeds the model's context limit.",
         )
-    if isinstance(exc, openai.BadRequestError):
-        if isinstance(exc.code, str) and exc.code in _OPENAI_BAD_REQUEST_ERRORS:
-            return _OPENAI_BAD_REQUEST_ERRORS[exc.code]
+    if _is_sdk_exception(exc, "openai", "BadRequestError"):
+        code = getattr(exc, "code", None)
+        if isinstance(code, str) and code in _OPENAI_BAD_REQUEST_ERRORS:
+            return _OPENAI_BAD_REQUEST_ERRORS[code]
         return "invalid_request_error", "The model provider rejected the request."
-    if isinstance(exc, anthropic.BadRequestError):
+    if _is_sdk_exception(exc, "anthropic", "BadRequestError"):
         return "invalid_request_error", "The model provider rejected the request."
-    if isinstance(exc, (openai.RateLimitError, anthropic.RateLimitError)):
+    if _is_sdk_exception(exc, "openai", "RateLimitError") or _is_sdk_exception(
+        exc, "anthropic", "RateLimitError"
+    ):
         return "rate_limit_exceeded", "An upstream service rate limit was exceeded."
-    if isinstance(exc, (openai.AuthenticationError, anthropic.AuthenticationError)):
+    if _is_sdk_exception(exc, "openai", "AuthenticationError") or _is_sdk_exception(
+        exc, "anthropic", "AuthenticationError"
+    ):
         return (
             "authentication_error",
             "The agent could not authenticate to an upstream service.",
         )
-    if isinstance(exc, (openai.PermissionDeniedError, anthropic.PermissionDeniedError)):
+    if _is_sdk_exception(exc, "openai", "PermissionDeniedError") or _is_sdk_exception(
+        exc, "anthropic", "PermissionDeniedError"
+    ):
         return "permission_denied", "An upstream service denied access."
-    if isinstance(
-        exc,
-        (openai.APITimeoutError, anthropic.APITimeoutError, httpx.TimeoutException),
+    if (
+        _is_sdk_exception(exc, "openai", "APITimeoutError")
+        or _is_sdk_exception(exc, "anthropic", "APITimeoutError")
+        or _is_sdk_exception(exc, "httpx", "TimeoutException")
     ):
         return "timeout", "An upstream request timed out."
     if isinstance(exc, TimeoutError):
@@ -1580,6 +1592,13 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 log_message="Task-backed invocation stream close failed",
             )
 
+        async def _cleanup_on_cancel() -> None:
+            if not context.shutdown.is_set():
+                try:
+                    await _close_event_stream_quietly(event_stream, invocation_id)
+                finally:
+                    self._cancel_requests.pop(invocation_id, None)
+
         try:
             await self._emit_invocation_status(
                 event_stream,
@@ -1798,36 +1817,40 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         except (EventStreamClosedError, EventStreamNotFoundError):
             if publishing_terminal:
                 raise
-            await _close_task_streams()
-            terminal_result = await self._terminal_invocation_result(invocation_id)
-            if terminal_result is not None:
-                self._cancel_requests.pop(invocation_id, None)
-                return terminal_result
-            if cancel_request.is_set():
-                try:
-                    return await self._complete_cancelled_invocation(
-                        event_stream,
-                        invocation_id=invocation_id,
-                        session_id=session_id,
-                        steered=False,
-                    )
-                finally:
+            try:
+                await _close_task_streams()
+                terminal_result = await self._terminal_invocation_result(invocation_id)
+                if terminal_result is not None:
                     self._cancel_requests.pop(invocation_id, None)
+                    return terminal_result
+                if cancel_request.is_set():
+                    try:
+                        return await self._complete_cancelled_invocation(
+                            event_stream,
+                            invocation_id=invocation_id,
+                            session_id=session_id,
+                            steered=False,
+                        )
+                    finally:
+                        self._cancel_requests.pop(invocation_id, None)
+            except asyncio.CancelledError:
+                await _cleanup_on_cancel()
+                raise
             self._cancel_requests.pop(invocation_id, None)
             raise
         except asyncio.CancelledError:
-            await _close_task_streams()
-            if not context.shutdown.is_set():
-                await _close_event_stream_quietly(event_stream, invocation_id)
-                self._cancel_requests.pop(invocation_id, None)
+            try:
+                await _close_task_streams()
+            finally:
+                await _cleanup_on_cancel()
             raise
         except Exception as exc:  # noqa: BLE001
             if publishing_terminal:
                 raise
             logger.exception("Task-backed LangGraph invocation failed")
-            await _close_task_streams()
-            code, error_message = _map_invocation_error(exc)
             try:
+                await _close_task_streams()
+                code, error_message = _map_invocation_error(exc)
                 await self._emit_invocation_status(
                     event_stream,
                     invocation_id=invocation_id,
@@ -1836,6 +1859,9 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     error={"code": code, "message": error_message},
                     close=True,
                 )
+            except asyncio.CancelledError:
+                await _cleanup_on_cancel()
+                raise
             except (EventStreamClosedError, EventStreamNotFoundError):
                 logger.debug(
                     "Invocation %s already has a terminal replay stream",
@@ -1846,9 +1872,12 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     "Failed to publish failed status for invocation %s",
                     invocation_id,
                 )
-                await _close_event_stream_quietly(event_stream, invocation_id)
-            finally:
-                self._cancel_requests.pop(invocation_id, None)
+                try:
+                    await _close_event_stream_quietly(event_stream, invocation_id)
+                except asyncio.CancelledError:
+                    await _cleanup_on_cancel()
+                    raise
+            self._cancel_requests.pop(invocation_id, None)
             raise
 
         return await self._complete_task_invocation(
