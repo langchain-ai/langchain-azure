@@ -39,6 +39,7 @@ import hashlib
 import json
 import logging
 import sys
+import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -82,6 +83,7 @@ except ImportError as exc:
         "`pip install langchain-azure-ai[hosting]`."
     ) from exc
 
+from anyio import CancelScope
 from azure.core.exceptions import HttpResponseError
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage
@@ -127,7 +129,7 @@ _METADATA_CHECKPOINT_ID = "langgraph_checkpoint_id"
 _METADATA_CHECKPOINT_THREAD_ID = "langgraph_thread_id"
 _METADATA_GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id"
 _REPLAY_EVENT_TTL_SECONDS = 600.0
-_PRODUCER_EXIT_DRAIN_SECONDS = 0.2
+_STREAM_CLEANUP_TIMEOUT_SECONDS = 5.0
 _USER_ID_HEADER = "x-agent-user-id"
 _FOUNDRY_CALL_ID_HEADER = "x-agent-foundry-call-id"
 _INTERNAL_ERROR_MESSAGE = "Internal server error."
@@ -145,6 +147,39 @@ _OPENAI_BAD_REQUEST_ERRORS = {
         "The model provider rejected an unsupported request value.",
     ),
 }
+_SDK_ERROR_RULES = (
+    (
+        ("openai", "anthropic"),
+        "RateLimitError",
+        "rate_limit_exceeded",
+        "An upstream service rate limit was exceeded.",
+    ),
+    (
+        ("openai", "anthropic"),
+        "AuthenticationError",
+        "authentication_error",
+        "The agent could not authenticate to an upstream service.",
+    ),
+    (
+        ("openai", "anthropic"),
+        "PermissionDeniedError",
+        "permission_denied",
+        "An upstream service denied access.",
+    ),
+    (
+        ("openai", "anthropic"),
+        "APITimeoutError",
+        "timeout",
+        "An upstream request timed out.",
+    ),
+    (("httpx",), "TimeoutException", "timeout", "An upstream request timed out."),
+    (
+        ("anthropic",),
+        "BadRequestError",
+        "invalid_request_error",
+        "The model provider rejected the request.",
+    ),
+)
 _AZURE_HTTP_STATUS_ERRORS = {
     429: ("rate_limit_exceeded", "An upstream service rate limit was exceeded."),
     401: (
@@ -173,29 +208,9 @@ def _map_invocation_error(exc: Exception) -> tuple[str, str]:
         if isinstance(code, str) and code in _OPENAI_BAD_REQUEST_ERRORS:
             return _OPENAI_BAD_REQUEST_ERRORS[code]
         return "invalid_request_error", "The model provider rejected the request."
-    if _is_sdk_exception(exc, "anthropic", "BadRequestError"):
-        return "invalid_request_error", "The model provider rejected the request."
-    if _is_sdk_exception(exc, "openai", "RateLimitError") or _is_sdk_exception(
-        exc, "anthropic", "RateLimitError"
-    ):
-        return "rate_limit_exceeded", "An upstream service rate limit was exceeded."
-    if _is_sdk_exception(exc, "openai", "AuthenticationError") or _is_sdk_exception(
-        exc, "anthropic", "AuthenticationError"
-    ):
-        return (
-            "authentication_error",
-            "The agent could not authenticate to an upstream service.",
-        )
-    if _is_sdk_exception(exc, "openai", "PermissionDeniedError") or _is_sdk_exception(
-        exc, "anthropic", "PermissionDeniedError"
-    ):
-        return "permission_denied", "An upstream service denied access."
-    if (
-        _is_sdk_exception(exc, "openai", "APITimeoutError")
-        or _is_sdk_exception(exc, "anthropic", "APITimeoutError")
-        or _is_sdk_exception(exc, "httpx", "TimeoutException")
-    ):
-        return "timeout", "An upstream request timed out."
+    for modules, attr_name, error_code, message in _SDK_ERROR_RULES:
+        if any(_is_sdk_exception(exc, module, attr_name) for module in modules):
+            return error_code, message
     if isinstance(exc, TimeoutError):
         return "timeout", "Execution timed out."
     if isinstance(exc, HttpResponseError):
@@ -207,22 +222,16 @@ def _map_invocation_error(exc: Exception) -> tuple[str, str]:
     return "internal_error", _INTERNAL_ERROR_MESSAGE
 
 
+def _encode_sse_event(event_name: str, payload: Any) -> bytes:
+    encoded = json.dumps(payload, ensure_ascii=False)
+    return f"event: {event_name}\ndata: {encoded}\n\n".encode("utf-8")
+
+
 def _encode_direct_sse_error(code: str, message: str) -> bytes:
-    payload = json.dumps(
+    return _encode_sse_event(
+        "error",
         {"error": message, "code": code, "message": message},
-        ensure_ascii=False,
     )
-    return f"event: error\ndata: {payload}\n\n".encode("utf-8")
-
-
-def _encode_task_sse_error(code: str, message: str) -> bytes:
-    payload = json.dumps({"code": code, "message": message}, ensure_ascii=False)
-    return f"event: error\ndata: {payload}\n\n".encode("utf-8")
-
-
-def _encode_output_item_sse(item: Any) -> bytes:
-    payload = json.dumps(item, ensure_ascii=False)
-    return f"event: output_item\ndata: {payload}\n\n".encode("utf-8")
 
 
 class _HITLRequestError(ValueError):
@@ -446,85 +455,32 @@ async def _next_async_item(iterator: AsyncIterator[Any]) -> Any:
     return await anext(iterator)
 
 
-_STREAM_ENDED = object()
-
-
-class _TaskCompletionSignal:
-    """Signals producer exit and fallback error for attached SSE readers."""
-
-    __slots__ = ("done", "fallback_error", "replay_closed")
-
-    def __init__(self) -> None:
-        self.done = asyncio.Event()
-        self.fallback_error: tuple[str, str] = (
-            "internal_error",
-            _INTERNAL_ERROR_MESSAGE,
-        )
-        self.replay_closed = False
-
-
-async def _next_stream_event(
-    subscriber: AsyncIterator[Any],
-    producer_completion: Optional[_TaskCompletionSignal],
-) -> Any:
-    if producer_completion is None or producer_completion.replay_closed:
-        try:
-            return await anext(subscriber)
-        except StopAsyncIteration:
-            return _STREAM_ENDED
-
-    next_event = asyncio.create_task(_next_async_item(subscriber))
-    done_waiter: Optional[asyncio.Task[bool]] = None
-    try:
-        if not producer_completion.done.is_set():
-            done_waiter = asyncio.create_task(producer_completion.done.wait())
-            done, _ = await asyncio.wait(
-                {next_event, done_waiter},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            done_waiter.cancel()
-            await asyncio.gather(done_waiter, return_exceptions=True)
-            done_waiter = None
-            if next_event in done:
-                return next_event.result()
-
-        if producer_completion.replay_closed:
-            return await next_event
-
-        done, _ = await asyncio.wait(
-            {next_event},
-            timeout=_PRODUCER_EXIT_DRAIN_SECONDS,
-        )
-        if next_event not in done:
-            if producer_completion.replay_closed:
-                return await next_event
-            next_event.cancel()
-            await asyncio.gather(next_event, return_exceptions=True)
-            return _STREAM_ENDED
-        return next_event.result()
-    except StopAsyncIteration:
-        return _STREAM_ENDED
-    except BaseException:
-        next_event.cancel()
-        if done_waiter is not None:
-            done_waiter.cancel()
-            await asyncio.gather(next_event, done_waiter, return_exceptions=True)
-        else:
-            await asyncio.gather(next_event, return_exceptions=True)
-        raise
-
-
 async def _close_async_iterator(iterator: AsyncIterator[Any]) -> None:
     close = getattr(iterator, "aclose", None)
     if close is not None:
         await close()
 
 
+_OVERDUE_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _supervise_overdue_task(task: asyncio.Task[Any]) -> None:
+    """Track a cancelled overdue cleanup task and consume its final exception."""
+    _OVERDUE_CLEANUP_TASKS.add(task)
+
+    def _on_done(done_task: asyncio.Task[Any]) -> None:
+        _OVERDUE_CLEANUP_TASKS.discard(done_task)
+        if not done_task.cancelled():
+            done_task.exception()
+
+    task.add_done_callback(_on_done)
+
+
 async def _close_async_iterators_safely(
     *iterators: Optional[AsyncIterator[Any]],
     log_message: str,
 ) -> Optional[BaseException]:
-    """Close distinct iterators; re-raise genuine caller cancellation."""
+    """Close distinct iterators in the current task; re-raise genuine caller cancel."""
     task = asyncio.current_task()
     cancelling_before = task.cancelling() if task is not None else 0
     seen: set[int] = set()
@@ -551,6 +507,108 @@ async def _close_async_iterators_safely(
     if caller_cancel is not None:
         raise caller_cancel
     return first_error
+
+
+class _OwnedAsyncStream:
+    """Advance and close iterators in one task with shielded bounded teardown."""
+
+    def __init__(
+        self,
+        stream_factory: Callable[[], tuple[AsyncIterator[Any], AsyncIterator[Any]]],
+        *,
+        log_message: str,
+    ) -> None:
+        self._stream_factory = stream_factory
+        self._log_message = log_message
+        self._pull = asyncio.Event()
+        self._queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        self._close_requested = False
+        self._in_anext = False
+        self._closing = False
+        self._close_error: Optional[BaseException] = None
+        self._task: Optional[asyncio.Task[None]] = None
+        self._closed = False
+
+    async def _run(self) -> None:
+        outer_stream: Optional[AsyncIterator[Any]] = None
+        raw_stream: Optional[AsyncIterator[Any]] = None
+        try:
+            if self._close_requested:
+                return
+            outer_stream, raw_stream = self._stream_factory()
+            iterator = aiter(outer_stream)
+            while True:
+                await self._pull.wait()
+                self._pull.clear()
+                if self._close_requested:
+                    return
+                self._in_anext = True
+                try:
+                    item = await anext(iterator)
+                except StopAsyncIteration:
+                    self._queue.put_nowait(("done", None))
+                    return
+                finally:
+                    self._in_anext = False
+                self._queue.put_nowait(("item", item))
+        except BaseException as exc:
+            if not self._close_requested:
+                self._queue.put_nowait(("error", exc))
+        finally:
+            self._closing = True
+            self._close_error = await _close_async_iterators_safely(
+                outer_stream,
+                raw_stream,
+                log_message=self._log_message,
+            )
+
+    async def next(self) -> Any:
+        if self._task is None:
+            self._task = asyncio.create_task(self._run())
+        self._pull.set()
+        kind, value = await self._queue.get()
+        if kind == "item":
+            return value
+        if kind == "done":
+            raise StopAsyncIteration
+        raise value
+
+    async def aclose(self) -> Optional[BaseException]:
+        if self._closed:
+            return None
+        self._closed = True
+        self._close_requested = True
+        task = self._task
+        if task is None:
+            return None
+        if not task.done() and not self._closing:
+            self._pull.set()
+            if self._in_anext:
+                task.cancel()
+        deadline = asyncio.get_running_loop().time() + _STREAM_CLEANUP_TIMEOUT_SECONDS
+        caller_cancel: Optional[asyncio.CancelledError] = None
+        with CancelScope(shield=True):
+            while not task.done():
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait({task}, timeout=remaining)
+                except asyncio.CancelledError as exc:
+                    if caller_cancel is None:
+                        caller_cancel = exc
+        if not task.done():
+            task.cancel()
+            _supervise_overdue_task(task)
+            logger.warning("%s timed out", self._log_message)
+            if caller_cancel is not None:
+                raise caller_cancel
+            return RuntimeError(f"{self._log_message} timed out.")
+        if not task.cancelled():
+            task.exception()
+        if caller_cancel is not None:
+            raise caller_cancel
+        return self._close_error
 
 
 class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
@@ -700,7 +758,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             MultiTurnTask[dict[str, Any], dict[str, Any]]
         ] = None
         self._active_runs: dict[str, TaskRun[dict[str, Any]]] = {}
-        self._stream_completions: dict[int, set[_TaskCompletionSignal]] = {}
+        self._closed_streams: weakref.WeakSet[EventStream] = weakref.WeakSet()
         self._run_cleanup_tasks: set[asyncio.Task[None]] = set()
         self._cancel_requests: dict[str, asyncio.Event] = {}
         self._invocation_state_store: Optional[InvocationStateStore] = None
@@ -1286,14 +1344,12 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         stream: bool,
         previous_invocation_id: Optional[str],
     ) -> Response:
-        producer_completion = _TaskCompletionSignal() if stream else None
         try:
             task_run, event_stream, _, _ = await self._start_task_invocation(
                 request,
                 message,
                 stream=stream,
                 previous_invocation_id=previous_invocation_id,
-                completion=producer_completion,
             )
         except (TaskConflictError, LastInputIdPreconditionFailed) as exc:
             invocation_id = str(request.state.invocation_id)
@@ -1340,9 +1396,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
 
         if stream:
             return StreamingResponse(
-                self._stream_task_events(
-                    event_stream, producer_completion=producer_completion
-                ),
+                self._stream_task_events(event_stream, task_run=task_run),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -1381,7 +1435,6 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         *,
         stream: bool,
         previous_invocation_id: Optional[str],
-        completion: Optional[_TaskCompletionSignal] = None,
     ) -> tuple[TaskRun[dict[str, Any]], EventStream, str, str]:
         if self._invocation_task is None:
             raise RuntimeError("Task-backed invocation hosting is not configured.")
@@ -1414,81 +1467,152 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         if previous_invocation_id is not None:
             start_kwargs["if_last_input_id"] = previous_invocation_id
 
-        if completion is not None:
-            self._stream_completions.setdefault(id(event_stream), set()).add(completion)
-        try:
-            task_run = await self._invocation_task.start(**start_kwargs)
-        except BaseException:
-            if completion is not None:
-                self._discard_stream_completion(event_stream, completion)
-            raise
+        task_run = await self._invocation_task.start(**start_kwargs)
         self._active_runs[invocation_id] = task_run
         cleanup_task = asyncio.create_task(
-            self._remove_active_run_when_done(
-                invocation_id, task_run, completion, event_stream
-            )
+            self._remove_active_run_when_done(invocation_id, task_run)
         )
         self._run_cleanup_tasks.add(cleanup_task)
         cleanup_task.add_done_callback(self._run_cleanup_tasks.discard)
         return task_run, event_stream, invocation_id, session_id
 
-    def _discard_stream_completion(
-        self,
-        event_stream: EventStream,
-        completion: _TaskCompletionSignal,
-    ) -> None:
-        stream_key = id(event_stream)
-        completions = self._stream_completions.get(stream_key)
-        if completions is None:
-            return
-        completions.discard(completion)
-        if not completions:
-            self._stream_completions.pop(stream_key, None)
+    def _mark_stream_closed(self, event_stream: EventStream) -> None:
+        try:
+            self._closed_streams.add(event_stream)
+        except TypeError:
+            pass
 
-    def _mark_replay_closed(self, event_stream: EventStream) -> None:
-        for completion in self._stream_completions.get(id(event_stream), ()):
-            completion.replay_closed = True
+    def _is_stream_closed(self, event_stream: EventStream) -> bool:
+        try:
+            return event_stream in self._closed_streams
+        except TypeError:
+            return False
 
-    async def _close_event_stream_quietly(
+    async def _has_committed_terminal_state(self, invocation_id: str) -> bool:
+        if self._invocation_state_store is None:
+            return False
+        try:
+            persisted = await self._invocation_state_store.get(invocation_id)
+        except Exception:  # noqa: BLE001
+            return False
+        return persisted is not None and persisted.get("status") in {
+            "completed",
+            "failed",
+            "cancelled",
+        }
+
+    async def _retire_event_stream(
         self,
         event_stream: EventStream,
         invocation_id: str,
     ) -> None:
         try:
+            current = await streams.get(invocation_id)
+        except Exception:  # noqa: BLE001
+            return
+        if current is not event_stream:
+            return
+        for attempt in range(2):
+            try:
+                await streams.delete(invocation_id)
+                self._mark_stream_closed(event_stream)
+                return
+            except Exception:  # noqa: BLE001
+                if attempt == 0:
+                    continue
+                logger.debug(
+                    "Failed to retire unclosed replay stream for invocation %s",
+                    invocation_id,
+                    exc_info=True,
+                )
+
+    async def _close_event_stream_quietly(
+        self,
+        event_stream: Optional[EventStream],
+        invocation_id: str,
+    ) -> None:
+        if event_stream is None:
+            return
+        try:
             await event_stream.close()
         except (EventStreamClosedError, EventStreamNotFoundError):
-            self._mark_replay_closed(event_stream)
+            self._mark_stream_closed(event_stream)
+            return
         except Exception:  # noqa: BLE001
             logger.debug(
-                "Failed to close replay stream for invocation %s",
+                "Failed to close replay stream for invocation %s; retiring stream",
                 invocation_id,
                 exc_info=True,
             )
+            await self._retire_event_stream(event_stream, invocation_id)
         else:
-            self._mark_replay_closed(event_stream)
+            self._mark_stream_closed(event_stream)
+
+    async def _finalize_failed_terminal_write(
+        self,
+        event_stream: Optional[EventStream],
+        *,
+        invocation_id: str,
+        session_id: str,
+        exc: Exception,
+    ) -> None:
+        if await self._has_committed_terminal_state(invocation_id):
+            await self._close_event_stream_quietly(event_stream, invocation_id)
+            return
+        code, error_message = _map_invocation_error(exc)
+        error_payload = {"code": code, "message": error_message}
+        try:
+            await self._emit_invocation_status(
+                event_stream,
+                invocation_id=invocation_id,
+                session_id=session_id,
+                status="failed",
+                error=error_payload,
+                close=True,
+                persist_without_replay=True,
+            )
+        except (EventStreamClosedError, EventStreamNotFoundError):
+            logger.debug(
+                "Invocation %s already has a terminal replay stream",
+                invocation_id,
+            )
+            return
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "Failed to publish failed status for invocation %s",
+                invocation_id,
+            )
+            if (
+                self._invocation_state_store is not None
+                and not await self._has_committed_terminal_state(invocation_id)
+            ):
+                try:
+                    await self._invocation_state_store.set(
+                        self._invocation_envelope(
+                            invocation_id,
+                            session_id,
+                            "failed",
+                            error=error_payload,
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.debug(
+                        "Failed to persist failed state for invocation %s",
+                        invocation_id,
+                        exc_info=True,
+                    )
+            await self._close_event_stream_quietly(event_stream, invocation_id)
 
     async def _remove_active_run_when_done(
         self,
         invocation_id: str,
         task_run: TaskRun[dict[str, Any]],
-        completion: Optional[_TaskCompletionSignal] = None,
-        event_stream: Optional[EventStream] = None,
     ) -> None:
         try:
             await task_run.result()
-        except TaskCancelled:
-            if completion is not None:
-                completion.fallback_error = (
-                    "cancelled",
-                    "Invocation was cancelled.",
-                )
         except (Exception, asyncio.CancelledError):
             pass
         finally:
-            if completion is not None:
-                completion.done.set()
-                if event_stream is not None:
-                    self._discard_stream_completion(event_stream, completion)
             if self._active_runs.get(invocation_id) is task_run:
                 self._active_runs.pop(invocation_id, None)
 
@@ -1551,10 +1675,6 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         session_id = str(task_input["session_id"])
         message = cast(InvocationInput, task_input["message"])
         stream_tokens = bool(task_input.get("stream", False))
-        event_stream = await _get_or_create_invocation_event_stream(
-            invocation_id,
-            reclaim_stale_lock=context.entry_mode == "recovered",
-        )
         cancel_request = self._cancel_requests.setdefault(
             invocation_id,
             asyncio.Event(),
@@ -1563,74 +1683,34 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         if context.shutdown.is_set():
             return await context.exit_for_recovery()
 
-        recovery_state: dict[str, Any] = {}
-        if context.entry_mode == "recovered":
-            terminal_event = await self._latest_invocation_event(invocation_id)
-            if terminal_event is not None and terminal_event.get("status") in {
-                "completed",
-                "failed",
-                "cancelled",
-            }:
-                self._cancel_requests.pop(invocation_id, None)
-                return self._public_invocation_event(terminal_event)
-            event_stream = await streams.get_or_create(invocation_id)
-            recovery_state = await self._get_task_recovery_state(invocation_id)
+        event_stream: Optional[EventStream] = None
+        owned_stream: Optional[_OwnedAsyncStream] = None
+        publishing_terminal = False
+        replay_closed_error = False
+        initial_task = asyncio.current_task()
+        cancelling_before = initial_task.cancelling() if initial_task is not None else 0
 
-        if context.entry_mode == "recovered" and isinstance(
-            recovery_state.get(_METADATA_RESPONSE), str
-        ):
-            response_text = recovery_state[_METADATA_RESPONSE]
-            stored_output = recovery_state.get(_METADATA_OUTPUT)
-            output_items = stored_output if isinstance(stored_output, list) else []
-            result = self._invocation_envelope(
-                invocation_id,
-                session_id,
-                "completed",
-                response=response_text,
-                output=output_items,
-            )
+        async def _close_task_streams() -> Optional[BaseException]:
+            nonlocal owned_stream
+            current = owned_stream
+            owned_stream = None
+            if current is None:
+                return None
+            return await current.aclose()
+
+        async def _emit_in_progress(*, token: Optional[str] = None) -> None:
+            nonlocal replay_closed_error
             try:
                 await self._emit_invocation_status(
                     event_stream,
                     invocation_id=invocation_id,
                     session_id=session_id,
-                    status="completed",
-                    response=response_text,
-                    output=output_items,
-                    close=True,
+                    status="in_progress",
+                    token=token,
                 )
             except (EventStreamClosedError, EventStreamNotFoundError):
-                logger.debug(
-                    "Invocation %s already has a terminal replay stream",
-                    invocation_id,
-                )
-            self._cancel_requests.pop(invocation_id, None)
-            return result
-
-        if cancel_request.is_set():
-            try:
-                return await self._complete_cancelled_invocation(
-                    event_stream,
-                    invocation_id=invocation_id,
-                    session_id=session_id,
-                    steered=False,
-                )
-            finally:
-                self._cancel_requests.pop(invocation_id, None)
-
-        raw_graph_stream: Optional[AsyncIterator[Any]] = None
-        graph_iterator: Optional[AsyncIterator[Any]] = None
-        publishing_terminal = False
-
-        async def _close_task_streams() -> Optional[BaseException]:
-            nonlocal graph_iterator, raw_graph_stream
-            iterators = (graph_iterator, raw_graph_stream)
-            graph_iterator = None
-            raw_graph_stream = None
-            return await _close_async_iterators_safely(
-                *iterators,
-                log_message="Task-backed invocation stream close failed",
-            )
+                replay_closed_error = True
+                raise
 
         async def _cleanup_on_cancel() -> None:
             if not context.shutdown.is_set():
@@ -1639,13 +1719,118 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 finally:
                     self._cancel_requests.pop(invocation_id, None)
 
+        async def _finish_cancelled(*, steered: bool) -> dict[str, Any]:
+            nonlocal publishing_terminal
+            publishing_terminal = True
+            try:
+                return await self._complete_cancelled_invocation(
+                    event_stream,
+                    invocation_id=invocation_id,
+                    session_id=session_id,
+                    steered=steered,
+                )
+            finally:
+                if not context.shutdown.is_set():
+                    self._cancel_requests.pop(invocation_id, None)
+
+        async def _publish_failure(exc: Exception) -> None:
+            logger.exception("Task-backed LangGraph invocation failed")
+            cancelled = False
+            try:
+                await self._finalize_failed_terminal_write(
+                    event_stream,
+                    invocation_id=invocation_id,
+                    session_id=session_id,
+                    exc=exc,
+                )
+            except asyncio.CancelledError:
+                cancelled = True
+                await _cleanup_on_cancel()
+                raise
+            finally:
+                try:
+                    await _close_task_streams()
+                finally:
+                    if not (cancelled and context.shutdown.is_set()):
+                        self._cancel_requests.pop(invocation_id, None)
+
         try:
-            await self._emit_invocation_status(
-                event_stream,
-                invocation_id=invocation_id,
-                session_id=session_id,
-                status="in_progress",
+            recovery_state: dict[str, Any] = {}
+            if (
+                context.entry_mode == "recovered"
+                and self._invocation_state_store is not None
+            ):
+                persisted_event = await self._invocation_state_store.get(invocation_id)
+                if persisted_event is not None and persisted_event.get("status") in {
+                    "completed",
+                    "failed",
+                    "cancelled",
+                }:
+                    self._cancel_requests.pop(invocation_id, None)
+                    return self._public_invocation_event(persisted_event)
+
+            event_stream = await _get_or_create_invocation_event_stream(
+                invocation_id,
+                reclaim_stale_lock=context.entry_mode == "recovered",
             )
+            if context.entry_mode == "recovered":
+                terminal_event = await self._latest_invocation_event(invocation_id)
+                if terminal_event is not None and terminal_event.get("status") in {
+                    "completed",
+                    "failed",
+                    "cancelled",
+                }:
+                    self._cancel_requests.pop(invocation_id, None)
+                    return self._public_invocation_event(terminal_event)
+                recovery_state = await self._get_task_recovery_state(invocation_id)
+
+            if context.entry_mode == "recovered" and isinstance(
+                recovery_state.get(_METADATA_RESPONSE), str
+            ):
+                response_text = recovery_state[_METADATA_RESPONSE]
+                stored_output = recovery_state.get(_METADATA_OUTPUT)
+                output_items = stored_output if isinstance(stored_output, list) else []
+                result = self._invocation_envelope(
+                    invocation_id,
+                    session_id,
+                    "completed",
+                    response=response_text,
+                    output=output_items,
+                )
+                publishing_terminal = True
+                try:
+                    await self._emit_invocation_status(
+                        event_stream,
+                        invocation_id=invocation_id,
+                        session_id=session_id,
+                        status="completed",
+                        response=response_text,
+                        output=output_items,
+                        close=True,
+                        persist_without_replay=True,
+                    )
+                except (EventStreamClosedError, EventStreamNotFoundError):
+                    logger.debug(
+                        "Invocation %s already has a terminal replay stream",
+                        invocation_id,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    await self._finalize_failed_terminal_write(
+                        event_stream,
+                        invocation_id=invocation_id,
+                        session_id=session_id,
+                        exc=exc,
+                    )
+                    raise
+                finally:
+                    if not context.shutdown.is_set():
+                        self._cancel_requests.pop(invocation_id, None)
+                return result
+
+            if cancel_request.is_set():
+                return await _finish_cancelled(steered=False)
+
+            await _emit_in_progress()
 
             config = self.build_task_runnable_config(session_id, context)
             recovery_checkpoint = (
@@ -1701,34 +1886,46 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             latest_state: Any = None
             active_interrupts: list[Any] = []
 
-            if self._supports_langgraph_stream_modes:
-                stream_modes = ["values", "updates"]
-                if stream_tokens:
-                    stream_modes.append("messages")
-                graph_stream_kwargs: dict[str, Any] = {}
-                if self._graph_has_checkpointer:
-                    stream_modes.append("checkpoints")
-                    graph_stream_kwargs["durability"] = "sync"
-                raw_graph_stream = self._graph.astream(
-                    cast(GraphInputT, graph_input),
-                    config=config,
-                    stream_mode=stream_modes,
-                    **graph_stream_kwargs,
+            def _open_task_graph_stream() -> tuple[
+                AsyncIterator[Any], AsyncIterator[Any]
+            ]:
+                if self._supports_langgraph_stream_modes:
+                    stream_modes = ["values", "updates"]
+                    if stream_tokens:
+                        stream_modes.append("messages")
+                    graph_stream_kwargs: dict[str, Any] = {}
+                    if self._graph_has_checkpointer:
+                        stream_modes.append("checkpoints")
+                        graph_stream_kwargs["durability"] = "sync"
+                    raw_stream = cast(
+                        AsyncIterator[Any],
+                        self._graph.astream(
+                            cast(GraphInputT, graph_input),
+                            config=config,
+                            stream_mode=stream_modes,
+                            **graph_stream_kwargs,
+                        ),
+                    )
+                    return (
+                        track_pending_interrupts(raw_stream, active_interrupts),
+                        raw_stream,
+                    )
+                raw_stream = cast(
+                    AsyncIterator[Any],
+                    self._graph.astream(
+                        cast(GraphInputT, graph_input),
+                        config=config,
+                    ),
                 )
-                graph_stream = track_pending_interrupts(
-                    raw_graph_stream,
-                    active_interrupts,
-                )
-            else:
-                raw_graph_stream = self._graph.astream(
-                    cast(GraphInputT, graph_input),
-                    config=config,
-                )
-                graph_stream = raw_graph_stream
-            graph_iterator = aiter(cast(AsyncIterator[Any], graph_stream))
+                return raw_stream, raw_stream
+
+            owned_stream = _OwnedAsyncStream(
+                _open_task_graph_stream,
+                log_message="Task-backed invocation stream close failed",
+            )
 
             while True:
-                next_chunk = asyncio.create_task(_next_async_item(graph_iterator))
+                next_chunk = asyncio.create_task(owned_stream.next())
                 cancel_waiter = asyncio.create_task(context.cancel.wait())
                 request_cancel_waiter = asyncio.create_task(cancel_request.wait())
                 shutdown_waiter = asyncio.create_task(context.shutdown.wait())
@@ -1753,12 +1950,14 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 await asyncio.gather(*pending, return_exceptions=True)
 
                 stream_finished = False
-                chunk_error: Optional[Exception] = None
+                chunk_error: Optional[BaseException] = None
                 if next_chunk in done:
                     try:
                         chunk = next_chunk.result()
                     except StopAsyncIteration:
                         stream_finished = True
+                    except asyncio.CancelledError as exc:
+                        chunk_error = exc
                     except Exception as exc:  # noqa: BLE001
                         chunk_error = exc
                     else:
@@ -1775,25 +1974,13 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                                 if ai_message is not None:
                                     token = extract_text(ai_message.content)
                                     if token:
-                                        await self._emit_invocation_status(
-                                            event_stream,
-                                            invocation_id=invocation_id,
-                                            session_id=session_id,
-                                            status="in_progress",
-                                            token=token,
-                                        )
+                                        await _emit_in_progress(token=token)
                         elif mode == "messages" and stream_tokens:
                             ai_message = _extract_ai_message(payload)
                             if ai_message is not None:
                                 token = extract_text(ai_message.content)
                                 if token:
-                                    await self._emit_invocation_status(
-                                        event_stream,
-                                        invocation_id=invocation_id,
-                                        session_id=session_id,
-                                        status="in_progress",
-                                        token=token,
-                                    )
+                                    await _emit_in_progress(token=token)
                         elif mode == "checkpoints":
                             checkpoint = _checkpoint_from_stream_payload(payload)
                             if checkpoint is not None:
@@ -1817,27 +2004,31 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     next_chunk.cancel()
                     await asyncio.gather(next_chunk, return_exceptions=True)
                     await _close_task_streams()
-                    publishing_terminal = True
-                    try:
-                        return await self._complete_cancelled_invocation(
-                            event_stream,
-                            invocation_id=invocation_id,
-                            session_id=session_id,
-                            steered=(
-                                not cancel_request.is_set()
-                                and not context.cancel_requested
-                            ),
+                    return await _finish_cancelled(
+                        steered=(
+                            not cancel_request.is_set() and not context.cancel_requested
                         )
-                    finally:
-                        self._cancel_requests.pop(invocation_id, None)
+                    )
 
                 if chunk_error is not None:
-                    raise chunk_error
+                    if isinstance(chunk_error, Exception):
+                        raise chunk_error
+                    raise RuntimeError(
+                        "LangGraph invocation was cancelled internally."
+                    ) from chunk_error
 
                 if stream_finished:
                     break
 
             close_exc = await _close_task_streams()
+            if context.shutdown.is_set():
+                return await context.exit_for_recovery()
+            if cancel_request.is_set() or context.cancel.is_set():
+                return await _finish_cancelled(
+                    steered=(
+                        not cancel_request.is_set() and not context.cancel_requested
+                    )
+                )
             if close_exc is not None:
                 if isinstance(close_exc, Exception):
                     raise close_exc
@@ -1854,84 +2045,73 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 invocation_id,
                 recovery_state,
             )
-        except (EventStreamClosedError, EventStreamNotFoundError):
+            publishing_terminal = True
+            return await self._complete_task_invocation(
+                event_stream,
+                invocation_id=invocation_id,
+                session_id=session_id,
+                response_text=response_text,
+                output_items=pending_items,
+                cancel_request=cancel_request,
+            )
+        except (EventStreamClosedError, EventStreamNotFoundError) as exc:
             if publishing_terminal:
                 raise
-            try:
-                await _close_task_streams()
-                terminal_result = await self._terminal_invocation_result(invocation_id)
-                if terminal_result is not None:
-                    self._cancel_requests.pop(invocation_id, None)
-                    return terminal_result
-                if cancel_request.is_set():
-                    try:
-                        return await self._complete_cancelled_invocation(
-                            event_stream,
-                            invocation_id=invocation_id,
-                            session_id=session_id,
-                            steered=False,
-                        )
-                    finally:
-                        self._cancel_requests.pop(invocation_id, None)
-            except asyncio.CancelledError:
-                await _cleanup_on_cancel()
-                raise
-            self._cancel_requests.pop(invocation_id, None)
-            raise
-        except asyncio.CancelledError:
-            try:
-                await _close_task_streams()
-            finally:
-                await _cleanup_on_cancel()
-            raise
-        except Exception as exc:  # noqa: BLE001
-            if publishing_terminal:
-                raise
-            logger.exception("Task-backed LangGraph invocation failed")
-            try:
-                await _close_task_streams()
-                code, error_message = _map_invocation_error(exc)
-                await self._emit_invocation_status(
-                    event_stream,
-                    invocation_id=invocation_id,
-                    session_id=session_id,
-                    status="failed",
-                    error={"code": code, "message": error_message},
-                    close=True,
-                )
-            except asyncio.CancelledError:
-                await _cleanup_on_cancel()
-                raise
-            except (EventStreamClosedError, EventStreamNotFoundError):
-                logger.debug(
-                    "Invocation %s already has a terminal replay stream",
-                    invocation_id,
-                )
-            except Exception:  # noqa: BLE001
-                logger.exception(
-                    "Failed to publish failed status for invocation %s",
-                    invocation_id,
-                )
+            if replay_closed_error:
                 try:
-                    await self._close_event_stream_quietly(event_stream, invocation_id)
+                    await _close_task_streams()
+                    terminal_result = await self._terminal_invocation_result(
+                        invocation_id
+                    )
+                    if terminal_result is not None:
+                        self._cancel_requests.pop(invocation_id, None)
+                        return terminal_result
+                    if cancel_request.is_set():
+                        return await _finish_cancelled(steered=False)
                 except asyncio.CancelledError:
                     await _cleanup_on_cancel()
                     raise
-            self._cancel_requests.pop(invocation_id, None)
+            await _publish_failure(exc)
             raise
-
-        return await self._complete_task_invocation(
-            event_stream,
-            invocation_id=invocation_id,
-            session_id=session_id,
-            response_text=response_text,
-            output_items=pending_items,
-            cancel_request=cancel_request,
-        )
+        except asyncio.CancelledError as exc:
+            current_task = asyncio.current_task()
+            baseline = cancelling_before if current_task is initial_task else 0
+            worker_cancelled = (
+                current_task is not None and current_task.cancelling() > baseline
+            )
+            if context.shutdown.is_set() or worker_cancelled:
+                try:
+                    await _close_task_streams()
+                finally:
+                    await _cleanup_on_cancel()
+                raise
+            if not publishing_terminal and (
+                cancel_request.is_set() or context.cancel.is_set()
+            ):
+                try:
+                    await _close_task_streams()
+                    return await _finish_cancelled(
+                        steered=(
+                            not cancel_request.is_set() and not context.cancel_requested
+                        )
+                    )
+                except asyncio.CancelledError:
+                    await _cleanup_on_cancel()
+                    raise
+            internal_exc = RuntimeError(
+                "LangGraph invocation was cancelled internally."
+            )
+            await _publish_failure(internal_exc)
+            raise internal_exc from exc
+        except Exception as exc:  # noqa: BLE001
+            if publishing_terminal:
+                raise
+            await _publish_failure(exc)
+            raise
 
     async def _complete_task_invocation(
         self,
-        event_stream: EventStream,
+        event_stream: Optional[EventStream],
         *,
         invocation_id: str,
         session_id: str,
@@ -1956,7 +2136,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 output=output_items,
                 close=True,
             )
-        except (EventStreamClosedError, EventStreamNotFoundError):
+        except (EventStreamClosedError, EventStreamNotFoundError) as exc:
             terminal_result = await self._terminal_invocation_result(invocation_id)
             if terminal_result is not None:
                 result = terminal_result
@@ -1970,10 +2150,23 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                         "message": "Invocation was cancelled.",
                     },
                 )
+                if self._invocation_state_store is not None:
+                    await self._invocation_state_store.set(result)
             else:
+                await self._finalize_failed_terminal_write(
+                    event_stream,
+                    invocation_id=invocation_id,
+                    session_id=session_id,
+                    exc=exc,
+                )
                 raise
-        except Exception:
-            await self._close_event_stream_quietly(event_stream, invocation_id)
+        except Exception as exc:  # noqa: BLE001
+            await self._finalize_failed_terminal_write(
+                event_stream,
+                invocation_id=invocation_id,
+                session_id=session_id,
+                exc=exc,
+            )
             raise
         finally:
             self._cancel_requests.pop(invocation_id, None)
@@ -1981,7 +2174,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
 
     async def _complete_failed_task_invocation(
         self,
-        event_stream: EventStream,
+        event_stream: Optional[EventStream],
         *,
         invocation_id: str,
         session_id: str,
@@ -2001,13 +2194,19 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 status="failed",
                 error=error,
                 close=True,
+                persist_without_replay=True,
             )
         except (EventStreamClosedError, EventStreamNotFoundError):
             terminal_result = await self._terminal_invocation_result(invocation_id)
             if terminal_result is not None:
                 result = terminal_result
-        except Exception:
-            await self._close_event_stream_quietly(event_stream, invocation_id)
+        except Exception as exc:  # noqa: BLE001
+            await self._finalize_failed_terminal_write(
+                event_stream,
+                invocation_id=invocation_id,
+                session_id=session_id,
+                exc=exc,
+            )
             raise
         finally:
             self._cancel_requests.pop(invocation_id, None)
@@ -2015,7 +2214,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
 
     async def _complete_cancelled_invocation(
         self,
-        event_stream: EventStream,
+        event_stream: Optional[EventStream],
         *,
         invocation_id: str,
         session_id: str,
@@ -2042,6 +2241,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 status="cancelled",
                 error=error,
                 close=True,
+                persist_without_replay=True,
             )
         except (EventStreamClosedError, EventStreamNotFoundError):
             logger.debug(
@@ -2051,8 +2251,13 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             terminal_result = await self._terminal_invocation_result(invocation_id)
             if terminal_result is not None:
                 return terminal_result
-        except Exception:
-            await self._close_event_stream_quietly(event_stream, invocation_id)
+        except Exception as exc:  # noqa: BLE001
+            await self._finalize_failed_terminal_write(
+                event_stream,
+                invocation_id=invocation_id,
+                session_id=session_id,
+                exc=exc,
+            )
             raise
         return result
 
@@ -2210,7 +2415,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
 
     async def _emit_invocation_status(
         self,
-        event_stream: EventStream,
+        event_stream: Optional[EventStream],
         *,
         invocation_id: str,
         session_id: str,
@@ -2220,8 +2425,8 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         error: Optional[dict[str, str]] = None,
         token: Optional[str] = None,
         close: bool = False,
+        persist_without_replay: bool = False,
     ) -> None:
-        cursor = await event_stream.last_cursor()
         event = self._invocation_envelope(
             invocation_id,
             session_id,
@@ -2232,16 +2437,37 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         )
         if token is not None:
             event["token"] = token
+        if event_stream is None:
+            if (
+                persist_without_replay
+                and self._invocation_state_store is not None
+                and token is None
+                and not await self._has_committed_terminal_state(invocation_id)
+            ):
+                await self._invocation_state_store.set(event)
+            return
+        try:
+            cursor = await event_stream.last_cursor()
+        except (EventStreamClosedError, EventStreamNotFoundError):
+            self._mark_stream_closed(event_stream)
+            if (
+                persist_without_replay
+                and self._invocation_state_store is not None
+                and token is None
+                and not await self._has_committed_terminal_state(invocation_id)
+            ):
+                await self._invocation_state_store.set(event)
+            raise
         event["sequence_number"] = 0 if cursor is None else cursor + 1
         if self._invocation_state_store is not None and token is None:
             await self._invocation_state_store.set(event)
         try:
             await event_stream.emit(event, close=close)
         except (EventStreamClosedError, EventStreamNotFoundError):
-            self._mark_replay_closed(event_stream)
+            self._mark_stream_closed(event_stream)
             raise
         if close:
-            self._mark_replay_closed(event_stream)
+            self._mark_stream_closed(event_stream)
 
     @staticmethod
     def _invocation_envelope(
@@ -2278,19 +2504,70 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         self,
         event_stream: EventStream,
         *,
-        producer_completion: Optional[_TaskCompletionSignal] = None,
+        task_run: Optional[TaskRun[dict[str, Any]]] = None,
     ) -> AsyncIterator[bytes]:
         subscriber: Optional[AsyncIterator[Any]] = None
-        terminal_frames: Optional[list[bytes]] = None
-        error_frame: Optional[bytes] = None
-        stream_ended_without_terminal = False
+        run_waiter: Optional[asyncio.Task[dict[str, Any]]] = (
+            asyncio.create_task(task_run.result()) if task_run is not None else None
+        )
+        run_exited = False
+        fallback_error: tuple[str, str] = ("internal_error", _INTERNAL_ERROR_MESSAGE)
+        terminal_sent = False
         try:
             subscriber = event_stream.subscribe()
             while True:
-                event = await _next_stream_event(subscriber, producer_completion)
-                if event is _STREAM_ENDED:
-                    stream_ended_without_terminal = True
-                    break
+                if run_waiter is None and not run_exited:
+                    try:
+                        event = await anext(subscriber)
+                    except StopAsyncIteration:
+                        break
+                else:
+                    next_event = asyncio.create_task(_next_async_item(subscriber))
+                    event_ready = False
+                    try:
+                        if run_waiter is not None:
+                            done, _ = await asyncio.wait(
+                                {next_event, run_waiter},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if next_event not in done:
+                                run_exited = True
+                                try:
+                                    run_waiter.result()
+                                except TaskCancelled:
+                                    fallback_error = (
+                                        "cancelled",
+                                        "Invocation was cancelled.",
+                                    )
+                                except BaseException:
+                                    pass
+                                run_waiter = None
+                                if self._is_stream_closed(event_stream):
+                                    # Replay closed; drain without a deadline.
+                                    run_exited = False
+                                    try:
+                                        event = await next_event
+                                    except StopAsyncIteration:
+                                        break
+                                    event_ready = True
+                        if not event_ready:
+                            if run_exited and not next_event.done():
+                                await asyncio.sleep(0)
+                                if not next_event.done():
+                                    next_event.cancel()
+                                    await asyncio.gather(
+                                        next_event, return_exceptions=True
+                                    )
+                                    break
+                            try:
+                                event = next_event.result()
+                            except StopAsyncIteration:
+                                break
+                    except BaseException:
+                        if not next_event.done():
+                            next_event.cancel()
+                            await asyncio.gather(next_event, return_exceptions=True)
+                        raise
 
                 if not isinstance(event, dict):
                     continue
@@ -2301,47 +2578,44 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 status = event.get("status")
                 if status == "completed":
                     frames = [
-                        _encode_output_item_sse(item)
+                        _encode_sse_event("output_item", item)
                         for item in event.get("output") or []
                     ]
-                    frames.append(b"event: done\ndata: {}\n\n")
-                    terminal_frames = frames
-                    break
+                    terminal_sent = True
+                    for frame in frames:
+                        yield frame
+                    yield b"event: done\ndata: {}\n\n"
+                    return
                 if status in {"failed", "cancelled"}:
-                    payload = json.dumps(event.get("error") or {}, ensure_ascii=False)
-                    terminal_frames = [
-                        f"event: error\ndata: {payload}\n\n".encode("utf-8")
-                    ]
-                    break
+                    frame = _encode_sse_event("error", event.get("error") or {})
+                    terminal_sent = True
+                    yield frame
+                    return
         except Exception as exc:  # noqa: BLE001
             logger.exception("Task-backed invocation SSE stream failed")
             code, message = _map_invocation_error(exc)
-            error_frame = _encode_task_sse_error(code, message)
+            terminal_sent = True
+            yield _encode_sse_event("error", {"code": code, "message": message})
+            return
         finally:
+            if run_waiter is not None:
+                if not run_waiter.done():
+                    run_waiter.cancel()
+                await asyncio.gather(run_waiter, return_exceptions=True)
             if subscriber is not None:
                 await _close_async_iterators_safely(
                     subscriber,
                     log_message="Invocation SSE subscriber close failed",
                 )
-                subscriber = None
 
-        if terminal_frames is not None:
-            for frame in terminal_frames:
-                yield frame
-            return
-        if error_frame is not None:
-            yield error_frame
-            return
-        if stream_ended_without_terminal:
-            fallback_code, fallback_message = (
-                producer_completion.fallback_error
-                if producer_completion is not None
-                else ("internal_error", _INTERNAL_ERROR_MESSAGE)
-            )
+        if not terminal_sent:
             logger.warning(
                 "Task-backed invocation SSE stream ended without a terminal event"
             )
-            yield _encode_task_sse_error(fallback_code, fallback_message)
+            yield _encode_sse_event(
+                "error",
+                {"code": fallback_error[0], "message": fallback_error[1]},
+            )
 
     async def _stream_tokens(
         self,
@@ -2350,36 +2624,56 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
     ) -> AsyncIterator[bytes]:
         with _hosting_feature_scope(self._hosting_features):
             active_interrupts: list[Any] = []
-            raw_graph_stream: Optional[AsyncIterator[Any]] = None
-            graph_stream: Optional[AsyncIterator[Any]] = None
-            output_frames: list[bytes] = []
-            error_frame: Optional[bytes] = None
-            base_exc_active = False
-            try:
+            initial_task = asyncio.current_task()
+            cancelling_before = (
+                initial_task.cancelling() if initial_task is not None else 0
+            )
+
+            def _open_direct_graph_stream() -> tuple[
+                AsyncIterator[Any], AsyncIterator[Any]
+            ]:
                 if (
                     self._supports_langgraph_stream_modes
                     and self._graph_has_checkpointer
                 ):
-                    raw_graph_stream = self._graph.astream(
-                        graph_input,
-                        config=config,
-                        stream_mode=["messages", "updates"],
+                    raw_stream = cast(
+                        AsyncIterator[Any],
+                        self._graph.astream(
+                            graph_input,
+                            config=config,
+                            stream_mode=["messages", "updates"],
+                        ),
                     )
-                    graph_stream = track_pending_interrupts(
-                        raw_graph_stream,
-                        active_interrupts,
+                    return (
+                        track_pending_interrupts(raw_stream, active_interrupts),
+                        raw_stream,
                     )
-                elif self._supports_langgraph_stream_modes:
-                    raw_graph_stream = self._graph.astream(
-                        graph_input,
-                        config=config,
-                        stream_mode="messages",
+                if self._supports_langgraph_stream_modes:
+                    raw_stream = cast(
+                        AsyncIterator[Any],
+                        self._graph.astream(
+                            graph_input,
+                            config=config,
+                            stream_mode="messages",
+                        ),
                     )
-                    graph_stream = raw_graph_stream
-                else:
-                    raw_graph_stream = self._graph.astream(graph_input, config=config)
-                    graph_stream = raw_graph_stream
-                async for chunk in graph_stream:
+                    return raw_stream, raw_stream
+                raw_stream = cast(
+                    AsyncIterator[Any],
+                    self._graph.astream(graph_input, config=config),
+                )
+                return raw_stream, raw_stream
+
+            owned_stream = _OwnedAsyncStream(
+                _open_direct_graph_stream,
+                log_message="LangGraph streaming invocation cleanup failed",
+            )
+            try:
+                while True:
+                    try:
+                        chunk = await owned_stream.next()
+                    except StopAsyncIteration:
+                        break
                     mode, payload = _classify_graph_stream_chunk(chunk)
                     ai_message = _extract_ai_message(
                         payload if mode == "messages" else chunk
@@ -2399,45 +2693,43 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     active_interrupts.extend(
                         await detect_pending_interrupts(self._graph, config)
                     )
-                for item in interrupt_output_items(active_interrupts):
-                    output_frames.append(_encode_output_item_sse(item))
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("LangGraph streaming invocation failed")
-                code, message = _map_invocation_error(exc)
-                error_frame = _encode_direct_sse_error(code, message)
-            except BaseException:
-                base_exc_active = True
-                raise
-            finally:
-                close_exc = await _close_async_iterators_safely(
-                    graph_stream,
-                    raw_graph_stream,
-                    log_message="LangGraph streaming invocation cleanup failed",
-                )
-                if (
-                    close_exc is not None
-                    and error_frame is None
-                    and not base_exc_active
-                ):
+                output_frames = [
+                    _encode_sse_event("output_item", item)
+                    for item in interrupt_output_items(active_interrupts)
+                ]
+                close_exc = await owned_stream.aclose()
+                if close_exc is not None:
                     if isinstance(close_exc, Exception):
                         code, message = _map_invocation_error(close_exc)
                     else:
                         code, message = "internal_error", _INTERNAL_ERROR_MESSAGE
-                    error_frame = _encode_direct_sse_error(code, message)
-
-            if error_frame is not None:
-                yield error_frame
-                return
-            for frame in output_frames:
-                yield frame
-            yield b"event: done\ndata: {}\n\n"
+                    yield _encode_direct_sse_error(code, message)
+                    return
+                for frame in output_frames:
+                    yield frame
+                yield b"event: done\ndata: {}\n\n"
+            except asyncio.CancelledError:
+                current_task = asyncio.current_task()
+                baseline = cancelling_before if current_task is initial_task else 0
+                if current_task is not None and current_task.cancelling() > baseline:
+                    raise
+                logger.exception("LangGraph streaming invocation cancelled internally")
+                yield _encode_direct_sse_error(
+                    "internal_error", _INTERNAL_ERROR_MESSAGE
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("LangGraph streaming invocation failed")
+                code, message = _map_invocation_error(exc)
+                yield _encode_direct_sse_error(code, message)
+            finally:
+                await owned_stream.aclose()
 
     @staticmethod
     async def _stream_pending_items(
         pending_items: list[dict[str, Any]],
     ) -> AsyncIterator[bytes]:
         try:
-            frames = [_encode_output_item_sse(item) for item in pending_items]
+            frames = [_encode_sse_event("output_item", item) for item in pending_items]
         except Exception as exc:  # noqa: BLE001
             logger.exception("Failed to encode pending HITL items for streaming")
             code, message = _map_invocation_error(exc)
