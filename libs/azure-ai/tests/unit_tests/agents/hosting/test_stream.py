@@ -590,6 +590,46 @@ async def test_checkpoint_without_id_does_not_store_metadata() -> None:
     assert METADATA_LANGGRAPH_THREAD_ID not in stream.internal_metadata
 
 
+async def test_checkpointed_tool_items_are_not_emitted_again() -> None:
+    """A node can return messages from earlier turns, e.g.
+    ``SummarizationMiddleware`` keeping recent messages. Tool calls and
+    results already in the checkpointed state were emitted by earlier
+    responses, so only the new tool call is emitted."""
+    earlier_call = AIMessage(
+        content="",
+        id="msg-1",
+        tool_calls=[{"name": "get_weather", "id": "call_1", "args": {"city": "X"}}],
+    )
+    earlier_result = ToolMessage(content="sunny", tool_call_id="call_1", id="msg-2")
+    new_call = AIMessage(
+        content="",
+        id="msg-3",
+        tool_calls=[{"name": "get_weather", "id": "call_2", "args": {"city": "Y"}}],
+    )
+    events = await _drive(
+        [
+            (
+                "checkpoints",
+                {
+                    "config": {"configurable": {"thread_id": "thread-1"}},
+                    "values": {"messages": [earlier_call, earlier_result]},
+                },
+            ),
+            (
+                "updates",
+                {"model": {"messages": [earlier_call, earlier_result, new_call]}},
+            ),
+        ]
+    )
+
+    added = [
+        (event["item"]["type"], event["item"]["call_id"])
+        for event in events
+        if isinstance(event, dict) and event["type"] == "response.output_item.added"
+    ]
+    assert added == [("function_call", "call_2")]
+
+
 async def test_checkpoint_event_is_committed_after_cancellation() -> None:
     stream = ResponseEventStream(response_id="resp-test")
     stream.emit_created()
