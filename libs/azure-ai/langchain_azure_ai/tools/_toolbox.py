@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from inspect import signature
 from types import TracebackType
@@ -240,72 +242,57 @@ async def _fetch_require_approval_tools(
 # ── OAuth consent-error helpers ────────────────────────────────────────────────
 
 
-def _has_consent_host(text: str) -> bool:
-    """Return True when *text* contains a URL hosted on consent.azure-apim.net.
+def _consent_url_candidates(message: str) -> Iterator[str]:
+    """Read consent links from a gateway error's JSON payload or plain text."""
+    _, json_start, details = message.partition("{")
+    if json_start:
+        try:
+            payload = json.loads(json_start + details)
+        except json.JSONDecodeError:
+            return
+        errors = payload.get("errors") if isinstance(payload, dict) else None
+        if not isinstance(errors, list):
+            return
+        for entry in errors:
+            error = entry.get("error") if isinstance(entry, dict) else None
+            if isinstance(error, dict) and error.get("code") == "CONSENT_REQUIRED":
+                url = error.get("message")
+                if isinstance(url, str):
+                    yield url
+        return
 
-    URL-like tokens are parsed and checked by hostname instead of substring
-    matching to avoid false positives from arbitrary string positions.
-    """
-    for token in re.findall(r"https?://[^\s'\"<>]+", text):
-        host = urlparse(token).hostname
-        if host and (
-            host == "consent.azure-apim.net" or host.endswith(".consent.azure-apim.net")
-        ):
-            return True
-    return False
+    for opening, url in re.findall(r"(['(])?(https://[^\s\"<>]+)", message):
+        if opening:
+            closing = ")" if opening == "(" else opening
+            url = re.sub(rf"{re.escape(closing)}[.,;:!?]*$", "", url)
+        yield url
 
 
-def _is_consent_error(exc: BaseException) -> bool:
-    """Return True if *exc* contains an OAuth consent-URL error.
-
-    The Foundry MCP gateway returns MCP error code -32006 when an OAuth
-    connection has not yet been authorized. The MCP client may wrap this
-    inside one or more ``ExceptionGroup`` / ``BaseExceptionGroup`` layers;
-    this function recurses to find the error anywhere in the tree.
-
-    Args:
-        exc: The exception to inspect.
-
-    Returns:
-        ``True`` if the exception tree contains an MCP consent error.
-    """
+def _extract_consent_url(exc: BaseException) -> str | None:
+    """Find an HTTPS URL in a structured consent error, including nested errors."""
     error_data = getattr(exc, "error", None)
-    if (
-        error_data is not None
-        and getattr(error_data, "code", None) == _CONSENT_ERROR_CODE
-    ):
-        return True
-    if _has_consent_host(str(exc)):
-        return True
-    if hasattr(exc, "exceptions"):
-        return any(_is_consent_error(sub) for sub in exc.exceptions)
-    return False
-
-
-def _extract_consent_url(exc: BaseException) -> str:
-    """Walk nested exceptions and return the OAuth consent URL string.
-
-    Args:
-        exc: The exception containing the consent URL.
-
-    Returns:
-        The consent URL string, or ``str(exc)`` if no URL can be extracted.
-    """
-    error_data = getattr(exc, "error", None)
-    if (
-        error_data is not None
-        and getattr(error_data, "code", None) == _CONSENT_ERROR_CODE
-    ):
-        return getattr(error_data, "message", str(exc))
-    msg = str(exc)
-    if _has_consent_host(msg):
-        return msg
-    if hasattr(exc, "exceptions"):
+    if getattr(error_data, "code", None) == _CONSENT_ERROR_CODE:
+        message = getattr(error_data, "message", "")
+        if isinstance(message, str):
+            for url in _consent_url_candidates(message):
+                if re.search(r'[\x00-\x20\x7f\s"<>\\]', url):
+                    continue
+                try:
+                    parsed = urlparse(url)
+                    _ = parsed.port
+                    if (
+                        parsed.scheme == "https"
+                        and parsed.hostname
+                        and parsed.username is None
+                    ):
+                        return url
+                except ValueError:
+                    continue
+    if isinstance(exc, BaseExceptionGroup):
         for sub in exc.exceptions:
-            url = _extract_consent_url(sub)
-            if url:
-                return url
-    return str(exc)
+            if consent_url := _extract_consent_url(sub):
+                return consent_url
+    return None
 
 
 def _call_with_supported_kwargs(
@@ -359,7 +346,7 @@ class _ToolboxToolErrorWrapper(BaseTool):
         except ToolException:
             raise
         except Exception as exc:
-            raise ToolException(str(exc)) from exc
+            raise ToolException(_extract_consent_url(exc) or str(exc)) from exc
 
     async def _arun(
         self,
@@ -378,7 +365,7 @@ class _ToolboxToolErrorWrapper(BaseTool):
         except ToolException:
             raise
         except Exception as exc:
-            raise ToolException(str(exc)) from exc
+            raise ToolException(_extract_consent_url(exc) or str(exc)) from exc
 
 
 # ── Toolbox ────────────────────────────────────────────────────────────────────
@@ -394,8 +381,8 @@ class AzureAIProjectToolbox(BaseModel):
 
     - Azure Identity Bearer-token auth via ``get_bearer_token_provider``.
     - ``Foundry-Features`` header injection required by the Foundry MCP gateway.
-    - Graceful OAuth consent-error handling: returns a fallback tool with the
-      consent URL instead of raising, so the agent can surface it to the user.
+    - OAuth consent-error handling: preserves the HTTPS consent URL in
+      tool-call errors, or returns a fallback tool if loading requires consent.
     - Automatic tool-schema sanitization for MCP servers that emit incomplete
       JSON Schemas (missing ``properties`` on ``object`` types).
     - ``handle_tool_error = True`` on every tool so tool-call failures are
@@ -985,8 +972,8 @@ class AzureAIProjectToolbox(BaseModel):
         try:
             tools: List[BaseTool] = await client.get_tools()
         except BaseException as exc:
-            if _is_consent_error(exc):
-                consent_url = _extract_consent_url(exc)
+            consent_url = _extract_consent_url(exc)
+            if consent_url is not None:
                 logger.warning(
                     "OAuth consent required for toolbox at %s. "
                     "Visit the URL below to authorize, then restart the agent:\n\n"
