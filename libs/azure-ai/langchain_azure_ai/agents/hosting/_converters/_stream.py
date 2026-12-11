@@ -39,6 +39,9 @@ Lifecycle per turn (a "turn" is everything appended after the last
      (with the full JSON arguments emitted as a single
      ``function_call_arguments.delta`` followed by ``done``).
    - :class:`ToolMessage` → ``function_call_output`` output items.
+
+   Tool calls and results already in a checkpointed state are not surfaced
+   again, since a node can return messages from earlier turns.
 """
 
 from __future__ import annotations
@@ -137,6 +140,7 @@ async def stream_graph_to_events(
             checkpoint_ref = _extract_checkpoint_ref(payload)
             if checkpoint_ref is not None:
                 task_storage.store_checkpoint_ref(checkpoint_ref)
+            converter.skip_tool_items(_extract_checkpoint_messages(payload))
             async for event in converter.checkpoint():
                 yield event
                 if stop_requested():
@@ -399,6 +403,16 @@ class StreamConverter:
         self._finish(("reasoning", message_id))
         self._finish(("text", message_id))
 
+    def skip_tool_items(self, messages: list[BaseMessage]) -> None:
+        """Treat tool calls/results in *messages* as already emitted."""
+        for message in messages:
+            if isinstance(message, AIMessage):
+                self._emitted_tool_call_ids.update(
+                    _tool_call_id(call) for call in message.tool_calls
+                )
+            elif isinstance(message, ToolMessage) and message.tool_call_id:
+                self._emitted_tool_output_call_ids.add(message.tool_call_id)
+
     async def checkpoint(self) -> AsyncIterator[Any]:
         """Drain all item lifecycles before persisting the SDK checkpoint."""
         async for event in self.flush():
@@ -466,7 +480,7 @@ class StreamConverter:
 
     def _queue_tool_call(self, call: Any) -> None:
         name = str(call.get("name") or "")
-        call_id = str(call.get("id") or call.get("call_id") or "")
+        call_id = _tool_call_id(call)
         if not name or not call_id or call_id in self._emitted_tool_call_ids:
             return
         self._emitted_tool_call_ids.add(call_id)
@@ -520,6 +534,21 @@ def _extract_checkpoint_ref(payload: Any) -> CheckpointRef | None:
     if not isinstance(config, dict):
         return None
     return HostingRunnableConfig(cast(RunnableConfig, config)).checkpoint_ref
+
+
+def _extract_checkpoint_messages(payload: Any) -> list[BaseMessage]:
+    """Extract the ``messages`` state from a LangGraph checkpoint event."""
+    if not isinstance(payload, dict):
+        return []
+    values = payload.get("values")
+    if not isinstance(values, dict):
+        return []
+    messages = values.get("messages")
+    return messages if isinstance(messages, list) else []
+
+
+def _tool_call_id(call: Any) -> str:
+    return str(call.get("id") or call.get("call_id") or "")
 
 
 def _extract_ai_message(payload: Any) -> AIMessage | None:
