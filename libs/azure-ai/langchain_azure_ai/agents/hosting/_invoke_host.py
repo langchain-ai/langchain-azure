@@ -452,7 +452,7 @@ _STREAM_ENDED = object()
 class _TaskCompletionSignal:
     """Signals producer exit and fallback error for attached SSE readers."""
 
-    __slots__ = ("done", "fallback_error")
+    __slots__ = ("done", "fallback_error", "replay_closed")
 
     def __init__(self) -> None:
         self.done = asyncio.Event()
@@ -460,13 +460,14 @@ class _TaskCompletionSignal:
             "internal_error",
             _INTERNAL_ERROR_MESSAGE,
         )
+        self.replay_closed = False
 
 
 async def _next_stream_event(
     subscriber: AsyncIterator[Any],
-    producer_done: Optional[asyncio.Event],
+    producer_completion: Optional[_TaskCompletionSignal],
 ) -> Any:
-    if producer_done is None:
+    if producer_completion is None or producer_completion.replay_closed:
         try:
             return await anext(subscriber)
         except StopAsyncIteration:
@@ -475,8 +476,8 @@ async def _next_stream_event(
     next_event = asyncio.create_task(_next_async_item(subscriber))
     done_waiter: Optional[asyncio.Task[bool]] = None
     try:
-        if not producer_done.is_set():
-            done_waiter = asyncio.create_task(producer_done.wait())
+        if not producer_completion.done.is_set():
+            done_waiter = asyncio.create_task(producer_completion.done.wait())
             done, _ = await asyncio.wait(
                 {next_event, done_waiter},
                 return_when=asyncio.FIRST_COMPLETED,
@@ -487,11 +488,16 @@ async def _next_stream_event(
             if next_event in done:
                 return next_event.result()
 
+        if producer_completion.replay_closed:
+            return await next_event
+
         done, _ = await asyncio.wait(
             {next_event},
             timeout=_PRODUCER_EXIT_DRAIN_SECONDS,
         )
         if next_event not in done:
+            if producer_completion.replay_closed:
+                return await next_event
             next_event.cancel()
             await asyncio.gather(next_event, return_exceptions=True)
             return _STREAM_ENDED
@@ -545,20 +551,6 @@ async def _close_async_iterators_safely(
     if caller_cancel is not None:
         raise caller_cancel
     return first_error
-
-
-async def _close_event_stream_quietly(
-    event_stream: EventStream,
-    invocation_id: str,
-) -> None:
-    try:
-        await event_stream.close()
-    except Exception:  # noqa: BLE001
-        logger.debug(
-            "Failed to close replay stream for invocation %s",
-            invocation_id,
-            exc_info=True,
-        )
 
 
 class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
@@ -708,6 +700,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             MultiTurnTask[dict[str, Any], dict[str, Any]]
         ] = None
         self._active_runs: dict[str, TaskRun[dict[str, Any]]] = {}
+        self._stream_completions: dict[int, set[_TaskCompletionSignal]] = {}
         self._run_cleanup_tasks: set[asyncio.Task[None]] = set()
         self._cancel_requests: dict[str, asyncio.Event] = {}
         self._invocation_state_store: Optional[InvocationStateStore] = None
@@ -1421,20 +1414,65 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         if previous_invocation_id is not None:
             start_kwargs["if_last_input_id"] = previous_invocation_id
 
-        task_run = await self._invocation_task.start(**start_kwargs)
+        if completion is not None:
+            self._stream_completions.setdefault(id(event_stream), set()).add(completion)
+        try:
+            task_run = await self._invocation_task.start(**start_kwargs)
+        except BaseException:
+            if completion is not None:
+                self._discard_stream_completion(event_stream, completion)
+            raise
         self._active_runs[invocation_id] = task_run
         cleanup_task = asyncio.create_task(
-            self._remove_active_run_when_done(invocation_id, task_run, completion)
+            self._remove_active_run_when_done(
+                invocation_id, task_run, completion, event_stream
+            )
         )
         self._run_cleanup_tasks.add(cleanup_task)
         cleanup_task.add_done_callback(self._run_cleanup_tasks.discard)
         return task_run, event_stream, invocation_id, session_id
+
+    def _discard_stream_completion(
+        self,
+        event_stream: EventStream,
+        completion: _TaskCompletionSignal,
+    ) -> None:
+        stream_key = id(event_stream)
+        completions = self._stream_completions.get(stream_key)
+        if completions is None:
+            return
+        completions.discard(completion)
+        if not completions:
+            self._stream_completions.pop(stream_key, None)
+
+    def _mark_replay_closed(self, event_stream: EventStream) -> None:
+        for completion in self._stream_completions.get(id(event_stream), ()):
+            completion.replay_closed = True
+
+    async def _close_event_stream_quietly(
+        self,
+        event_stream: EventStream,
+        invocation_id: str,
+    ) -> None:
+        try:
+            await event_stream.close()
+        except (EventStreamClosedError, EventStreamNotFoundError):
+            self._mark_replay_closed(event_stream)
+        except Exception:  # noqa: BLE001
+            logger.debug(
+                "Failed to close replay stream for invocation %s",
+                invocation_id,
+                exc_info=True,
+            )
+        else:
+            self._mark_replay_closed(event_stream)
 
     async def _remove_active_run_when_done(
         self,
         invocation_id: str,
         task_run: TaskRun[dict[str, Any]],
         completion: Optional[_TaskCompletionSignal] = None,
+        event_stream: Optional[EventStream] = None,
     ) -> None:
         try:
             await task_run.result()
@@ -1449,6 +1487,8 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         finally:
             if completion is not None:
                 completion.done.set()
+                if event_stream is not None:
+                    self._discard_stream_completion(event_stream, completion)
             if self._active_runs.get(invocation_id) is task_run:
                 self._active_runs.pop(invocation_id, None)
 
@@ -1595,7 +1635,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         async def _cleanup_on_cancel() -> None:
             if not context.shutdown.is_set():
                 try:
-                    await _close_event_stream_quietly(event_stream, invocation_id)
+                    await self._close_event_stream_quietly(event_stream, invocation_id)
                 finally:
                     self._cancel_requests.pop(invocation_id, None)
 
@@ -1873,7 +1913,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     invocation_id,
                 )
                 try:
-                    await _close_event_stream_quietly(event_stream, invocation_id)
+                    await self._close_event_stream_quietly(event_stream, invocation_id)
                 except asyncio.CancelledError:
                     await _cleanup_on_cancel()
                     raise
@@ -1933,7 +1973,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             else:
                 raise
         except Exception:
-            await _close_event_stream_quietly(event_stream, invocation_id)
+            await self._close_event_stream_quietly(event_stream, invocation_id)
             raise
         finally:
             self._cancel_requests.pop(invocation_id, None)
@@ -1967,7 +2007,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             if terminal_result is not None:
                 result = terminal_result
         except Exception:
-            await _close_event_stream_quietly(event_stream, invocation_id)
+            await self._close_event_stream_quietly(event_stream, invocation_id)
             raise
         finally:
             self._cancel_requests.pop(invocation_id, None)
@@ -2012,7 +2052,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             if terminal_result is not None:
                 return terminal_result
         except Exception:
-            await _close_event_stream_quietly(event_stream, invocation_id)
+            await self._close_event_stream_quietly(event_stream, invocation_id)
             raise
         return result
 
@@ -2195,7 +2235,13 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         event["sequence_number"] = 0 if cursor is None else cursor + 1
         if self._invocation_state_store is not None and token is None:
             await self._invocation_state_store.set(event)
-        await event_stream.emit(event, close=close)
+        try:
+            await event_stream.emit(event, close=close)
+        except (EventStreamClosedError, EventStreamNotFoundError):
+            self._mark_replay_closed(event_stream)
+            raise
+        if close:
+            self._mark_replay_closed(event_stream)
 
     @staticmethod
     def _invocation_envelope(
@@ -2238,13 +2284,10 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         terminal_frames: Optional[list[bytes]] = None
         error_frame: Optional[bytes] = None
         stream_ended_without_terminal = False
-        producer_done = (
-            producer_completion.done if producer_completion is not None else None
-        )
         try:
             subscriber = event_stream.subscribe()
             while True:
-                event = await _next_stream_event(subscriber, producer_done)
+                event = await _next_stream_event(subscriber, producer_completion)
                 if event is _STREAM_ENDED:
                     stream_ended_without_terminal = True
                     break

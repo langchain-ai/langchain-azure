@@ -2890,3 +2890,264 @@ async def test_error_teardown_cancellation_cleans_up_non_shutdown_replay(
                 await event_stream.emit({"sequence_number": 999, "status": "failed"})
     finally:
         await streams.delete(invocation_id)
+
+
+@pytest.mark.parametrize("outcome", ["completed", "rate_limit"])
+def test_slow_replay_read_after_closed_stream_preserves_terminal_event(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    import openai
+
+    monkeypatch.setattr(
+        "langchain_azure_ai.agents.hosting._invoke_host._PRODUCER_EXIT_DRAIN_SECONDS",
+        0.02,
+    )
+    server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(steerable_conversations=True),
+    )
+
+    if outcome == "completed":
+
+        async def _graph_stream(*_: Any, **__: Any) -> AsyncIterator[tuple[str, Any]]:
+            yield ("messages", (AIMessageChunk(content="hello "), {}))
+            yield ("values", {"messages": [AIMessage(content="hello ")]})
+
+    else:
+
+        async def _graph_stream(*_: Any, **__: Any) -> AsyncIterator[tuple[str, Any]]:
+            yield ("messages", (AIMessageChunk(content="hello "), {}))
+            raise openai.RateLimitError(
+                "SECRET-SLOW-REPLAY",
+                response=_httpx_response(429),
+                body={"code": "rate_limit_exceeded", "message": "SECRET-SLOW-REPLAY"},
+            )
+
+    monkeypatch.setattr(server.graph, "astream", _graph_stream)
+
+    producer_done_seen = asyncio.Event()
+    original_remove = server._remove_active_run_when_done
+
+    async def _observe_remove(*args: Any, **kwargs: Any) -> None:
+        try:
+            await original_remove(*args, **kwargs)
+        finally:
+            producer_done_seen.set()
+
+    monkeypatch.setattr(server, "_remove_active_run_when_done", _observe_remove)
+
+    original_get_or_create = streams.get_or_create
+
+    async def _slow_replay_get_or_create(stream_id: str) -> EventStream:
+        event_stream = await original_get_or_create(stream_id)
+        if getattr(event_stream, "_slow_wrapped", False):
+            return event_stream
+        original_subscribe = event_stream.subscribe
+
+        def _slow_subscribe(*args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            inner = original_subscribe(*args, **kwargs)
+
+            async def _delayed() -> AsyncIterator[Any]:
+                async for item in inner:
+                    if isinstance(item, dict) and item.get("status") in {
+                        "completed",
+                        "failed",
+                    }:
+                        await asyncio.wait_for(producer_done_seen.wait(), timeout=5)
+                        await asyncio.sleep(0.06)
+                    yield item
+
+            return _delayed()
+
+        monkeypatch.setattr(event_stream, "subscribe", _slow_subscribe)
+        setattr(event_stream, "_slow_wrapped", True)
+        return event_stream
+
+    monkeypatch.setattr(streams, "get_or_create", _slow_replay_get_or_create)
+
+    with _client(server) as client:
+        resp = client.post(
+            f"/invocations?agent_session_id=slow-replay-{outcome}",
+            json={"message": "hi", "stream": True},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert "SECRET-SLOW-REPLAY" not in resp.text
+    events = _parse_invocation_sse(resp.text)
+    if outcome == "completed":
+        assert events == [("", {"token": "hello "}), ("done", {})]
+    else:
+        assert events == [
+            ("", {"token": "hello "}),
+            (
+                "error",
+                {
+                    "code": "rate_limit_exceeded",
+                    "message": "An upstream service rate limit was exceeded.",
+                },
+            ),
+        ]
+
+
+async def test_failed_same_id_retry_preserves_existing_stream_completion_tracking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from azure.ai.agentserver.core.tasks import TaskConflictError
+
+    from langchain_azure_ai.agents.hosting._invoke_host import _TaskCompletionSignal
+
+    server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(steerable_conversations=True),
+    )
+    invocation_id = f"same-id-retry-{uuid.uuid4()}"
+    event_stream = await streams.get_or_create(invocation_id)
+    existing = _TaskCompletionSignal()
+    retry = _TaskCompletionSignal()
+    server._stream_completions.setdefault(id(event_stream), set()).add(existing)
+
+    assert server._invocation_task is not None
+
+    async def _fail_start(**_: Any) -> Any:
+        raise TaskConflictError(current_status="in_progress")
+
+    monkeypatch.setattr(server._invocation_task, "start", _fail_start)
+    request = SimpleNamespace(
+        state=SimpleNamespace(
+            invocation_id=invocation_id,
+            session_id="same-id-session",
+            user_id=None,
+            call_id=None,
+        )
+    )
+
+    try:
+        with pytest.raises(TaskConflictError):
+            await server._start_task_invocation(
+                request,  # type: ignore[arg-type]
+                "retry",
+                stream=True,
+                previous_invocation_id=None,
+                completion=retry,
+            )
+
+        assert existing in server._stream_completions[id(event_stream)]
+        assert retry not in server._stream_completions[id(event_stream)]
+
+        server._mark_replay_closed(event_stream)
+        assert existing.replay_closed is True
+        assert retry.replay_closed is False
+    finally:
+        server._discard_stream_completion(event_stream, existing)
+        await streams.delete(invocation_id)
+
+
+async def test_stale_writer_not_found_does_not_mark_replacement_replay_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from azure.ai.agentserver.core.streaming import EventStreamNotFoundError
+
+    from langchain_azure_ai.agents.hosting._invoke_host import _TaskCompletionSignal
+
+    monkeypatch.setattr(
+        "langchain_azure_ai.agents.hosting._invoke_host._PRODUCER_EXIT_DRAIN_SECONDS",
+        0.02,
+    )
+    server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(steerable_conversations=True),
+    )
+    invocation_id = f"stale-replace-{uuid.uuid4()}"
+    old_stream = await streams.get_or_create(invocation_id)
+    old_completion = _TaskCompletionSignal()
+    server._stream_completions.setdefault(id(old_stream), set()).add(old_completion)
+
+    replacement_stream: EventStream | None = None
+    replacement_completion = _TaskCompletionSignal()
+    assert server._invocation_state_store is not None
+    original_store_set = server._invocation_state_store.set
+    replaced = False
+
+    async def _replace_during_persist(envelope: dict[str, Any]) -> None:
+        nonlocal replacement_stream, replaced
+        await original_store_set(envelope)
+        if not replaced:
+            replaced = True
+            await streams.delete(invocation_id)
+            replacement_stream = await streams.get_or_create(invocation_id)
+            server._stream_completions.setdefault(id(replacement_stream), set()).add(
+                replacement_completion
+            )
+
+    monkeypatch.setattr(server._invocation_state_store, "set", _replace_during_persist)
+
+    try:
+        with pytest.raises(EventStreamNotFoundError):
+            await server._emit_invocation_status(
+                old_stream,
+                invocation_id=invocation_id,
+                session_id="stale-session",
+                status="completed",
+                response="stale",
+                close=True,
+            )
+        assert replacement_stream is not None
+        assert old_completion.replay_closed is True
+        assert replacement_completion.replay_closed is False
+
+        original_emit = replacement_stream.emit
+
+        async def _fail_close_emit(event: Any, *, close: bool = False) -> None:
+            if close:
+                raise OSError("No space left on device")
+            await original_emit(event, close=False)
+
+        async def _fail_close() -> None:
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(replacement_stream, "emit", _fail_close_emit)
+        monkeypatch.setattr(replacement_stream, "close", _fail_close)
+
+        await replacement_stream.emit(
+            {
+                "id": invocation_id,
+                "status": "in_progress",
+                "agent_session_id": "stale-session",
+                "token": "fresh ",
+                "sequence_number": 0,
+            }
+        )
+        with pytest.raises(OSError, match="No space left on device"):
+            await server._emit_invocation_status(
+                replacement_stream,
+                invocation_id=invocation_id,
+                session_id="stale-session",
+                status="failed",
+                error={"code": "internal_error", "message": "Internal server error."},
+                close=True,
+            )
+        await server._close_event_stream_quietly(replacement_stream, invocation_id)
+        assert replacement_completion.replay_closed is False
+
+        replacement_completion.done.set()
+        sse_chunks = await asyncio.wait_for(
+            _collect_chunks(
+                server._stream_task_events(
+                    replacement_stream,
+                    producer_completion=replacement_completion,
+                )
+            ),
+            timeout=5,
+        )
+        assert _parse_invocation_sse(b"".join(sse_chunks).decode("utf-8")) == [
+            ("", {"token": "fresh "}),
+            ("error", {"code": "internal_error", "message": "Internal server error."}),
+        ]
+    finally:
+        server._discard_stream_completion(old_stream, old_completion)
+        if replacement_stream is not None:
+            server._discard_stream_completion(
+                replacement_stream, replacement_completion
+            )
+        await streams.delete(invocation_id)
