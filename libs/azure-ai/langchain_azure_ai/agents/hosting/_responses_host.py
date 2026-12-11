@@ -30,8 +30,10 @@ Then call the local server::
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
+import sys
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, closing
 from functools import wraps
@@ -60,8 +62,6 @@ except ImportError as exc:
         "`pip install langchain-azure-ai[hosting]`."
     ) from exc
 
-import anthropic
-import openai
 from azure.core.exceptions import HttpResponseError
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.runnables import RunnableConfig
@@ -169,17 +169,38 @@ _CONTENT_FILTER_MESSAGE = (
 _RATE_LIMIT_MESSAGE = "An upstream service rate limit was exceeded."
 
 
+def _loaded_exception_type(
+    module_name: str, attr_name: str
+) -> Optional[type[BaseException]]:
+    """Return an exception class from an already-initialized module, if present."""
+    module = sys.modules.get(module_name)
+    if module is None:
+        return None
+    candidate = inspect.getattr_static(module, attr_name, None)
+    if isinstance(candidate, type) and issubclass(candidate, BaseException):
+        return candidate
+    return None
+
+
 def _map_responses_error(exc: Exception) -> tuple[str, str]:
     """Return a schema-valid Responses ``(code, message)`` pair for *exc*."""
     if isinstance(exc, ContextOverflowError):
         return "invalid_prompt", _CONTEXT_OVERFLOW_MESSAGE
-    if isinstance(exc, openai.BadRequestError):
-        if exc.code == "context_length_exceeded":
-            return "invalid_prompt", _CONTEXT_OVERFLOW_MESSAGE
-        if exc.code == "content_filter":
-            return "invalid_prompt", _CONTENT_FILTER_MESSAGE
-    if isinstance(exc, (openai.RateLimitError, anthropic.RateLimitError)):
-        return "rate_limit_exceeded", _RATE_LIMIT_MESSAGE
+
+    openai_bad_request = _loaded_exception_type("openai", "BadRequestError")
+    if openai_bad_request is not None and isinstance(exc, openai_bad_request):
+        code = getattr(exc, "code", None)
+        if isinstance(code, str):
+            if code == "context_length_exceeded":
+                return "invalid_prompt", _CONTEXT_OVERFLOW_MESSAGE
+            if code == "content_filter":
+                return "invalid_prompt", _CONTENT_FILTER_MESSAGE
+
+    for module_name in ("openai", "anthropic"):
+        rate_limit = _loaded_exception_type(module_name, "RateLimitError")
+        if rate_limit is not None and isinstance(exc, rate_limit):
+            return "rate_limit_exceeded", _RATE_LIMIT_MESSAGE
+
     if isinstance(exc, HttpResponseError) and exc.status_code == 429:
         return "rate_limit_exceeded", _RATE_LIMIT_MESSAGE
     return "server_error", _SERVER_ERROR_MESSAGE
@@ -1492,10 +1513,22 @@ class ResponsesHostServer:
                             if _is_terminal_response_event(event):
                                 terminal_emitted = True
                             yield event
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 if not (terminal_emitted and handler_exhausted):
                     raise
-                logger.exception("Hosting cleanup failed after terminal response event")
+                if isinstance(exc, _CleanupTimeoutError):
+                    logger.error(
+                        "Hosting cleanup failed after terminal response event: "
+                        "resource=%s error_type=%s",
+                        exc.resource,
+                        type(exc).__name__,
+                    )
+                else:
+                    logger.error(
+                        "Hosting cleanup failed after terminal response event: "
+                        "error_type=%s",
+                        type(exc).__name__,
+                    )
 
     # ------------------------------------------------------------------
     # Validation

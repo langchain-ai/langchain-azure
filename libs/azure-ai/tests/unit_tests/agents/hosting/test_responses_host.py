@@ -3715,7 +3715,7 @@ async def test_handle_create_async_gen_suppresses_post_terminal_cleanup_failure(
 
     store_close = AsyncMock(
         side_effect=(
-            RuntimeError("store close failed")
+            RuntimeError("SECRET-STORE-CLOSE-URL")
             if failing_cleanup == "state_store"
             else None
         )
@@ -3749,7 +3749,7 @@ async def test_handle_create_async_gen_suppresses_post_terminal_cleanup_failure(
 
         async def aclose(self) -> None:
             if failing_cleanup == "handler_iterator":
-                raise RuntimeError("handler close failed")
+                raise RuntimeError("SECRET-HANDLER-CLOSE-URL")
 
     monkeypatch.setattr(server, "handle_create", lambda *_: _TerminalStream())
 
@@ -3765,3 +3765,6 @@ async def test_handle_create_async_gen_suppresses_post_terminal_cleanup_failure(
         "response.completed",
     ]
     assert "cleanup failed" in caplog.text.lower()
+    assert "RuntimeError" in caplog.text
+    assert "SECRET-STORE-CLOSE-URL" not in caplog.text
+    assert "SECRET-HANDLER-CLOSE-URL" not in caplog.text
