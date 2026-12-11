@@ -16,8 +16,8 @@ Two consequences for review:
   directory, moves source between packages, or adds a new dependency edge may
   need matching changes here, or the new code will silently never be linted or
   tested.
-- **The SDK Python matrix is `["3.11", "3.14", "3.15"]`**. Syntax or behavior
-  that breaks only on 3.12–3.13 passes CI.
+- **The SDK Python matrix is `["3.11", "3.15"]`**. Syntax or behavior
+  that breaks only on 3.12–3.14 passes CI.
   Flag constructs whose behavior differs across those versions even though CI
   is green.
 

@@ -184,7 +184,7 @@ PowerShell equivalent:
 1. An existing Foundry project
 2. A deployed model in your Foundry project
 3. Azure CLI installed and authenticated (`az login`)
-4. Python 3.11 through 3.14
+4. Python 3.11 through 3.15
 
 #### Environment setup
 
