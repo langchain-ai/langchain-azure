@@ -24,7 +24,11 @@ from pydantic import TypeAdapter  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 
 from langchain_azure_ai.agents.hosting import ResponsesHostServer  # noqa: E402
-from langchain_azure_ai.agents.hosting._converters import state_to_events  # noqa: E402
+from langchain_azure_ai.agents.hosting._converters import (
+    items_to_messages,  # noqa: E402
+    state_to_events,  # noqa: E402
+)
+from langchain_azure_ai.agents.hosting._converters._utils import tool_output  # noqa: E402
 
 IMAGE = {
     "type": "input_image",
@@ -44,6 +48,236 @@ ATTACHMENTS = [
         "filename": "report.pdf",
     },
 ]
+
+
+@pytest.mark.parametrize("block", ATTACHMENTS)
+def test_replayed_tool_attachments_round_trip(block: dict[str, Any]) -> None:
+    content = [{"type": "input_text", "text": "before"}, block]
+    original = deepcopy(content)
+    message = items_to_messages(
+        [{"type": "function_call_output", "call_id": "call-1", "output": content}]
+    )[0]
+    expected = deepcopy(original)
+    if expected[1]["type"] == "input_image":
+        expected[1].setdefault("detail", "auto")
+    assert tool_output(message.content) == expected
+    assert content == original
+
+
+def test_replayed_empty_mime_data_url_round_trips() -> None:
+    attachment = {
+        "type": "input_file",
+        "file_data": "data:;base64,aGVsbG8=",
+        "filename": "report.pdf",
+    }
+    message = items_to_messages(
+        [{"type": "function_call_output", "call_id": "call-1", "output": [attachment]}]
+    )[0]
+    assert tool_output(message.content) == [
+        {
+            "type": "input_file",
+            "file_data": "data:application/pdf;base64,aGVsbG8=",
+            "filename": "report.pdf",
+        }
+    ]
+
+
+def test_replayed_empty_base64_file_data_round_trips() -> None:
+    attachment = {
+        "type": "input_file",
+        "file_data": "data:application/pdf;base64,",
+        "filename": "empty.pdf",
+    }
+    message = items_to_messages(
+        [{"type": "function_call_output", "call_id": "call-1", "output": [attachment]}]
+    )[0]
+    assert tool_output(message.content) == [attachment]
+
+
+@pytest.mark.parametrize(
+    "block,expected",
+    [
+        (
+            {"type": "image", "base64": "aGVsbG8=", "mime_type": "image/png"},
+            {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,aGVsbG8=",
+                "detail": "auto",
+            },
+        ),
+        (
+            {"type": "image", "file_id": "file-image"},
+            {"type": "input_image", "file_id": "file-image", "detail": "auto"},
+        ),
+        (
+            {
+                "type": "file",
+                "base64": "aGVsbG8=",
+                "mime_type": "application/pdf",
+                "extras": {"filename": "report.pdf"},
+            },
+            {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,aGVsbG8=",
+                "filename": "report.pdf",
+            },
+        ),
+        (
+            {
+                "type": "image",
+                "base64": "aGVsbG8=",
+                "mime_type": "image/png",
+                "extras": {"detail": None},
+            },
+            {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,aGVsbG8=",
+                "detail": "auto",
+            },
+        ),
+        (
+            {
+                "type": "image",
+                "base64": "aGVsbG8=",
+                "mime_type": "image/png",
+                "extras": "not-a-dict",
+            },
+            {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,aGVsbG8=",
+                "detail": "auto",
+            },
+        ),
+        (
+            {"type": "input_image", "file_id": "file-image", "detail": None},
+            {"type": "input_image", "file_id": "file-image", "detail": "auto"},
+        ),
+        (
+            {"type": "input_image", "file_id": "file-image", "detail": ""},
+            {"type": "input_image", "file_id": "file-image", "detail": "auto"},
+        ),
+        (
+            {"type": "image_url", "image_url": "https://example.com/chart.png"},
+            {
+                "type": "input_image",
+                "image_url": "https://example.com/chart.png",
+                "detail": "auto",
+            },
+        ),
+        (
+            {
+                "type": "file",
+                "file": {
+                    "file_data": "data:application/pdf;base64,aGVsbG8=",
+                    "filename": "report.pdf",
+                },
+            },
+            {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,aGVsbG8=",
+                "filename": "report.pdf",
+            },
+        ),
+        (
+            {"type": "file", "file": {"file_id": "file-report"}},
+            {"type": "input_file", "file_id": "file-report"},
+        ),
+        (
+            {"type": "image", "source_type": "id", "id": "file-image"},
+            {"type": "input_image", "file_id": "file-image", "detail": "auto"},
+        ),
+        (
+            {
+                "type": "file",
+                "source_type": "id",
+                "id": "file-report",
+                "metadata": {"filename": "report.pdf"},
+            },
+            {
+                "type": "input_file",
+                "file_id": "file-report",
+                "filename": "report.pdf",
+            },
+        ),
+        (
+            {
+                "type": "file",
+                "id": "lc_block_1",
+                "url": "https://example.com/report.pdf",
+            },
+            {"type": "input_file", "file_url": "https://example.com/report.pdf"},
+        ),
+        (
+            {
+                "type": "file",
+                "url": "data:application/pdf;base64,aGVsbG8=",
+                "extras": {"filename": "report.pdf"},
+            },
+            {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,aGVsbG8=",
+                "filename": "report.pdf",
+            },
+        ),
+        (
+            {
+                "type": "file",
+                "file": {
+                    "url": "data:application/pdf;base64,aGVsbG8=",
+                    "filename": "report.pdf",
+                },
+            },
+            {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,aGVsbG8=",
+                "filename": "report.pdf",
+            },
+        ),
+        (
+            {
+                "type": "image_url",
+                "image_url": {"url": "https://example.com/chart.png", "detail": "auto"},
+                "prompt_cache_breakpoint": {"mode": "explicit"},
+            },
+            {
+                "type": "input_image",
+                "image_url": "https://example.com/chart.png",
+                "detail": "auto",
+                "prompt_cache_breakpoint": {"mode": "explicit"},
+            },
+        ),
+        (
+            {
+                "type": "file",
+                "file_id": "file-report",
+                "extras": {"prompt_cache_breakpoint": {"mode": "explicit"}},
+            },
+            {
+                "type": "input_file",
+                "file_id": "file-report",
+                "prompt_cache_breakpoint": {"mode": "explicit"},
+            },
+        ),
+    ],
+)
+def test_standard_tool_attachments_reach_client(
+    block: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    content = [{"type": "text", "text": "before"}, block]
+    original = deepcopy(content)
+    output = tool_output(content)
+    assert output == [{"type": "input_text", "text": "before"}, expected]
+    TypeAdapter(ResponseOutputItem).validate_python(
+        {
+            "id": "fco_1",
+            "type": "function_call_output",
+            "call_id": "call-1",
+            "status": "completed",
+            "output": output,
+        },
+        strict=True,
+    )
+    assert content == original
 
 
 @pytest.mark.parametrize("block", ATTACHMENTS)
@@ -231,5 +465,78 @@ def test_tool_node_mixed_attachments_reach_http_client(streaming: bool) -> None:
     assert response["status"] == "completed"
     items = [i for i in response["output"] if i["type"] == "function_call_output"]
     assert len(items) == 1
+    assert items[0]["call_id"] == "call-report"
+    assert items[0]["output"] == expected
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_tool_node_standard_attachments_reach_http_client(streaming: bool) -> None:
+    @tool
+    def report() -> list[dict[str, Any]]:
+        """Return standard LangChain attachment blocks directly without Command."""
+        return [
+            {"type": "text", "text": "report"},
+            {
+                "type": "image",
+                "url": "https://example.com/chart.png",
+                "extras": {"detail": "high"},
+            },
+            {
+                "type": "file",
+                "base64": "aGVsbG8=",
+                "mime_type": "application/pdf",
+                "extras": {"filename": "report.pdf"},
+            },
+        ]
+
+    expected: list[Any] = [
+        {"type": "input_text", "text": "report"},
+        IMAGE,
+        {
+            "type": "input_file",
+            "file_data": "data:application/pdf;base64,aGVsbG8=",
+            "filename": "report.pdf",
+        },
+    ]
+    graph = StateGraph(MessagesState)
+    graph.add_node(
+        "plan",
+        lambda _: {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "report", "id": "call-report", "args": {}}],
+                )
+            ]
+        },
+    )
+    graph.add_node("tools", ToolNode([report]))
+    graph.add_edge(START, "plan")
+    graph.add_edge("plan", "tools")
+    graph.add_edge("tools", END)
+    with TestClient(ResponsesHostServer(graph.compile()).app) as client:
+        result = client.post(
+            "/responses",
+            json={
+                "input": "Make a report",
+                "stream": streaming,
+            },
+        )
+    assert result.status_code == 200
+    if streaming:
+        events = [
+            json.loads(line[5:].strip())
+            for line in result.text.splitlines()
+            if line.startswith("data:") and line[5:].strip() != "[DONE]"
+        ]
+        response = next(
+            e["response"] for e in events if e["type"] == "response.completed"
+        )
+    else:
+        response = result.json()
+    assert response["status"] == "completed"
+    items = [i for i in response["output"] if i["type"] == "function_call_output"]
+    assert len(items) == 1
+    TypeAdapter(ResponseOutputItem).validate_python(items[0], strict=True)
     assert items[0]["call_id"] == "call-report"
     assert items[0]["output"] == expected
