@@ -571,10 +571,13 @@ def _extract_ai_message(payload: Any) -> AIMessage | None:
 def _extract_node_updates(payload: Any) -> list[tuple[str, list[BaseMessage]]]:
     """Extract ``(node_name, messages)`` pairs from an ``updates`` payload.
 
-    LangGraph 1.x emits ``{node_name: {"messages": [...]}}`` per node.
+    LangGraph 1.x emits ``{node_name: {"messages": [...]}}`` per node, or a
+    list of such updates when a node writes ``messages`` more than once
+    (e.g. ``ToolNode`` running parallel tools that return ``Command``).
     Older releases occasionally surface the per-node update directly
     (``{"messages": [...]}``); we accept both shapes and label the direct
-    form with an empty node name.
+    form with an empty node name. Like ``add_messages``, a single message
+    is accepted in place of a list.
 
     Args:
         payload: The ``updates`` payload from ``graph.astream``.
@@ -585,18 +588,23 @@ def _extract_node_updates(payload: Any) -> list[tuple[str, list[BaseMessage]]]:
     result: list[tuple[str, list[BaseMessage]]] = []
     if not isinstance(payload, dict):
         return result
-    # Per-node form: {node_name: {"messages": [...]}}
+    # Per-node form: {node_name: {"messages": [...]}} or a list of those
     saw_node_form = False
     for node_name, value in payload.items():
-        if isinstance(value, dict) and "messages" in value:
-            saw_node_form = True
-            messages = value.get("messages") or []
-            if isinstance(messages, list):
-                result.append((str(node_name), messages))
+        for update in value if isinstance(value, list) else [value]:
+            if isinstance(update, dict) and "messages" in update:
+                saw_node_form = True
+                messages = _as_message_list(update["messages"])
+                if isinstance(messages, list):
+                    result.append((str(node_name), messages))
     if saw_node_form:
         return result
     # Direct form: {"messages": [...]}
-    messages = payload.get("messages") or []
+    messages = _as_message_list(payload.get("messages"))
     if isinstance(messages, list):
         result.append(("", messages))
     return result
+
+
+def _as_message_list(messages: Any) -> Any:
+    return [messages] if isinstance(messages, BaseMessage) else messages or []

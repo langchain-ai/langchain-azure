@@ -485,6 +485,61 @@ async def test_tool_message_on_messages_channel_is_ignored() -> None:
     assert events == []
 
 
+async def test_tool_results_from_a_list_of_node_updates_are_emitted() -> None:
+    """``ToolNode`` writes each result separately when a parallel tool returns
+    a ``Command``, so LangGraph emits the node's update as a list."""
+    update = {
+        "tools": [
+            {"messages": [ToolMessage(content="sunny", tool_call_id="call_1")]},
+            {"messages": [ToolMessage(content="rainy", tool_call_id="call_2")]},
+        ]
+    }
+    events = await _drive([("updates", update)])
+
+    added = [
+        (event["item"]["type"], event["item"]["call_id"])
+        for event in events
+        if event["type"] == "response.output_item.added"
+    ]
+    assert added == [
+        ("function_call_output", "call_1"),
+        ("function_call_output", "call_2"),
+    ]
+
+
+async def test_single_message_node_updates_are_emitted() -> None:
+    """Nodes can return one message instead of a list, which
+    ``add_messages`` accepts."""
+    tool_call = AIMessage(
+        content="",
+        id="msg-1",
+        tool_calls=[{"name": "get_weather", "id": "call_1", "args": {"city": "X"}}],
+    )
+    events = await _drive(
+        [
+            ("updates", {"agent": {"messages": tool_call}}),
+            (
+                "updates",
+                {
+                    "tools": {
+                        "messages": ToolMessage(content="sunny", tool_call_id="call_1")
+                    }
+                },
+            ),
+        ]
+    )
+
+    added = [
+        (event["item"]["type"], event["item"]["call_id"])
+        for event in events
+        if event["type"] == "response.output_item.added"
+    ]
+    assert added == [
+        ("function_call", "call_1"),
+        ("function_call_output", "call_1"),
+    ]
+
+
 async def test_checkpoint_event_captures_config_and_commits_response() -> None:
     stream = ResponseEventStream(response_id="resp-test")
     stream.emit_created()
