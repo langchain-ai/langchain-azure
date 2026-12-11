@@ -3374,3 +3374,397 @@ async def test_responses_host_tracer_end_to_end_conversation_id() -> None:
         (span.attributes or {}).get(Attrs.CONVERSATION_ID) == "custom-override-conv"
         for span in spans_custom
     )
+
+
+def _httpx_response(status_code: int) -> Any:
+    import httpx
+
+    return httpx.Response(
+        status_code,
+        request=httpx.Request("POST", "https://example.invalid/v1/responses"),
+    )
+
+
+def test_map_responses_error_is_allowlisted_static_and_schema_valid() -> None:
+    import anthropic
+    import openai
+    from azure.core.exceptions import HttpResponseError
+    from langchain_core.exceptions import ContextOverflowError
+    from openai.types.responses import ResponseError
+    from pydantic import BaseModel, ValidationError
+
+    from langchain_azure_ai.agents.hosting._responses_host import _map_responses_error
+    from langchain_azure_ai.agents.hosting._storage.state_store_factory import (
+        _CleanupTimeoutError,
+    )
+
+    secret = "SECRET-RESPONSES-999"
+
+    class _AdapterOverflowError(ContextOverflowError, openai.BadRequestError):
+        pass
+
+    class _SecretModel(BaseModel):
+        count: int
+
+    try:
+        _SecretModel(count=secret)  # type: ignore[arg-type]
+    except ValidationError as exc:
+        validation_err = exc
+    else:
+        raise AssertionError("Expected ValidationError")
+
+    azure_429 = HttpResponseError(message=secret)
+    azure_429.status_code = 429
+    azure_401 = HttpResponseError(message=secret)
+    azure_401.status_code = 401
+
+    cases: list[tuple[Exception, str, str]] = [
+        (
+            ContextOverflowError(secret),
+            "invalid_prompt",
+            "The request exceeds the model's context limit.",
+        ),
+        (
+            _AdapterOverflowError(
+                secret, response=_httpx_response(400), body={"code": "other"}
+            ),
+            "invalid_prompt",
+            "The request exceeds the model's context limit.",
+        ),
+        (
+            openai.BadRequestError(
+                secret,
+                response=_httpx_response(400),
+                body={"code": "context_length_exceeded", "message": secret},
+            ),
+            "invalid_prompt",
+            "The request exceeds the model's context limit.",
+        ),
+        (
+            openai.BadRequestError(
+                secret,
+                response=_httpx_response(400),
+                body={"code": "content_filter", "message": secret},
+            ),
+            "invalid_prompt",
+            "The model provider blocked the request under its content policy.",
+        ),
+        (
+            openai.BadRequestError(
+                secret,
+                response=_httpx_response(400),
+                body={"code": "unsupported_value", "message": secret},
+            ),
+            "server_error",
+            "An internal error occurred.",
+        ),
+        (
+            openai.RateLimitError(
+                secret,
+                response=_httpx_response(429),
+                body={"code": "rate_limit_exceeded", "message": secret},
+            ),
+            "rate_limit_exceeded",
+            "An upstream service rate limit was exceeded.",
+        ),
+        (
+            anthropic.RateLimitError(
+                secret,
+                response=_httpx_response(429),
+                body={"error": {"message": secret}},
+            ),
+            "rate_limit_exceeded",
+            "An upstream service rate limit was exceeded.",
+        ),
+        (
+            azure_429,
+            "rate_limit_exceeded",
+            "An upstream service rate limit was exceeded.",
+        ),
+        (azure_401, "server_error", "An internal error occurred."),
+        (validation_err, "server_error", "An internal error occurred."),
+        (TimeoutError(secret), "server_error", "An internal error occurred."),
+        (
+            _CleanupTimeoutError("graph_iterator"),
+            "server_error",
+            "An internal error occurred.",
+        ),
+        (RuntimeError(secret), "server_error", "An internal error occurred."),
+    ]
+    for case_exc, expected_code, expected_message in cases:
+        code, message = _map_responses_error(case_exc)
+        assert (code, message) == (expected_code, expected_message)
+        assert secret not in message
+        assert "graph_iterator" not in message
+        assert (
+            ResponseError.model_validate({"code": code, "message": message}).code
+            == expected_code
+        )
+
+
+@pytest.mark.parametrize(
+    ("stream", "error_kind", "expected_code", "expected_message"),
+    [
+        (
+            True,
+            "rate_limit",
+            "rate_limit_exceeded",
+            "An upstream service rate limit was exceeded.",
+        ),
+        (
+            False,
+            "context_overflow",
+            "invalid_prompt",
+            "The request exceeds the model's context limit.",
+        ),
+    ],
+    ids=["stream-rate-limit", "sync-context-overflow"],
+)
+def test_http_responses_maps_mid_stream_and_sync_errors_without_leaking(
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    error_kind: str,
+    expected_code: str,
+    expected_message: str,
+) -> None:
+    import openai
+    from langchain_core.exceptions import ContextOverflowError
+    from langchain_core.messages import AIMessageChunk
+    from openai.types.responses import ResponseError
+
+    secret = "SECRET-RESPONSES-PAYLOAD-42"
+    exc_map: dict[str, Exception] = {
+        "rate_limit": openai.RateLimitError(
+            secret,
+            response=_httpx_response(429),
+            body={"code": "rate_limit_exceeded", "message": secret},
+        ),
+        "context_overflow": ContextOverflowError(secret),
+    }
+    server = ResponsesHostServer(make_echo_graph())
+
+    async def failing_stream(*_: Any, **__: Any) -> AsyncGenerator[Any, None]:
+        yield "messages", (AIMessageChunk(content="partial ", id="msg-mid"), {})
+        raise exc_map[error_kind]
+
+    monkeypatch.setattr(server.graph, "astream", failing_stream)
+
+    with _client(server) as client:
+        resp = client.post(
+            "/responses",
+            json={"input": "hi", "stream": stream, "model": "test"},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert secret not in resp.text
+
+    if stream:
+        events = _parse_sse(resp.text)
+        types = [event_type for event_type, _ in events]
+        assert "response.created" in types
+        assert "response.output_text.delta" in types
+        terminals = [
+            payload
+            for event_type, payload in events
+            if event_type
+            in {"response.completed", "response.failed", "response.incomplete"}
+        ]
+        assert len(terminals) == 1
+        assert terminals[0]["type"] == "response.failed"
+        error_payload = terminals[0]["response"]["error"]
+    else:
+        payload = resp.json()
+        assert payload["status"] == "failed"
+        error_payload = payload["error"]
+
+    validated = ResponseError.model_validate(error_payload)
+    assert validated.code == expected_code
+    assert validated.message == expected_message
+
+
+@pytest.mark.parametrize("failing_step", ["emit_in_progress", "checkpoint"])
+async def test_handle_create_guards_post_created_setup_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    failing_step: str,
+) -> None:
+    import openai
+
+    secret = "SECRET-SETUP-ERR"
+    server = ResponsesHostServer(make_echo_graph())
+    original_new_stream = server._new_stream
+
+    def _patched_stream(request: Any, context: Any) -> Any:
+        event_stream = original_new_stream(request, context)
+
+        def _boom(*_: Any, **__: Any) -> Any:
+            raise openai.RateLimitError(
+                secret,
+                response=_httpx_response(429),
+                body={"code": "rate_limit_exceeded", "message": secret},
+            )
+
+        monkeypatch.setattr(event_stream, failing_step, _boom)
+        return event_stream
+
+    monkeypatch.setattr(server, "_new_stream", _patched_stream)
+    events = [
+        event
+        async for event in server._handle_create_async_gen(
+            _request(), _context(), asyncio.Event()
+        )
+    ]
+    assert events[0]["type"] == "response.created"
+    assert events[-1]["type"] == "response.failed"
+    assert events[-1]["response"]["error"] == {
+        "code": "rate_limit_exceeded",
+        "message": "An upstream service rate limit was exceeded.",
+    }
+    assert secret not in json.dumps(events)
+
+
+async def test_handle_create_emits_sanitized_failed_when_emit_completed_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "SECRET-COMPLETE-FAIL"
+    server = ResponsesHostServer(make_echo_graph())
+    original_new_stream = server._new_stream
+
+    def _patched_stream(request: Any, context: Any) -> Any:
+        event_stream = original_new_stream(request, context)
+
+        def _boom(*_: Any, **__: Any) -> Any:
+            raise RuntimeError(secret)
+
+        monkeypatch.setattr(event_stream, "emit_completed", _boom)
+        return event_stream
+
+    monkeypatch.setattr(server, "_new_stream", _patched_stream)
+    events = [
+        event
+        async for event in server._handle_create_async_gen(
+            _request(), _context(), asyncio.Event()
+        )
+    ]
+    terminals = [
+        event
+        for event in events
+        if isinstance(event, dict)
+        and event.get("type") in {"response.completed", "response.failed"}
+    ]
+    assert len(terminals) == 1
+    assert terminals[0]["type"] == "response.failed"
+    assert terminals[0]["response"]["error"] == {
+        "code": "server_error",
+        "message": "An internal error occurred.",
+    }
+    assert all(
+        secret not in json.dumps(event) for event in events if isinstance(event, dict)
+    )
+
+
+async def test_handle_create_does_not_retry_failing_emit_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = ResponsesHostServer(make_echo_graph())
+    original_new_stream = server._new_stream
+    emit_failed_calls = 0
+
+    def _patched_stream(request: Any, context: Any) -> Any:
+        event_stream = original_new_stream(request, context)
+
+        def _boom(*_: Any, **__: Any) -> Any:
+            nonlocal emit_failed_calls
+            emit_failed_calls += 1
+            raise RuntimeError("emit_failed broken")
+
+        monkeypatch.setattr(event_stream, "emit_failed", _boom)
+        return event_stream
+
+    cancel = asyncio.Event()
+    context = _context()
+
+    async def _cancelling_stream(*_: Any, **__: Any) -> AsyncGenerator[Any, None]:
+        context.client_cancelled = True
+        cancel.set()
+        if False:  # pragma: no cover
+            yield None
+
+    monkeypatch.setattr(server, "_new_stream", _patched_stream)
+    monkeypatch.setattr(server.graph, "astream", _cancelling_stream)
+
+    with pytest.raises(RuntimeError, match="emit_failed broken"):
+        _ = [
+            event
+            async for event in server._handle_create_async_gen(
+                _request(), context, cancel
+            )
+        ]
+
+    assert emit_failed_calls == 1
+
+
+@pytest.mark.parametrize("failing_cleanup", ["handler_iterator", "state_store"])
+async def test_handle_create_async_gen_suppresses_post_terminal_cleanup_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    failing_cleanup: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from azure.ai.agentserver.core.storage import FoundryStateStore
+
+    from langchain_azure_ai.agents.hosting._storage import get_state_store
+
+    store_close = AsyncMock(
+        side_effect=(
+            RuntimeError("SECRET-STORE-CLOSE-URL")
+            if failing_cleanup == "state_store"
+            else None
+        )
+    )
+    store = SimpleNamespace(get=AsyncMock(), aclose=store_close)
+    monkeypatch.setattr(
+        FoundryStateStore, "get_or_create", AsyncMock(return_value=store)
+    )
+    server = ResponsesHostServer(make_echo_graph())
+
+    class _TerminalStream:
+        def __init__(self) -> None:
+            self._items = [
+                {"type": "response.created", "response": {"status": "in_progress"}},
+                {"type": "response.completed", "response": {"status": "completed"}},
+            ]
+            self._index = 0
+
+        def __aiter__(self) -> "_TerminalStream":
+            return self
+
+        async def __anext__(self) -> dict[str, Any]:
+            if self._index == 0:
+                async with get_state_store(server, FoundryStateStore, "chain"):
+                    pass
+            if self._index >= len(self._items):
+                raise StopAsyncIteration
+            item = self._items[self._index]
+            self._index += 1
+            return item
+
+        async def aclose(self) -> None:
+            if failing_cleanup == "handler_iterator":
+                raise RuntimeError("SECRET-HANDLER-CLOSE-URL")
+
+    monkeypatch.setattr(server, "handle_create", lambda *_: _TerminalStream())
+
+    events = [
+        event
+        async for event in server._handle_create_async_gen(
+            _request(), _context(), asyncio.Event()
+        )
+    ]
+
+    assert [event["type"] for event in events] == [
+        "response.created",
+        "response.completed",
+    ]
+    assert "cleanup failed" in caplog.text.lower()
+    assert "RuntimeError" in caplog.text
+    assert "SECRET-STORE-CLOSE-URL" not in caplog.text
+    assert "SECRET-HANDLER-CLOSE-URL" not in caplog.text
