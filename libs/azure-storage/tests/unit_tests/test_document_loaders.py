@@ -264,6 +264,30 @@ def test_default_credential(
     assert isinstance(cred, azure.identity.DefaultAzureCredential)
 
 
+@pytest.mark.parametrize("provided", [False, True])
+def test_credential_cleanup(
+    create_azure_blob_storage_loader: Callable[..., AzureBlobStorageLoader],
+    mock_container_client: Tuple[MagicMock, MagicMock],
+    provided: bool,
+) -> None:
+    client_cls, _ = mock_container_client
+    with (
+        azure.identity.DefaultAzureCredential() as credential,
+        patch.object(azure.identity.DefaultAzureCredential, "close") as mock_close,
+    ):
+        loader = create_azure_blob_storage_loader(
+            blob_names="directory/test_file.txt",
+            credential=credential if provided else None,
+        )
+        list(loader.lazy_load())
+
+        if provided:
+            assert client_cls.call_args.kwargs["credential"] is credential
+            mock_close.assert_not_called()
+        else:
+            mock_close.assert_called_once_with()
+
+
 def test_override_credential(
     mock_container_client: Tuple[MagicMock, MagicMock],
     create_azure_blob_storage_loader: Callable[..., AzureBlobStorageLoader],
