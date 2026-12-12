@@ -616,6 +616,16 @@ agent.invoke(
 
 Pass a standalone backend (such as `FilesystemBackend`) to `get_skills(backend=...)`
 or `aget_skills(backend=...)` to write skill files directly into that backend.
+
+When the `opentelemetry` extra is installed, each loading call
+(`get_tools()`, `get_tools_requiring_approval()`, `get_resources()`,
+`get_skills()` and their async forms) emits a `toolbox.<operation>` span on the
+application's tracer provider. The span records the toolbox name and version,
+the returned item count (`azure.ai.toolbox.item_count`) and the outcome
+(`azure.ai.toolbox.outcome`: `success`, `error`, or `consent_required` when the
+toolbox needs OAuth consent). Failed loads also set `error.type`. Resource
+contents, credentials, consent URLs and error messages are not recorded.
+
 See the [Foundry Toolbox sample](https://github.com/langchain-ai/langchain-azure/blob/main/samples/hosting/langgraph-hosted-agents/responses/04_foundry_toolbox/README.md).
 
 Use tools from Azure AI services as LangChain tools via `AzureAIServicesToolkit`. Available tools include Azure AI Content Understanding, Document Intelligence, Image Analysis, Text Analytics for Health, and more.
