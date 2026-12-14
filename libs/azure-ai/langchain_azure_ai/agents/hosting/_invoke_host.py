@@ -40,6 +40,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generic, Optional, TypeVar, cast
 
@@ -126,6 +127,14 @@ _REPLAY_EVENT_TTL_SECONDS = 600.0
 _INTERNAL_ERROR_MESSAGE = "Internal server error."
 _USER_ID_HEADER = "x-agent-user-id"
 _FOUNDRY_CALL_ID_HEADER = "x-agent-foundry-call-id"
+
+
+@dataclass(slots=True)
+class _SSEFailureMarker:
+    invocation_id: str
+    task_id: str
+    event_stream: EventStream
+    future: asyncio.Future[None]
 
 
 class _HITLRequestError(ValueError):
@@ -519,6 +528,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         self._active_runs: dict[str, TaskRun[dict[str, Any]]] = {}
         self._run_cleanup_tasks: set[asyncio.Task[None]] = set()
         self._cancel_requests: dict[str, asyncio.Event] = {}
+        self._sse_failure_markers: dict[str, _SSEFailureMarker] = {}
         self._invocation_state_store: Optional[InvocationStateStore] = None
 
         if app is not None:
@@ -1037,6 +1047,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 event_stream,
                 invocation_id,
                 session_id,
+                _,
             ) = await self._start_task_invocation(
                 request,
                 message,
@@ -1103,7 +1114,13 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         previous_invocation_id: Optional[str],
     ) -> Response:
         try:
-            task_run, event_stream, _, _ = await self._start_task_invocation(
+            (
+                task_run,
+                event_stream,
+                _,
+                _,
+                failure_marker,
+            ) = await self._start_task_invocation(
                 request,
                 message,
                 stream=stream,
@@ -1154,7 +1171,10 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
 
         if stream:
             return StreamingResponse(
-                self._stream_task_events(event_stream),
+                self._stream_task_events(
+                    event_stream,
+                    failure_marker=failure_marker,
+                ),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -1193,7 +1213,13 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         *,
         stream: bool,
         previous_invocation_id: Optional[str],
-    ) -> tuple[TaskRun[dict[str, Any]], EventStream, str, str]:
+    ) -> tuple[
+        TaskRun[dict[str, Any]],
+        EventStream,
+        str,
+        str,
+        Optional[_SSEFailureMarker],
+    ]:
         if self._invocation_task is None:
             raise RuntimeError("Task-backed invocation hosting is not configured.")
 
@@ -1225,14 +1251,28 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         if previous_invocation_id is not None:
             start_kwargs["if_last_input_id"] = previous_invocation_id
 
-        task_run = await self._invocation_task.start(**start_kwargs)
+        failure_marker = (
+            self._register_sse_failure_marker(
+                invocation_id=invocation_id,
+                task_id=task_id,
+                event_stream=event_stream,
+            )
+            if stream
+            else None
+        )
+        try:
+            task_run = await self._invocation_task.start(**start_kwargs)
+        except BaseException:
+            if failure_marker is not None:
+                self._clear_sse_failure_marker(failure_marker)
+            raise
         self._active_runs[invocation_id] = task_run
         cleanup_task = asyncio.create_task(
             self._remove_active_run_when_done(invocation_id, task_run)
         )
         self._run_cleanup_tasks.add(cleanup_task)
         cleanup_task.add_done_callback(self._run_cleanup_tasks.discard)
-        return task_run, event_stream, invocation_id, session_id
+        return task_run, event_stream, invocation_id, session_id, failure_marker
 
     async def _remove_active_run_when_done(
         self,
@@ -1282,20 +1322,68 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             raise RuntimeError("Task-backed invocation state is not configured.")
         await self._invocation_state_store.set_recovery_state(invocation_id, state)
 
+    def _register_sse_failure_marker(
+        self,
+        *,
+        invocation_id: str,
+        task_id: str,
+        event_stream: EventStream,
+    ) -> Optional[_SSEFailureMarker]:
+        if invocation_id in self._sse_failure_markers:
+            return None
+        marker = _SSEFailureMarker(
+            invocation_id=invocation_id,
+            task_id=task_id,
+            event_stream=event_stream,
+            future=asyncio.get_running_loop().create_future(),
+        )
+        self._sse_failure_markers[invocation_id] = marker
+        return marker
+
+    def _clear_sse_failure_marker(self, marker: _SSEFailureMarker) -> bool:
+        if self._sse_failure_markers.get(marker.invocation_id) is marker:
+            self._sse_failure_markers.pop(marker.invocation_id, None)
+            return True
+        return False
+
     async def _execute_task_invocation(
         self,
         context: TaskContext[dict[str, Any]],
     ) -> dict[str, Any]:
-        raw_user_id = context.input.get("user_id")
-        user_id = raw_user_id if isinstance(raw_user_id, str) and raw_user_id else None
-        raw_call_id = context.input.get("call_id")
-        call_id = raw_call_id if isinstance(raw_call_id, str) and raw_call_id else None
-        with _platform_request_context(
-            call_id=call_id,
-            user_id=user_id,
-            session_id=str(context.input["session_id"]),
-        ):
-            return await self._execute_task_invocation_with_context(context)
+        failure_marker: Optional[_SSEFailureMarker] = None
+        try:
+            raw_user_id = context.input.get("user_id")
+            user_id = (
+                raw_user_id if isinstance(raw_user_id, str) and raw_user_id else None
+            )
+            raw_call_id = context.input.get("call_id")
+            call_id = (
+                raw_call_id if isinstance(raw_call_id, str) and raw_call_id else None
+            )
+            invocation_id = str(context.input["invocation_id"])
+            session_id = str(context.input["session_id"])
+            if bool(context.input.get("stream", False)):
+                candidate = self._sse_failure_markers.get(invocation_id)
+                if candidate is not None and candidate.task_id == _internal_session_id(
+                    session_id, user_id
+                ):
+                    failure_marker = candidate
+            with _platform_request_context(
+                call_id=call_id,
+                user_id=user_id,
+                session_id=session_id,
+            ):
+                return await self._execute_task_invocation_with_context(context)
+        except Exception:
+            if failure_marker is not None and self._clear_sse_failure_marker(
+                failure_marker
+            ):
+                if not failure_marker.future.done():
+                    failure_marker.future.set_result(None)
+            raise
+        finally:
+            if failure_marker is not None:
+                self._clear_sse_failure_marker(failure_marker)
 
     async def _execute_task_invocation_with_context(
         self,
@@ -1915,6 +2003,9 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         token: Optional[str] = None,
         close: bool = False,
     ) -> None:
+        marker = self._sse_failure_markers.get(invocation_id) if close else None
+        if marker is not None and marker.event_stream is not event_stream:
+            marker = None
         cursor = await event_stream.last_cursor()
         event = self._invocation_envelope(
             invocation_id,
@@ -1930,6 +2021,8 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         if self._invocation_state_store is not None and token is None:
             await self._invocation_state_store.set(event)
         await event_stream.emit(event, close=close)
+        if marker is not None:
+            self._clear_sse_failure_marker(marker)
 
     @staticmethod
     def _invocation_envelope(
@@ -1965,11 +2058,36 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
     async def _stream_task_events(
         self,
         event_stream: EventStream,
+        *,
+        failure_marker: Optional[_SSEFailureMarker] = None,
     ) -> AsyncIterator[bytes]:
         subscriber: Optional[AsyncIterator[Any]] = None
+        next_event: Optional[asyncio.Task[Any]] = None
+        failure_future = failure_marker.future if failure_marker is not None else None
         try:
-            subscriber = event_stream.subscribe()
-            async for event in subscriber:
+            subscriber = aiter(event_stream.subscribe())
+            while True:
+                if failure_future is None:
+                    try:
+                        event = await anext(subscriber)
+                    except StopAsyncIteration:
+                        break
+                else:
+                    next_event = asyncio.create_task(_next_async_item(subscriber))
+                    done, _ = await asyncio.wait(
+                        {next_event, failure_future},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if next_event in done:
+                        current_event_task = next_event
+                        next_event = None
+                        try:
+                            event = current_event_task.result()
+                        except StopAsyncIteration:
+                            break
+                    else:
+                        break
+
                 if not isinstance(event, dict):
                     continue
                 token = event.get("token")
@@ -1996,6 +2114,12 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 "Task-backed invocation SSE stream ended without a terminal event"
             )
         finally:
+            if failure_marker is not None:
+                self._clear_sse_failure_marker(failure_marker)
+            if next_event is not None:
+                if not next_event.done():
+                    next_event.cancel()
+                await asyncio.gather(next_event, return_exceptions=True)
             if subscriber is not None:
                 try:
                     await _close_async_iterator(subscriber)
