@@ -8,9 +8,10 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import os
 import threading
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -2059,3 +2060,130 @@ def test_direct_sse_guards_post_graph_hitl_error(
         'data: {"token": "hi "}\n\n'
         'event: error\ndata: {"error": "Internal server error."}\n\n'
     )
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["file_replay_enospc", "early_worker_setup_error"],
+)
+async def test_task_backed_sse_terminates_without_terminal_replay_event(
+    scenario: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    secret = "SECRET-UNPUBLISHED-TERMINAL-BOOM"
+    server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+
+    token_received = asyncio.Event()
+    real_fsync = os.fsync
+    target_stat: os.stat_result | None = None
+    fsync_enospc_count = 0
+
+    if scenario == "file_replay_enospc":
+
+        async def _gated_stream(*_: Any, **__: Any) -> AsyncIterator[tuple[str, Any]]:
+            yield ("messages", (AIMessageChunk(content="hi "), {}))
+            await token_received.wait()
+            yield ("values", {"messages": [AIMessage(content="hi ")]})
+
+        def _scoped_fsync(fd: int) -> None:
+            nonlocal fsync_enospc_count
+            if target_stat is not None and os.path.samestat(os.fstat(fd), target_stat):
+                fsync_enospc_count += 1
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real_fsync(fd)
+
+        monkeypatch.setattr(server.graph, "astream", _gated_stream)
+        monkeypatch.setattr(os, "fsync", _scoped_fsync)
+    else:
+
+        def _boom(*_: Any, **__: Any) -> Any:
+            raise RuntimeError(secret)
+
+        monkeypatch.setattr(server, "build_task_runnable_config", _boom)
+
+    request_body = json.dumps({"message": "hello", "stream": True}).encode("utf-8")
+    sent_request = False
+    status_code: int | None = None
+    invocation_id: str | None = None
+    chunks: list[bytes] = []
+    completed_response = False
+
+    async def _receive() -> dict[str, Any]:
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": request_body, "more_body": False}
+        await asyncio.Future()
+        return {"type": "http.disconnect"}
+
+    async def _send(message: MutableMapping[str, Any]) -> None:
+        nonlocal status_code, invocation_id, target_stat, completed_response
+        if message["type"] == "http.response.start":
+            status_code = message["status"]
+            headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in message["headers"]
+            }
+            invocation_id = headers["x-agent-invocation-id"]
+            return
+        if message["type"] == "http.response.body":
+            chunk = message.get("body", b"")
+            if chunk:
+                chunks.append(chunk)
+            if (
+                scenario == "file_replay_enospc"
+                and not token_received.is_set()
+                and chunk == _TOKEN_FRAME
+            ):
+                assert invocation_id is not None
+                stream_path = tmp_path / "streams" / f"{invocation_id}.jsonl"
+                assert stream_path.is_file()
+                target_stat = os.stat(stream_path)
+                token_received.set()
+            if not message.get("more_body", False):
+                completed_response = True
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/invocations",
+        "raw_path": b"/invocations",
+        "query_string": f"agent_session_id=task-sse-{scenario}".encode("ascii"),
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(request_body)).encode("ascii")),
+        ],
+        "client": ("127.0.0.1", 0),
+        "server": ("testserver", 80),
+    }
+
+    persisted: dict[str, Any] | None = None
+    try:
+        async with server.app.router.lifespan_context(server.app):
+            async with asyncio.timeout(5.0):
+                await server.app(scope, _receive, _send)
+            assert invocation_id is not None
+            persisted = await server._latest_invocation_event(invocation_id)
+    finally:
+        target_stat = None
+        if invocation_id is not None:
+            await streams.delete(invocation_id)
+
+    assert status_code == 200
+    assert completed_response is True
+    body = b"".join(chunks)
+    if scenario == "file_replay_enospc":
+        assert fsync_enospc_count >= 1
+        assert body == _TOKEN_FRAME + _INTERNAL_ERROR_FRAME
+        assert persisted is not None
+        assert persisted["status"] == "completed"
+    else:
+        assert body == _INTERNAL_ERROR_FRAME
