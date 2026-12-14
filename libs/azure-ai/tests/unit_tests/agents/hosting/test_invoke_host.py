@@ -1852,3 +1852,153 @@ def test_previous_invocation_id_mismatch_returns_conflict() -> None:
 
     assert second.status_code == 409, second.text
     assert "previous_invocation_id" in second.json()["error"]
+
+
+def test_task_backed_sse_sanitizes_mid_stream_worker_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    secret = "SECRET-TASK-WORKER-BOOM"
+    server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+
+    async def _failing_stream(*_: Any, **__: Any) -> AsyncIterator[tuple[str, Any]]:
+        yield ("messages", (AIMessageChunk(content="hi "), {}))
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(server.graph, "astream", _failing_stream)
+
+    with _client(server) as client:
+        resp = client.post(
+            "/invocations?agent_session_id=task-sse-err",
+            json={"message": "hello", "stream": True},
+        )
+        invocation_id = resp.headers["x-agent-invocation-id"]
+        polled = client.get(f"/invocations/{invocation_id}")
+
+    assert resp.status_code == 200, resp.text
+    assert secret not in resp.text
+    assert resp.text == (
+        'data: {"token": "hi "}\n\n'
+        'event: error\ndata: {"code": "internal_error", '
+        '"message": "Internal server error."}\n\n'
+    )
+    assert polled.status_code == 200, polled.text
+    assert secret not in polled.text
+    assert polled.json()["status"] == "failed"
+    assert polled.json()["error"] == {
+        "code": "internal_error",
+        "message": "Internal server error.",
+    }
+
+
+_TOKEN_FRAME = b'data: {"token": "hi "}\n\n'
+_INTERNAL_ERROR_FRAME = (
+    b'event: error\ndata: {"code": "internal_error", '
+    b'"message": "Internal server error."}\n\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_frames"),
+    [
+        ("subscribe_error", [_INTERNAL_ERROR_FRAME]),
+        ("read_error", [_TOKEN_FRAME, _INTERNAL_ERROR_FRAME]),
+        ("premature_eof", [_TOKEN_FRAME, _INTERNAL_ERROR_FRAME]),
+        (
+            "encoding_error",
+            [
+                _TOKEN_FRAME,
+                b'event: output_item\ndata: {"type": "message", "text": "ok"}\n\n',
+                _INTERNAL_ERROR_FRAME,
+            ],
+        ),
+        (
+            "close_after_domain_error",
+            [
+                _TOKEN_FRAME,
+                b'event: error\ndata: {"code": "interrupt_rejected", '
+                b'"message": "Rejected."}\n\n',
+            ],
+        ),
+    ],
+)
+async def test_stream_task_events_guards_reader_failures_and_cleanup(
+    mode: str,
+    expected_frames: list[bytes],
+) -> None:
+    secret = "SECRET-READER-ERR"
+    subscriber_closed = False
+    stream_closed = False
+
+    async def _sub() -> AsyncIterator[dict[str, Any]]:
+        nonlocal subscriber_closed
+        try:
+            yield {"status": "in_progress", "token": "hi "}
+            if mode == "read_error":
+                raise RuntimeError(secret)
+            if mode == "encoding_error":
+                yield {
+                    "status": "completed",
+                    "output": [{"type": "message", "text": "ok"}, {"bad": object()}],
+                }
+            elif mode == "close_after_domain_error":
+                yield {
+                    "status": "failed",
+                    "error": {"code": "interrupt_rejected", "message": "Rejected."},
+                }
+        finally:
+            subscriber_closed = True
+            if mode == "close_after_domain_error":
+                raise RuntimeError(secret)
+
+    def _subscribe() -> AsyncIterator[dict[str, Any]]:
+        if mode == "subscribe_error":
+            raise RuntimeError(secret)
+        return _sub()
+
+    async def _close_stream() -> None:
+        nonlocal stream_closed
+        stream_closed = True
+
+    server = InvocationsHostServer(make_echo_graph())
+    fake_stream = SimpleNamespace(subscribe=_subscribe, close=_close_stream)
+    frames = [
+        frame
+        async for frame in server._stream_task_events(fake_stream)  # type: ignore[arg-type]
+    ]
+
+    assert frames == expected_frames
+    assert secret.encode() not in b"".join(frames)
+    assert stream_closed is False
+    if mode != "subscribe_error":
+        assert subscriber_closed is True
+
+
+async def test_stream_task_events_early_close_closes_only_subscriber() -> None:
+    subscriber_closed = False
+    stream_closed = False
+
+    async def _sub() -> AsyncIterator[dict[str, Any]]:
+        nonlocal subscriber_closed
+        try:
+            yield {"status": "in_progress", "token": "hi "}
+            yield {"status": "completed", "output": []}
+        finally:
+            subscriber_closed = True
+
+    async def _close_stream() -> None:
+        nonlocal stream_closed
+        stream_closed = True
+
+    server = InvocationsHostServer(make_echo_graph())
+    fake_stream = SimpleNamespace(subscribe=_sub, close=_close_stream)
+    sse = server._stream_task_events(fake_stream)  # type: ignore[arg-type]
+
+    assert await anext(sse) == _TOKEN_FRAME
+    await getattr(sse, "aclose")()
+    assert subscriber_closed is True
+    assert stream_closed is False

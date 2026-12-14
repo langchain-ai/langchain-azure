@@ -123,6 +123,7 @@ _METADATA_CHECKPOINT_ID = "langgraph_checkpoint_id"
 _METADATA_CHECKPOINT_THREAD_ID = "langgraph_thread_id"
 _METADATA_GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id"
 _REPLAY_EVENT_TTL_SECONDS = 600.0
+_INTERNAL_ERROR_MESSAGE = "Internal server error."
 _USER_ID_HEADER = "x-agent-user-id"
 _FOUNDRY_CALL_ID_HEADER = "x-agent-foundry-call-id"
 
@@ -352,6 +353,17 @@ async def _close_async_iterator(iterator: AsyncIterator[Any]) -> None:
     close = getattr(iterator, "aclose", None)
     if close is not None:
         await close()
+
+
+def _encode_sse_event(event_name: str, payload: Any) -> bytes:
+    encoded = json.dumps(payload, ensure_ascii=False)
+    return f"event: {event_name}\ndata: {encoded}\n\n".encode("utf-8")
+
+
+_SSE_INTERNAL_ERROR_FRAME = _encode_sse_event(
+    "error",
+    {"code": "internal_error", "message": _INTERNAL_ERROR_MESSAGE},
+)
 
 
 class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
@@ -1584,7 +1596,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 return result
             self._cancel_requests.pop(invocation_id, None)
             raise
-        except Exception as exc:
+        except Exception:
             logger.exception("Task-backed LangGraph invocation failed")
             try:
                 await self._emit_invocation_status(
@@ -1592,7 +1604,10 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     invocation_id=invocation_id,
                     session_id=session_id,
                     status="failed",
-                    error={"code": "internal_error", "message": str(exc)},
+                    error={
+                        "code": "internal_error",
+                        "message": _INTERNAL_ERROR_MESSAGE,
+                    },
                     close=True,
                 )
             except (EventStreamClosedError, EventStreamNotFoundError):
@@ -1947,24 +1962,50 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         self,
         event_stream: EventStream,
     ) -> AsyncIterator[bytes]:
-        async for event in event_stream.subscribe():
-            if not isinstance(event, dict):
-                continue
-            token = event.get("token")
-            if isinstance(token, str) and token:
-                payload = json.dumps({"token": token}, ensure_ascii=False)
-                yield f"data: {payload}\n\n".encode("utf-8")
-            status = event.get("status")
-            if status == "completed":
-                for item in event.get("output") or []:
-                    payload = json.dumps(item, ensure_ascii=False)
-                    yield f"event: output_item\ndata: {payload}\n\n".encode("utf-8")
-                yield b"event: done\ndata: {}\n\n"
-                return
-            if status in {"failed", "cancelled"}:
-                payload = json.dumps(event.get("error") or {}, ensure_ascii=False)
-                yield f"event: error\ndata: {payload}\n\n".encode("utf-8")
-                return
+        subscriber: Optional[AsyncIterator[Any]] = None
+        try:
+            subscriber = event_stream.subscribe()
+            async for event in subscriber:
+                if not isinstance(event, dict):
+                    continue
+                token = event.get("token")
+                if isinstance(token, str) and token:
+                    payload = json.dumps({"token": token}, ensure_ascii=False)
+                    yield f"data: {payload}\n\n".encode("utf-8")
+                status = event.get("status")
+                if status == "completed":
+                    for item in event.get("output") or []:
+                        yield _encode_sse_event("output_item", item)
+                    yield b"event: done\ndata: {}\n\n"
+                    return
+                if status in {"failed", "cancelled"}:
+                    yield _encode_sse_event("error", event.get("error") or {})
+                    return
+        except Exception as exc:
+            logger.warning(
+                "Task-backed invocation SSE stream failed: error_type=%s",
+                type(exc).__name__,
+            )
+            logger.debug("Task-backed invocation SSE stream failure", exc_info=exc)
+        else:
+            logger.warning(
+                "Task-backed invocation SSE stream ended without a terminal event"
+            )
+        finally:
+            if subscriber is not None:
+                try:
+                    await _close_async_iterator(subscriber)
+                except Exception as exc:
+                    logger.warning(
+                        "Task-backed invocation SSE subscriber close failed: "
+                        "error_type=%s",
+                        type(exc).__name__,
+                    )
+                    logger.debug(
+                        "Task-backed invocation SSE subscriber close failure",
+                        exc_info=exc,
+                    )
+        yield _SSE_INTERNAL_ERROR_FRAME
 
     async def _stream_tokens(
         self,
