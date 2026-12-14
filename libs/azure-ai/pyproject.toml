@@ -194,7 +194,7 @@ test = [
   "pytest-socket>=0.6,<0.9",
   "pytest-watcher>=0.3.4,<0.7.0",
   "python-dotenv~=1.0",
-  "syrupy>=5.0,<7",
+  "syrupy>=5.0,<8",
   "pytest-recording>=0.13.4,<0.15.0",
   "vcrpy>=8.2.1",
 ]
