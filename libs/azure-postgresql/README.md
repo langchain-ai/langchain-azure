@@ -105,7 +105,7 @@ CI runs `make lint_package` for package sources and `make lint_tests` for tests.
 the selected environment. The `integration_test` and `integration_tests` targets
 run only compile-marked integration tests, rather than repeating the full suite.
 
-CI tests this package on Python 3.11, 3.14, and 3.15. Set the PostgreSQL
+CI tests this package on Python 3.11 and 3.15. Set the PostgreSQL
 connection environment variables to run the database-backed tests:
 
 ```cmd
