@@ -54,6 +54,28 @@ def test_visit_comparison_string_quoted(
     assert result == "c.name = 'Alice'"
 
 
+@pytest.mark.parametrize(
+    "value, literal",
+    [
+        ("O'Brien", r"'O\'Brien'"),
+        ("C:\\temp", r"'C:\\temp'"),
+        ("a\\' OR true", r"'a\\\' OR true'"),
+    ],
+)
+def test_visit_comparison_string_escaping(
+    translator: AzureCosmosDbNoSQLTranslator, value: str, literal: str
+) -> None:
+    comp = Comparison(comparator=Comparator.EQ, attribute="name", value=value)
+    assert translator.visit_comparison(comp) == f"c.name = {literal}"
+
+
+def test_visit_comparison_in_list_escaping(
+    translator: AzureCosmosDbNoSQLTranslator,
+) -> None:
+    comp = Comparison(comparator=Comparator.IN, attribute="name", value=["O'Brien"])
+    assert translator.visit_comparison(comp) == r"c.name IN ('O\'Brien')"
+
+
 # ---------------------------------------------------------------------------
 # visit_comparison – IN / NIN with list values
 # ---------------------------------------------------------------------------

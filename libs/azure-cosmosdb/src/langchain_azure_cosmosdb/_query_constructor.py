@@ -32,6 +32,16 @@ SQL_OPERATOR = {
 }
 
 
+def _quote_string(value: str) -> str:
+    """Return ``value`` as a single-quoted Cosmos DB NoSQL string literal.
+
+    Cosmos DB NoSQL uses backslash escapes (not ANSI ``''`` doubling), so the
+    backslash must be escaped before the single quote.
+    """
+    escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
+
+
 class AzureCosmosDbNoSQLTranslator(Visitor):
     """A visitor that converts a StructuredQuery into a CosmosDB NoSQL query."""
 
@@ -61,7 +71,7 @@ class AzureCosmosDbNoSQLTranslator(Visitor):
                     f"Cannot use comparator {comparison.comparator} with None value"
                 )
         elif isinstance(value, str):
-            value = f"'{value.replace(chr(39), chr(39) + chr(39))}'"
+            value = _quote_string(value)
         elif isinstance(value, (list, tuple)):  # Handle IN clause
             if comparison.comparator not in [Comparator.IN, Comparator.NIN]:
                 raise ValueError(
@@ -70,10 +80,7 @@ class AzureCosmosDbNoSQLTranslator(Visitor):
             value = (
                 "("
                 + ", ".join(
-                    f"'{v.replace(chr(39), chr(39) + chr(39))}'"
-                    if isinstance(v, str)
-                    else str(v)
-                    for v in value
+                    _quote_string(v) if isinstance(v, str) else str(v) for v in value
                 )
                 + ")"
             )
