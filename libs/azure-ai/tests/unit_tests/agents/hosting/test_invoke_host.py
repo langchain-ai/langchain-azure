@@ -2002,3 +2002,60 @@ async def test_stream_task_events_early_close_closes_only_subscriber() -> None:
     await getattr(sse, "aclose")()
     assert subscriber_closed is True
     assert stream_closed is False
+
+
+def test_direct_sse_sanitizes_mid_stream_graph_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = InvocationsHostServer(make_echo_graph())
+
+    async def _failing_stream(*_: Any, **__: Any) -> AsyncIterator[Any]:
+        yield (AIMessageChunk(content="hi "), {})
+        raise RuntimeError("SECRET-DIRECT-GRAPH-BOOM")
+
+    monkeypatch.setattr(server.graph, "astream", _failing_stream)
+
+    with _client(server) as client:
+        resp = client.post(
+            "/invocations",
+            json={"message": "hello", "stream": True},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.text == (
+        'data: {"token": "hi "}\n\n'
+        'event: error\ndata: {"error": "Internal server error."}\n\n'
+    )
+
+
+def test_direct_sse_guards_post_graph_hitl_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = InvocationsHostServer(make_checkpointed_echo_graph())
+
+    class _UnstringableValue:
+        def __str__(self) -> str:
+            raise RuntimeError("SECRET-DIRECT-HITL-TAIL-BOOM")
+
+    async def _stream_with_interrupt(
+        *_: Any, **__: Any
+    ) -> AsyncIterator[tuple[str, Any]]:
+        yield ("messages", (AIMessageChunk(content="hi "), {}))
+        yield (
+            "updates",
+            {"__interrupt__": (Interrupt(value=_UnstringableValue(), id="int-1"),)},
+        )
+
+    monkeypatch.setattr(server.graph, "astream", _stream_with_interrupt)
+
+    with _client(server) as client:
+        resp = client.post(
+            "/invocations?agent_session_id=direct-hitl-tail-err",
+            json={"message": "hello", "stream": True},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.text == (
+        'data: {"token": "hi "}\n\n'
+        'event: error\ndata: {"error": "Internal server error."}\n\n'
+    )
