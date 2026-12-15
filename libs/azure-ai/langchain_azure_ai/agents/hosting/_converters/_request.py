@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import json
 import logging
+import posixpath
 from copy import deepcopy
-from typing import Any, Iterable, Sequence, TypeGuard
+from typing import Any, Iterable, Mapping, Sequence, TypeGuard
 
 from azure.ai.agentserver.responses.models import (
     FunctionCallOutputItemParam,
@@ -38,6 +39,102 @@ _ROLE_TO_MESSAGE_CLS: dict[
     "developer": SystemMessage,
     "assistant": AIMessage,
 }
+
+# Deterministic extension-to-MIME map avoids host OS / minimal-container drift.
+_FILE_EXTENSION_MIME_TYPES: dict[str, str] = {
+    ".c": "text/x-c",
+    ".cc": "text/x-c++",
+    ".cjs": "text/javascript",
+    ".cpp": "text/x-c++",
+    ".css": "text/css",
+    ".csv": "text/csv",
+    ".cts": "application/typescript",
+    ".cxx": "text/x-c++",
+    ".doc": "application/msword",
+    ".docx": (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    ),
+    ".h": "text/x-c",
+    ".hh": "text/x-c++",
+    ".hpp": "text/x-c++",
+    ".htm": "text/html",
+    ".html": "text/html",
+    ".hxx": "text/x-c++",
+    ".java": "text/x-java",
+    ".js": "text/javascript",
+    ".json": "application/json",
+    ".log": "text/plain",
+    ".markdown": "text/markdown",
+    ".md": "text/markdown",
+    ".mjs": "text/javascript",
+    ".mts": "application/typescript",
+    ".odt": "application/vnd.oasis.opendocument.text",
+    ".pdf": "application/pdf",
+    ".ppt": "application/vnd.ms-powerpoint",
+    ".pptx": (
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    ),
+    ".py": "text/x-python",
+    ".rb": "text/x-ruby",
+    ".rtf": "application/rtf",
+    ".sh": "application/x-sh",
+    ".tex": "text/x-tex",
+    ".ts": "application/typescript",
+    ".tsv": "text/tsv",
+    ".tsx": "application/typescript",
+    ".txt": "text/plain",
+    ".xls": "application/vnd.ms-excel",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".xml": "text/xml",
+}
+
+
+class InvalidFileMimeError(ValueError):
+    """An input file's generic MIME type cannot be resolved."""
+
+
+def _infer_file_data_mime(part: Mapping[str, Any]) -> str | None:
+    data = part.get("file_data")
+    if not isinstance(data, str):
+        return None
+    prefix = "data:application/octet-stream"
+    if data[: len(prefix)].lower() != prefix or data[
+        len(prefix) : len(prefix) + 1
+    ] not in {
+        ";",
+        ",",
+    }:
+        return None
+    filename = part.get("filename")
+    ext = (
+        posixpath.splitext(filename.strip().replace("\\", "/"))[1].lower()
+        if isinstance(filename, str)
+        else ""
+    )
+    mime = _FILE_EXTENSION_MIME_TYPES.get(ext)
+    if mime is None:
+        raise InvalidFileMimeError(
+            "Cannot infer a supported MIME type for input_file with "
+            "application/octet-stream; provide a filename with a supported "
+            "extension or a data URL with a supported MIME type."
+        )
+    return mime
+
+
+def validate_input_file_mimes(items: Sequence[Any]) -> None:
+    """Validate generic data URLs in request items before graph execution."""
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        content = (
+            item.get("output")
+            if _is_function_call_output(item)
+            else item.get("content")
+        )
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "input_file":
+                    _infer_file_data_mime(part)
 
 
 def _is_function_call(item: Any) -> TypeGuard[ItemFunctionToolCall]:
@@ -181,6 +278,14 @@ def _content_to_message_content(content: Any) -> str | list[str | dict[str, Any]
         for part in rich_parts:
             if isinstance(part, dict) and part.get("type") == "input_image":
                 part.setdefault("detail", "auto")
+            elif isinstance(part, dict) and part.get("type") == "input_file":
+                if (mime := _infer_file_data_mime(part)) is not None:
+                    file_data = part.get("file_data")
+                    if isinstance(file_data, str):
+                        part["file_data"] = (
+                            f"data:{mime}"
+                            + file_data[len("data:application/octet-stream") :]
+                        )
         return rich_parts
     if isinstance(content, str):
         return content

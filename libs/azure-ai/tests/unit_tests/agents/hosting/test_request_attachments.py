@@ -114,6 +114,148 @@ def test_attachment_only_input_matches_protocol(attachment: dict[str, Any]) -> N
     assert payload[0]["content"] == [expected_attachment(attachment)]
 
 
+@pytest.mark.parametrize(
+    ("filename", "mime"),
+    [
+        ("report.pdf", "application/pdf"),
+        ("REPORT.PDF", "application/pdf"),
+        ("notes.txt", "text/plain"),
+        ("table.csv", "text/csv"),
+        ("table.tsv", "text/tsv"),
+        ("notes.rtf", "application/rtf"),
+        ("main.c", "text/x-c"),
+        ("main.h", "text/x-c"),
+        ("main.cpp", "text/x-c++"),
+        ("main.hpp", "text/x-c++"),
+        ("Main.java", "text/x-java"),
+        ("app.rb", "text/x-ruby"),
+        ("main.ts", "application/typescript"),
+        ("component.tsx", "application/typescript"),
+        ("paper.tex", "text/x-tex"),
+        (
+            "report.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        (
+            "sheet.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ),
+        (
+            "slides.pptx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ),
+    ],
+)
+def test_octet_stream_file_uses_filename_mime(filename: str, mime: str) -> None:
+    attachment = {
+        "type": "input_file",
+        "file_data": ("data:application/octet-stream;base64,aGVsbG8="),
+        "filename": filename,
+    }
+    original = deepcopy(attachment)
+    messages = items_to_messages(
+        [{"type": "message", "role": "user", "content": [attachment]}]
+    )
+    assert messages[0].content == [
+        {**original, "file_data": f"data:{mime};base64,aGVsbG8="}
+    ]
+    assert attachment == original
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_http_octet_stream_file_reaches_graph_with_inferred_mime(
+    streaming: bool,
+) -> None:
+    captured: list[Any] = []
+
+    def inspect_input(state: MessagesState) -> dict[str, Any]:
+        captured.extend(state["messages"])
+        return {"messages": [AIMessage(content="received")]}
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("inspect", inspect_input)
+    graph.add_edge(START, "inspect")
+    graph.add_edge("inspect", END)
+    server = ResponsesHostServer(graph.compile())
+    with TestClient(server.app) as client:
+        response = client.post(
+            "/responses",
+            json={
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_file",
+                                "file_data": (
+                                    "data:application/octet-stream;base64,aGVsbG8="
+                                ),
+                                "filename": "report.pdf",
+                            }
+                        ],
+                    }
+                ],
+                "stream": streaming,
+            },
+        )
+    assert response.status_code == 200
+    assert captured[0].content == [
+        {
+            "type": "input_file",
+            "file_data": "data:application/pdf;base64,aGVsbG8=",
+            "filename": "report.pdf",
+        }
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "filename",
+    [
+        None,
+        ".pdf",
+        "dir.pdf/README",
+        "file.unknownextension",
+        "image.png",
+        "calendar.ics",
+    ],
+)
+def test_http_rejects_unresolvable_octet_stream(
+    streaming: bool, filename: str | None
+) -> None:
+    called = False
+
+    def inspect_input(state: MessagesState) -> dict[str, Any]:
+        nonlocal called
+        called = True
+        return {"messages": [AIMessage(content="received")]}
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("inspect", inspect_input)
+    graph.add_edge(START, "inspect")
+    graph.add_edge("inspect", END)
+    server = ResponsesHostServer(graph.compile())
+    attachment = {
+        "type": "input_file",
+        "file_data": "data:application/octet-stream;base64,aGVsbG8=",
+    }
+    if filename is not None:
+        attachment["filename"] = filename
+    with TestClient(server.app) as client:
+        response = client.post(
+            "/responses",
+            json={
+                "input": [{"type": "message", "role": "user", "content": [attachment]}],
+                "stream": streaming,
+            },
+        )
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert "MIME" in response.json()["error"]["message"]
+    assert not called
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("checkpointed", [False, True])
 def test_http_attachments_survive_second_turn(
