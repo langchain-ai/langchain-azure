@@ -540,6 +540,54 @@ async def test_single_message_node_updates_are_emitted() -> None:
     ]
 
 
+async def test_message_like_text_in_node_updates_is_emitted() -> None:
+    """``add_messages`` accepts tuples and dicts, which LangGraph never
+    publishes on the ``messages`` channel, so their text comes from
+    ``updates``."""
+    events = await _drive(
+        [
+            ("updates", {"agent": {"messages": [("ai", "first")]}}),
+            (
+                "updates",
+                {"agent": {"messages": {"role": "assistant", "content": "second"}}},
+            ),
+        ]
+    )
+
+    assert _types(events).count("response.output_item.added") == 2
+    done_texts = [
+        event["text"]
+        for event in events
+        if event["type"] == "response.output_text.done"
+    ]
+    assert done_texts == ["first", "second"]
+
+
+async def test_message_like_tool_items_in_node_updates_are_emitted() -> None:
+    tool_call = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"name": "get_weather", "id": "call_1", "args": {"city": "X"}}],
+    }
+    tool_result = {"role": "tool", "content": "sunny", "tool_call_id": "call_1"}
+    events = await _drive(
+        [
+            ("updates", {"agent": {"messages": [tool_call]}}),
+            ("updates", {"tools": {"messages": [tool_result]}}),
+        ]
+    )
+
+    added = [
+        (event["item"]["type"], event["item"]["call_id"])
+        for event in events
+        if event["type"] == "response.output_item.added"
+    ]
+    assert added == [
+        ("function_call", "call_1"),
+        ("function_call_output", "call_1"),
+    ]
+
+
 async def test_checkpoint_event_captures_config_and_commits_response() -> None:
     stream = ResponseEventStream(response_id="resp-test")
     stream.emit_created()
