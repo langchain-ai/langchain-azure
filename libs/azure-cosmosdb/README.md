@@ -316,9 +316,9 @@ requirements.
 
 ### 1.2.0
 
-- We now send `AzureCosmosDbNoSQLTranslator` filter values to Cosmos DB as query parameters instead of inlining them into the `WHERE` clause. Self-query filters on values that contain apostrophes (for example, `O'Brien`) or on boolean values previously produced invalid queries and now work. The synchronous and asynchronous vector stores and retrievers accept a new keyword-only `where_parameters` argument alongside `where`. **[NEW]** [#1495](https://github.com/langchain-ai/langchain-azure/pull/1495)
-- **[Breaking change]:** `AzureCosmosDbNoSQLTranslator.visit_structured_query` now returns `where` with `@filter_value_<n>` placeholders together with the matching `where_parameters`. `SelfQueryRetriever` and the vector store methods handle this automatically, but code that runs the translated `where` string on its own must also pass `where_parameters`. [#1495](https://github.com/langchain-ai/langchain-azure/pull/1495)
-- We fixed full-text ranking and hybrid searches failing with a 400 Bad Request when a ranked field was also listed in `projection_mapping`, and we made `where_parameters` keyword-only so existing positional arguments such as `weights` and `threshold` bind as before. [#1498](https://github.com/langchain-ai/langchain-azure/pull/1498)
+- We now pass self-query filter values to Cosmos DB as query parameters, fixing filters on values with apostrophes and on booleans. Search methods accept a new keyword-only `where_parameters` argument. **[NEW]** [#1495](https://github.com/langchain-ai/langchain-azure/pull/1495)
+- **[Breaking change]:** `AzureCosmosDbNoSQLTranslator` now returns `where` with placeholders plus `where_parameters`; pass both if you run the `where` string yourself. [#1495](https://github.com/langchain-ai/langchain-azure/pull/1495)
+- We fixed full-text and hybrid searches failing when a ranked field was also in `projection_mapping`. [#1498](https://github.com/langchain-ai/langchain-azure/pull/1498)
 
 ### 1.1.1
 
