@@ -764,3 +764,45 @@ async def test_async_structured_query_filter_sent_as_query_parameters() -> None:
     assert "WHERE c.title = @filter_value_0" in calls[0]["query"]
     assert value not in calls[0]["query"]
     assert {"name": "@filter_value_0", "value": value} in calls[0]["parameters"]
+
+
+@pytest.mark.parametrize(
+    "method, last_positional",
+    [
+        ("asimilarity_search", "threshold"),
+        ("asimilarity_search_with_score", "threshold"),
+        ("amax_marginal_relevance_search", "weights"),
+        ("amax_marginal_relevance_search_by_vector", "weights"),
+    ],
+)
+def test_async_where_parameters_is_keyword_only(
+    method: str, last_positional: str
+) -> None:
+    import inspect
+
+    params = inspect.signature(
+        getattr(AsyncAzureCosmosDBNoSqlVectorSearch, method)
+    ).parameters
+    positional = [
+        name
+        for name, p in params.items()
+        if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    ]
+    assert positional[-1] == last_positional
+    assert params["where_parameters"].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def test_async_construct_query_generated_names_never_collide() -> None:
+    store = _make_store()
+    query, params = store._construct_query(
+        k=4,
+        search_type="hybrid",
+        embeddings=[0.1, 0.2, 0.3],
+        projection_mapping={"text": "text", "filter_value_0": "f"},
+        full_text_rank_filter=[{"search_field": "text", "search_text": "a b"}],
+        where="c.t = @filter_value_0",
+        where_parameters=[{"name": "@filter_value_0", "value": "A"}],
+    )
+    names = [p["name"] for p in params]
+    assert len(names) == len(set(names))
+    assert all(name in query for name in names)
