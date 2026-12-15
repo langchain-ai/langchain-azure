@@ -137,6 +137,33 @@ async def _closing_stream(
             yield stream
 
 
+async def _guard_sse_graph_cancellation(
+    graph_stream: AsyncIterator[Any],
+    *,
+    context: ResponseContext,
+    cancellation_signal: asyncio.Event,
+) -> AsyncIterator[Any]:
+    """Translate graph-originated ``CancelledError`` during SSE iteration."""
+    iterator = aiter(graph_stream)
+    while True:
+        try:
+            chunk = await anext(iterator)
+        except StopAsyncIteration:
+            return
+        except asyncio.CancelledError as exc:
+            task = asyncio.current_task()
+            if (
+                task is None
+                or task.cancelling()
+                or context.shutdown.is_set()
+                or cancellation_signal.is_set()
+                or context.client_cancelled
+            ):
+                raise
+            raise RuntimeError("LangGraph stream raised CancelledError") from exc
+        yield chunk
+
+
 logger = logging.getLogger(__name__)
 
 _METADATA_GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id"
@@ -1357,6 +1384,12 @@ class ResponsesHostServer:
                     durability=self._durability,
                 )
             ) as graph_stream:
+                if context.mode_flags.stream:
+                    graph_stream = _guard_sse_graph_cancellation(
+                        graph_stream,
+                        context=context,
+                        cancellation_signal=cancellation_signal,
+                    )
                 graph_stream = track_pending_interrupts(graph_stream, active_interrupts)
                 async for event in stream_graph_to_events(
                     graph_stream,

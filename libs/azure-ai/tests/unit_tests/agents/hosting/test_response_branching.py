@@ -108,6 +108,7 @@ def recovery_context() -> MagicMock:
     return MagicMock(
         spec=ResponseContext,
         response_id="resp-recovery",
+        mode_flags=SimpleNamespace(stream=False, store=True, background=True),
         conversation_id=None,
         conversation_chain_id="resp-recovery",
         is_recovery=True,
@@ -593,6 +594,7 @@ async def test_branch_recovery_uses_selected_checkpoint(
         assert _text(sibling) == "A|C"
 
         recovery_context._provider = provider
+        recovery_context.mode_flags.stream = stream
         if saved_progress:
             reference = CheckpointRef.from_dict(progress.config["configurable"])
             assert reference is not None

@@ -1113,9 +1113,11 @@ def _context(
     history: list[object] | None = None,
     provider: object | None = None,
     user_id_key: str | None = None,
+    stream: bool = False,
 ) -> MagicMock:
     context = MagicMock()
     context.response_id = response_id
+    context.mode_flags = SimpleNamespace(stream=stream, store=True, background=False)
     context.conversation_id = conversation_id
     context.conversation_chain_id = (
         conversation_chain_id or conversation_id or f"resp-{response_id}"
@@ -3768,3 +3770,171 @@ async def test_handle_create_async_gen_suppresses_post_terminal_cleanup_failure(
     assert "RuntimeError" in caplog.text
     assert "SECRET-STORE-CLOSE-URL" not in caplog.text
     assert "SECRET-HANDLER-CLOSE-URL" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("store", "background"),
+    [
+        pytest.param(False, False, id="ephemeral"),
+        pytest.param(True, True, id="stored-resilient"),
+    ],
+)
+async def test_http_responses_sse_graph_cancelled_error_emits_single_sanitized_failed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    store: bool,
+    background: bool,
+) -> None:
+    import httpx
+    from langchain_core.messages import AIMessageChunk
+    from openai.types.responses import ResponseError
+
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    secret = "SECRET-GRAPH-CANCEL-1452"
+    server = (
+        ResponsesHostServer(
+            make_checkpointed_echo_graph(),
+            options=ResponsesServerOptions(resilient_background=True),
+        )
+        if store
+        else ResponsesHostServer(make_echo_graph())
+    )
+    chain_set = AsyncMock()
+    monkeypatch.setattr(server._conversation_chain_store, "set", chain_set)
+
+    async def cancelling_stream(*_: Any, **__: Any) -> AsyncGenerator[Any, None]:
+        task = asyncio.current_task()
+        assert task is not None and task.cancelling() == 0
+        if store:
+            cfg = {"configurable": {"thread_id": "t-cancel", "checkpoint_id": "cp-1"}}
+            yield "checkpoints", {"config": cfg}
+        chunk = AIMessageChunk(
+            content="partial ",
+            id="msg-cancel",
+            usage_metadata={"input_tokens": 7, "output_tokens": 3, "total_tokens": 10},
+        )
+        yield "messages", (chunk, {})
+        raise asyncio.CancelledError(secret)
+
+    # Patch server.graph after construction because host copies checkpointed graphs.
+    monkeypatch.setattr(server.graph, "astream", cancelling_stream)
+    payload: dict[str, Any] = {
+        "input": "hi",
+        "stream": True,
+        "store": store,
+        "background": background,
+        "model": "test",
+        **({"conversation": {"id": "conv-cancel-sse"}} if store else {}),
+    }
+
+    with caplog.at_level(logging.ERROR):
+        async with (
+            asyncio.timeout(5.0),
+            server.app.router.lifespan_context(server.app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=server.app), base_url="http://test"
+            ) as client,
+        ):
+            resp = await client.post("/responses", json=payload)
+            assert resp.status_code == 200, resp.text
+            assert secret not in resp.text
+
+            events = _parse_sse(resp.text)
+            assert (
+                "".join(
+                    d["delta"] for t, d in events if t == "response.output_text.delta"
+                )
+                == "partial "
+            )
+            terminals = [
+                d
+                for t, d in events
+                if t in {"response.completed", "response.failed", "response.incomplete"}
+            ]
+            assert [d["type"] for d in terminals] == ["response.failed"]
+            terminal_response = terminals[0]["response"]
+            error = ResponseError.model_validate(terminal_response["error"])
+            assert (error.code, error.message) == (
+                "server_error",
+                "An internal error occurred.",
+            )
+            usage = terminal_response["usage"]
+            assert (
+                usage["input_tokens"],
+                usage["output_tokens"],
+                usage["total_tokens"],
+            ) == (7, 3, 10)
+            chain_set.assert_not_awaited()
+            assert secret in caplog.text
+
+            if store:
+                stored = await client.get(f"/responses/{terminal_response['id']}")
+                assert stored.status_code == 200 and secret not in stored.text
+                stored_payload = stored.json()
+                assert stored_payload["status"] == "failed"
+                assert stored_payload["error"] == terminal_response["error"]
+
+
+async def test_sse_graph_cancellation_reraises_on_task_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = ResponsesHostServer(make_echo_graph())
+    ready = asyncio.Event()
+    events: list[Any] = []
+
+    async def stalled_stream(*_: Any, **__: Any) -> AsyncGenerator[Any, None]:
+        yield "messages", (AIMessage(content="partial "), {})
+        ready.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server.graph, "astream", stalled_stream)
+
+    async def _consume() -> None:
+        async for event in server.handle_create(
+            _request(stream=True), _context(stream=True), asyncio.Event()
+        ):
+            events.append(event)
+
+    task = asyncio.create_task(_consume())
+    async with asyncio.timeout(5.0):
+        await ready.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not any(
+        isinstance(e, dict) and e.get("type") == "response.failed" for e in events
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["non_sse", "shutdown", "cancel_signal", "client_cancelled"]
+)
+async def test_sse_graph_cancellation_reraises_on_signals_and_non_sse(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    server = ResponsesHostServer(make_echo_graph())
+    is_sse = case != "non_sse"
+    context = _context(stream=is_sse)
+    cancel = asyncio.Event()
+    events: list[Any] = []
+
+    async def cancelling_stream(*_: Any, **__: Any) -> AsyncGenerator[Any, None]:
+        yield "messages", (AIMessage(content="partial "), {})
+        if case == "shutdown":
+            context.shutdown.set()
+        elif case == "cancel_signal":
+            cancel.set()
+        elif case == "client_cancelled":
+            context.client_cancelled = True
+        raise asyncio.CancelledError(case)
+
+    monkeypatch.setattr(server.graph, "astream", cancelling_stream)
+    with pytest.raises(asyncio.CancelledError):
+        async for event in server.handle_create(
+            _request(stream=is_sse), context, cancel
+        ):
+            events.append(event)
+    assert not any(
+        isinstance(e, dict) and e.get("type") == "response.failed" for e in events
+    )

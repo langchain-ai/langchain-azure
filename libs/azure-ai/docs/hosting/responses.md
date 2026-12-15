@@ -119,7 +119,9 @@ Request defaults are `store=true`, `stream=false`, and `background=false`.
 
 Create, retrieve, cancel, delete, input-item listing, and [server-sent events (SSE)](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/responses) formatting follow
 [Agent Server SDK](https://github.com/Azure/azure-sdk-for-python/blob/main/sdk/agentserver/azure-ai-agentserver-responses/README.md#protocol-endpoints).
-A create request returns JSON or SSE according to `stream`. Background execution
+A create request returns JSON or SSE according to `stream`. When `stream=true`,
+a graph-originated `asyncio.CancelledError` without request cancellation or
+shutdown emits `response.failed` with code `server_error`. Background execution
 requires `store=true`; stored background streams support reconnecting with
 `starting_after`. Deleting a response leaves graph checkpoints intact.
 
