@@ -217,6 +217,11 @@ messages instead of raw exception text. If SSE delivery falls back to
 `event: error` because a terminal stream event could not be delivered, the
 persisted result returned by `GET /invocations/{id}` is not rewritten.
 
+In direct execution, a graph-side cancellation while the HTTP response remains
+connected also ends with a safe `event: error` frame instead of `done`;
+cancellation of the HTTP request itself (such as client disconnect or server
+shutdown) propagates without emitting an error frame.
+
 ## 3. Conversation and state
 
 Reuse the `x-agent-session-id` response header as the next request's
