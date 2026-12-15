@@ -29,7 +29,7 @@ from azure.ai.agentserver.core import (
     set_request_context,
 )
 from azure.ai.agentserver.core.streaming import EventStream, streams
-from azure.ai.agentserver.core.tasks import TaskContext
+from azure.ai.agentserver.core.tasks import TaskCancelled, TaskContext, TaskRun
 from azure.ai.agentserver.invocations import InvocationAgentServerHost
 from azure.ai.agentserver.responses import (
     InMemoryResponseProvider,
@@ -2109,6 +2109,10 @@ _INTERNAL_ERROR_FRAME = (
     b'event: error\ndata: {"code": "internal_error", '
     b'"message": "Internal server error."}\n\n'
 )
+_CANCELLED_ERROR_FRAME = (
+    b'event: error\ndata: {"code": "cancelled", '
+    b'"message": "Invocation was cancelled."}\n\n'
+)
 
 
 @pytest.mark.parametrize(
@@ -2272,7 +2276,7 @@ def test_direct_sse_guards_post_graph_hitl_error(
 
 @pytest.mark.parametrize(
     "scenario",
-    ["file_replay_enospc", "early_worker_setup_error"],
+    ["file_replay_enospc", "early_worker_setup_error", "worker_cancelled_error"],
 )
 async def test_task_backed_sse_terminates_without_terminal_replay_event(
     scenario: str,
@@ -2290,6 +2294,7 @@ async def test_task_backed_sse_terminates_without_terminal_replay_event(
     real_fsync = os.fsync
     target_stat: os.stat_result | None = None
     fsync_enospc_count = 0
+    active_run: TaskRun[dict[str, Any]] | None = None
 
     if scenario == "file_replay_enospc":
 
@@ -2307,6 +2312,16 @@ async def test_task_backed_sse_terminates_without_terminal_replay_event(
 
         monkeypatch.setattr(server.graph, "astream", _gated_stream)
         monkeypatch.setattr(os, "fsync", _scoped_fsync)
+    elif scenario == "worker_cancelled_error":
+
+        async def _cancelled_stream(
+            *_: Any, **__: Any
+        ) -> AsyncIterator[tuple[str, Any]]:
+            yield ("messages", (AIMessageChunk(content="hi "), {}))
+            await token_received.wait()
+            raise asyncio.CancelledError(secret)
+
+        monkeypatch.setattr(server.graph, "astream", _cancelled_stream)
     else:
 
         def _boom(*_: Any, **__: Any) -> Any:
@@ -2330,7 +2345,7 @@ async def test_task_backed_sse_terminates_without_terminal_replay_event(
         return {"type": "http.disconnect"}
 
     async def _send(message: MutableMapping[str, Any]) -> None:
-        nonlocal status_code, invocation_id, target_stat, completed_response
+        nonlocal status_code, invocation_id, target_stat, active_run, completed_response
         if message["type"] == "http.response.start":
             status_code = message["status"]
             headers = {
@@ -2344,14 +2359,17 @@ async def test_task_backed_sse_terminates_without_terminal_replay_event(
             if chunk:
                 chunks.append(chunk)
             if (
-                scenario == "file_replay_enospc"
+                scenario in {"file_replay_enospc", "worker_cancelled_error"}
                 and not token_received.is_set()
                 and chunk == _TOKEN_FRAME
             ):
                 assert invocation_id is not None
-                stream_path = tmp_path / "streams" / f"{invocation_id}.jsonl"
-                assert stream_path.is_file()
-                target_stat = os.stat(stream_path)
+                if scenario == "file_replay_enospc":
+                    stream_path = tmp_path / "streams" / f"{invocation_id}.jsonl"
+                    assert stream_path.is_file()
+                    target_stat = os.stat(stream_path)
+                else:
+                    active_run = server._active_runs[invocation_id]
                 token_received.set()
             if not message.get("more_body", False):
                 completed_response = True
@@ -2380,6 +2398,10 @@ async def test_task_backed_sse_terminates_without_terminal_replay_event(
                 await server.app(scope, _receive, _send)
             assert invocation_id is not None
             persisted = await server._latest_invocation_event(invocation_id)
+            if scenario == "worker_cancelled_error":
+                assert active_run is not None
+                with pytest.raises(TaskCancelled):
+                    await active_run.result()
     finally:
         target_stat = None
         if invocation_id is not None:
@@ -2393,5 +2415,9 @@ async def test_task_backed_sse_terminates_without_terminal_replay_event(
         assert body == _TOKEN_FRAME + _INTERNAL_ERROR_FRAME
         assert persisted is not None
         assert persisted["status"] == "completed"
+    elif scenario == "worker_cancelled_error":
+        assert body == _TOKEN_FRAME + _CANCELLED_ERROR_FRAME
+        assert persisted is not None
+        assert persisted["status"] == "in_progress"
     else:
         assert body == _INTERNAL_ERROR_FRAME
