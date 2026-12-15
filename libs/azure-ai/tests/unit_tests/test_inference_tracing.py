@@ -978,6 +978,12 @@ def test_infer_provider_name_prefers_metadata_hints() -> None:
     provider = tracing._infer_provider_name(None, {"ls_provider": "amazon_bedrock"}, {})
     assert provider == "aws.bedrock"
     provider = tracing._infer_provider_name(
+        None,
+        {"ls_provider": "anthropic"},
+        {"base_url": "https://example.services.ai.azure.com/anthropic"},
+    )
+    assert provider == "anthropic"
+    provider = tracing._infer_provider_name(
         None, {}, {"base_url": "https://workspace.openai.azure.com"}
     )
     assert provider == "azure.ai.openai"
@@ -1730,6 +1736,57 @@ def test_llm_end_records_gen_ai_client_metrics(
         tracing.Attrs.RESPONSE_MODEL: "gpt-4o-mini",
         tracing.Attrs.SERVER_ADDRESS: "example.openai.azure.com",
     }
+
+
+@pytest.mark.parametrize("provider_name", [None, "azure.ai.openai"])
+def test_anthropic_chat_model_records_provider_and_gen_ai_client_metrics(
+    provider_name: Optional[str],
+) -> None:
+    tracer = tracing.AzureAIOpenTelemetryTracer(
+        provider_name=provider_name,
+        auto_configure_azure_monitor=False,
+    )
+    run_id = uuid4()
+    tracer.on_chat_model_start(
+        {},
+        [[HumanMessage(content="hello")]],
+        run_id=run_id,
+        metadata={"ls_provider": "anthropic"},
+    )
+    tracer.on_llm_end(
+        LLMResult(
+            generations=[
+                [
+                    ChatGeneration(
+                        message=AIMessage(
+                            content="hi",
+                            usage_metadata={
+                                "input_tokens": 5,
+                                "output_tokens": 2,
+                                "total_tokens": 7,
+                            },
+                        )
+                    )
+                ]
+            ],
+        ),
+        run_id=run_id,
+    )
+
+    span = get_last_span_for(tracer)
+    assert span.attributes.get(tracing.Attrs.PROVIDER_NAME) == "anthropic"
+
+    token_usage = get_histogram(tracer, "gen_ai.client.token.usage")
+    duration = get_histogram(tracer, "gen_ai.client.operation.duration")
+
+    assert len(token_usage.records) == 2
+    assert {
+        (record[1][tracing.Attrs.PROVIDER_NAME], record[1][tracing.Attrs.TOKEN_TYPE])
+        for record in token_usage.records
+    } == {("anthropic", "input"), ("anthropic", "output")}
+
+    assert len(duration.records) == 1
+    assert duration.records[0][1][tracing.Attrs.PROVIDER_NAME] == "anthropic"
 
 
 def test_streaming_metrics_record_subsequent_output_chunks(

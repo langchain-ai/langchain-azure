@@ -1071,6 +1071,8 @@ def _infer_provider_name(
             return "azure.ai.openai"
         if provider in {"openai"}:
             return "openai"
+        if provider in {"anthropic"}:
+            return "anthropic"
         if provider in {"github"}:
             return "azure.ai.openai"
         if "bedrock" in provider or provider in {"amazon_bedrock", "aws_bedrock"}:
