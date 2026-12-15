@@ -125,6 +125,35 @@ def _validate_sql_identifier(name: str, field_label: str) -> None:
         )
 
 
+def _merge_where_parameters(
+    parameters: List[Dict[str, Any]],
+    where_parameters: Optional[List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """Append ``where_parameters`` to the query parameters.
+
+    Args:
+        parameters: Parameters generated for the search query.
+        where_parameters: Parameters referenced by the ``where`` clause.
+
+    Returns:
+        The combined parameter list.
+
+    Raises:
+        ValueError: If a ``where`` parameter name collides with another one.
+    """
+    if not where_parameters:
+        return parameters
+    names = {p["name"] for p in parameters}
+    for param in where_parameters:
+        if param["name"] in names:
+            raise ValueError(
+                f"where_parameters name '{param['name']}' conflicts with "
+                "another query parameter."
+            )
+        names.add(param["name"])
+    return [*parameters, *where_parameters]
+
+
 class AzureCosmosDBNoSqlVectorSearch(VectorStore):
     """`Azure Cosmos DB for NoSQL` vector store.
 
@@ -606,6 +635,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
         projection_mapping: Optional[Dict[str, Any]] = None,
         full_text_rank_filter: Optional[List[Dict[str, str]]] = None,
         where: Optional[str] = None,
+        where_parameters: Optional[List[Dict[str, Any]]] = None,
         weights: Optional[List[float]] = None,
         threshold: Optional[float] = 0.5,
         **kwargs: Any,
@@ -628,6 +658,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
             projection_mapping=projection_mapping,
             full_text_rank_filter=full_text_rank_filter,
             where=where,
+            where_parameters=where_parameters,
             weights=weights,
             threshold=threshold,
             **kwargs,
@@ -645,6 +676,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
         full_text_rank_filter: Optional[List[Dict[str, str]]] = None,
         projection_mapping: Optional[Dict[str, Any]] = None,
         where: Optional[str] = None,
+        where_parameters: Optional[List[Dict[str, Any]]] = None,
         weights: Optional[List[float]] = None,
         threshold: Optional[float] = 0.5,
         **kwargs: Any,
@@ -669,6 +701,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
                 offset_limit=offset_limit,
                 projection_mapping=projection_mapping,
                 where=where,
+                where_parameters=where_parameters,
             )
         elif search_type == "vector_score_threshold":
             embeddings = self._embedding.embed_query(query)
@@ -680,6 +713,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
                 offset_limit=offset_limit,
                 projection_mapping=projection_mapping,
                 where=where,
+                where_parameters=where_parameters,
                 threshold=threshold or 0.5,
             )
         elif search_type == "full_text_search":
@@ -689,6 +723,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
                 offset_limit=offset_limit,
                 projection_mapping=projection_mapping,
                 where=where,
+                where_parameters=where_parameters,
             )
 
         elif search_type == "full_text_ranking":
@@ -699,6 +734,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
                 full_text_rank_filter=full_text_rank_filter,
                 projection_mapping=projection_mapping,
                 where=where,
+                where_parameters=where_parameters,
             )
         elif search_type == "hybrid":
             embeddings = self._embedding.embed_query(query)
@@ -711,6 +747,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
                 full_text_rank_filter=full_text_rank_filter,
                 projection_mapping=projection_mapping,
                 where=where,
+                where_parameters=where_parameters,
                 weights=weights,
             )
         elif search_type == "hybrid_score_threshold":
@@ -724,6 +761,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
                 full_text_rank_filter=full_text_rank_filter,
                 projection_mapping=projection_mapping,
                 where=where,
+                where_parameters=where_parameters,
                 weights=weights,
                 threshold=threshold or 0.5,
             )
@@ -766,6 +804,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
         full_text_rank_filter: Optional[List[Dict[str, str]]] = None,
         projection_mapping: Optional[Dict[str, Any]] = None,
         where: Optional[str] = None,
+        where_parameters: Optional[List[Dict[str, Any]]] = None,
         weights: Optional[List[float]] = None,
         **kwargs: Any,
     ) -> List[Document]:
@@ -779,6 +818,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
             full_text_rank_filter=full_text_rank_filter,
             projection_mapping=projection_mapping,
             where=where,
+            where_parameters=where_parameters,
             weights=weights,
         )
 
@@ -808,6 +848,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
         full_text_rank_filter: Optional[List[Dict[str, str]]] = None,
         projection_mapping: Optional[Dict[str, Any]] = None,
         where: Optional[str] = None,
+        where_parameters: Optional[List[Dict[str, Any]]] = None,
         weights: Optional[List[float]] = None,
         **kwargs: Any,
     ) -> List[Document]:
@@ -825,6 +866,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
             full_text_rank_filter=full_text_rank_filter,
             projection_mapping=projection_mapping,
             where=where,
+            where_parameters=where_parameters,
             weights=weights,
         )
         return docs
@@ -839,6 +881,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
         *,
         projection_mapping: Optional[Dict[str, Any]] = None,
         where: Optional[str] = None,
+        where_parameters: Optional[List[Dict[str, Any]]] = None,
         **kwargs: Any,
     ) -> List[Tuple[Document, float]]:
         """Returns the most similar indexed documents to the embeddings."""  # noqa:E501
@@ -850,6 +893,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
             projection_mapping=projection_mapping,
             with_embedding=with_embedding,
             where=where,
+            where_parameters=where_parameters,
         )
 
         return self._execute_query(
@@ -871,6 +915,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
         *,
         projection_mapping: Optional[Dict[str, Any]] = None,
         where: Optional[str] = None,
+        where_parameters: Optional[List[Dict[str, Any]]] = None,
         **kwargs: Any,
     ) -> List[Tuple[Document, float]]:
         """Returns the most similar indexed documents to the embeddings."""  # noqa:E501
@@ -882,6 +927,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
             projection_mapping=projection_mapping,
             with_embedding=with_embedding,
             where=where,
+            where_parameters=where_parameters,
         )
 
         return self._execute_query(
@@ -901,6 +947,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
         *,
         projection_mapping: Optional[Dict[str, Any]] = None,
         where: Optional[str] = None,
+        where_parameters: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Tuple[Document, float]]:
         """Returns the documents based on the search text provided in the filters."""  # noqa:E501
         query, parameters = self._construct_query(
@@ -909,6 +956,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
             offset_limit=offset_limit,
             projection_mapping=projection_mapping,
             where=where,
+            where_parameters=where_parameters,
         )
 
         return self._execute_query(
@@ -928,6 +976,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
         projection_mapping: Optional[Dict[str, Any]] = None,
         full_text_rank_filter: Optional[List[Dict[str, str]]] = None,
         where: Optional[str] = None,
+        where_parameters: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Tuple[Document, float]]:
         """Returns the documents based on the search text provided full text rank filters."""  # noqa:E501
         query, parameters = self._construct_query(
@@ -937,6 +986,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
             projection_mapping=projection_mapping,
             full_text_rank_filter=full_text_rank_filter,
             where=where,
+            where_parameters=where_parameters,
         )
 
         return self._execute_query(
@@ -958,6 +1008,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
         projection_mapping: Optional[Dict[str, Any]] = None,
         full_text_rank_filter: Optional[List[Dict[str, str]]] = None,
         where: Optional[str] = None,
+        where_parameters: Optional[List[Dict[str, Any]]] = None,
         weights: Optional[List[float]] = None,
     ) -> List[Tuple[Document, float]]:
         """Returns the documents based on the embeddings and text provided full text rank filters."""  # noqa:E501
@@ -969,6 +1020,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
             projection_mapping=projection_mapping,
             full_text_rank_filter=full_text_rank_filter,
             where=where,
+            where_parameters=where_parameters,
             weights=weights,
         )
         return self._execute_query(
@@ -991,6 +1043,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
         projection_mapping: Optional[Dict[str, Any]] = None,
         full_text_rank_filter: Optional[List[Dict[str, str]]] = None,
         where: Optional[str] = None,
+        where_parameters: Optional[List[Dict[str, Any]]] = None,
         weights: Optional[List[float]] = None,
     ) -> List[Tuple[Document, float]]:
         """Returns the documents based on the embeddings and text provided full text rank filters."""  # noqa:E501
@@ -1002,6 +1055,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
             projection_mapping=projection_mapping,
             full_text_rank_filter=full_text_rank_filter,
             where=where,
+            where_parameters=where_parameters,
             weights=weights,
         )
         return self._execute_query(
@@ -1023,6 +1077,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
         projection_mapping: Optional[Dict[str, Any]] = None,
         with_embedding: bool = False,
         where: Optional[str] = None,
+        where_parameters: Optional[List[Dict[str, Any]]] = None,
         weights: Optional[List[float]] = None,
     ) -> Tuple[str, List[Dict[str, Any]]]:
         # Validate identifiers that will be interpolated into SQL
@@ -1119,7 +1174,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
             full_text_rank_filter=full_text_rank_filter,
             weights=weights,
         )
-        return query, parameters
+        return query, _merge_where_parameters(parameters, where_parameters)
 
     def _generate_projection_fields(
         self,
@@ -1324,6 +1379,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
         projection_mapping = kwargs.get("projection_mapping", None)
         full_text_rank_filter = kwargs.get("full_text_rank_filter", None)
         where = kwargs.get("where", None)
+        where_parameters = kwargs.get("where_parameters", None)
         weights = kwargs.get("weights", None)
         score_threshold = kwargs.get("score_threshold", 0.5)
 
@@ -1333,6 +1389,7 @@ class AzureCosmosDBNoSqlVectorSearch(VectorStore):
             "projection_mapping": projection_mapping,
             "full_text_rank_filter": full_text_rank_filter,
             "where": where,
+            "where_parameters": where_parameters,
             "weights": weights,
             "score_threshold": score_threshold,
         }
@@ -1361,6 +1418,7 @@ class AzureCosmosDBNoSqlVectorStoreRetriever(VectorStoreRetriever):
         projection_mapping:
         full_text_rank_filter:
         where:
+        where_parameters:
         weights:
         score_threshold: Minimum relevance threshold
             for vector_score_threshold and hybrid_score_threshold
@@ -1407,6 +1465,7 @@ class AzureCosmosDBNoSqlVectorStoreRetriever(VectorStoreRetriever):
         projection_mapping = self.search_kwargs.get("projection_mapping", None)
         full_text_rank_filter = self.search_kwargs.get("full_text_rank_filter", None)
         where = self.search_kwargs.get("where", None)
+        where_parameters = self.search_kwargs.get("where_parameters", None)
         weights = self.search_kwargs.get("weights", None)
         score_threshold = self.search_kwargs.get("score_threshold", 0.0)
 
@@ -1419,6 +1478,7 @@ class AzureCosmosDBNoSqlVectorStoreRetriever(VectorStoreRetriever):
                 offset_limit=offset_limit,
                 projection_mapping=projection_mapping,
                 where=where,
+                where_parameters=where_parameters,
             )
         elif self.search_type == "vector_score_threshold":
             docs = self.vectorstore.similarity_search(
@@ -1429,6 +1489,7 @@ class AzureCosmosDBNoSqlVectorStoreRetriever(VectorStoreRetriever):
                 offset_limit=offset_limit,
                 projection_mapping=projection_mapping,
                 where=where,
+                where_parameters=where_parameters,
                 threshold=score_threshold,
             )
         elif self.search_type == "hybrid":
@@ -1441,6 +1502,7 @@ class AzureCosmosDBNoSqlVectorStoreRetriever(VectorStoreRetriever):
                 projection_mapping=projection_mapping,
                 full_text_rank_filter=full_text_rank_filter,
                 where=where,
+                where_parameters=where_parameters,
                 weights=weights,
             )
         elif self.search_type == "hybrid_score_threshold":
@@ -1453,6 +1515,7 @@ class AzureCosmosDBNoSqlVectorStoreRetriever(VectorStoreRetriever):
                 projection_mapping=projection_mapping,
                 full_text_rank_filter=full_text_rank_filter,
                 where=where,
+                where_parameters=where_parameters,
                 weights=weights,
                 threshold=score_threshold,
             )
@@ -1465,6 +1528,7 @@ class AzureCosmosDBNoSqlVectorStoreRetriever(VectorStoreRetriever):
                 projection_mapping=projection_mapping,
                 full_text_rank_filter=full_text_rank_filter,
                 where=where,
+                where_parameters=where_parameters,
             )
         elif self.search_type == "full_text_search":
             docs = self.vectorstore.similarity_search(
@@ -1474,6 +1538,7 @@ class AzureCosmosDBNoSqlVectorStoreRetriever(VectorStoreRetriever):
                 offset_limit=offset_limit,
                 projection_mapping=projection_mapping,
                 where=where,
+                where_parameters=where_parameters,
             )
         else:
             raise ValueError(f"Query type of {self.search_type} is not allowed.")

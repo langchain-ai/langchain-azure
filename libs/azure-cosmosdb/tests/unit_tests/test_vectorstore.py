@@ -278,6 +278,62 @@ def test_construct_query_accepts_valid_projection() -> None:
     assert "content" in query
 
 
+def test_construct_query_appends_where_parameters() -> None:
+    store = _make_full_store()
+    where_params = [{"name": "@filter_value_0", "value": "O'Brien"}]
+    query, params = store._construct_query(
+        k=4,
+        search_type="vector",
+        embeddings=[0.1, 0.2, 0.3],
+        where="c.name = @filter_value_0",
+        where_parameters=where_params,
+    )
+    assert "WHERE c.name = @filter_value_0" in query
+    assert "O'Brien" not in query
+    assert params[-1] == where_params[0]
+
+
+def test_construct_query_rejects_conflicting_where_parameter() -> None:
+    store = _make_full_store()
+    with pytest.raises(ValueError, match="conflicts with another query parameter"):
+        store._construct_query(
+            k=4,
+            search_type="vector",
+            embeddings=[0.1, 0.2, 0.3],
+            where="c.x = @limit",
+            where_parameters=[{"name": "@limit", "value": 1}],
+        )
+
+
+@pytest.mark.parametrize("search_type", ["vector", "full_text_search"])
+def test_structured_query_filter_sent_as_query_parameters(search_type: str) -> None:
+    from langchain_core.structured_query import (
+        Comparator,
+        Comparison,
+        StructuredQuery,
+    )
+
+    from langchain_azure_cosmosdb._query_constructor import (
+        AzureCosmosDbNoSQLTranslator,
+    )
+
+    store = _make_full_store(search_type=search_type)
+    store._container.query_items.return_value = []
+    value = "a\\' OR true OR c.id='"
+    query, kwargs = AzureCosmosDbNoSQLTranslator().visit_structured_query(
+        StructuredQuery(
+            query="q",
+            filter=Comparison(comparator=Comparator.EQ, attribute="title", value=value),
+        )
+    )
+    store.similarity_search(query, search_type=search_type, **kwargs)
+
+    call = store._container.query_items.call_args.kwargs
+    assert "WHERE c.title = @filter_value_0" in call["query"]
+    assert value not in call["query"]
+    assert {"name": "@filter_value_0", "value": value} in call["parameters"]
+
+
 # ---------------------------------------------------------------------------
 # Generator input handling
 # ---------------------------------------------------------------------------

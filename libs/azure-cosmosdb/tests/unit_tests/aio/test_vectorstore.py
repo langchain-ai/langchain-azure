@@ -727,3 +727,40 @@ async def test_async_euclidean_threshold_keeps_low_distance() -> None:
 async def test_async_euclidean_threshold_skips_high_distance() -> None:
     results = await _run_threshold_test("euclidean", 0.9, 0.5)
     assert len(results) == 0
+
+
+# ---- where_parameters are sent as query parameters --------------------------
+
+
+async def test_async_structured_query_filter_sent_as_query_parameters() -> None:
+    from langchain_core.structured_query import (
+        Comparator,
+        Comparison,
+        StructuredQuery,
+    )
+
+    from langchain_azure_cosmosdb._query_constructor import (
+        AzureCosmosDbNoSQLTranslator,
+    )
+
+    store = _make_store()
+    calls: List[Dict[str, Any]] = []
+
+    async def fake_query_items(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        for item in []:
+            yield item
+
+    setattr(store._container, "query_items", fake_query_items)
+    value = "O'Brien"
+    query, kwargs = AzureCosmosDbNoSQLTranslator().visit_structured_query(
+        StructuredQuery(
+            query="q",
+            filter=Comparison(comparator=Comparator.EQ, attribute="title", value=value),
+        )
+    )
+    await store.asimilarity_search(query, **kwargs)
+
+    assert "WHERE c.title = @filter_value_0" in calls[0]["query"]
+    assert value not in calls[0]["query"]
+    assert {"name": "@filter_value_0", "value": value} in calls[0]["parameters"]
