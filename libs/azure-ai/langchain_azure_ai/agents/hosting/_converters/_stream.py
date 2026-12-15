@@ -40,6 +40,9 @@ Lifecycle per turn (a "turn" is everything appended after the last
      ``function_call_arguments.delta`` followed by ``done``).
    - :class:`ToolMessage` → ``function_call_output`` output items.
 
+   Message-like tuples and dicts never reach the ``messages`` channel, so
+   their text is surfaced from node updates as well.
+
    Tool calls and results already in a checkpointed state are not surfaced
    again, since a node can return messages from earlier turns.
 """
@@ -60,6 +63,7 @@ from langchain_core.messages import (
     AIMessageChunk,
     BaseMessage,
     ToolMessage,
+    convert_to_messages,
 )
 from langchain_core.runnables import RunnableConfig
 
@@ -448,11 +452,15 @@ class StreamConverter:
 
     async def handle_update(self, payload: Any) -> AsyncIterator[Any]:
         """Complete matching messages and enqueue their tool calls/results."""
-        for _, messages in _extract_node_updates(payload):
+        for _, values in _extract_node_updates(payload):
             # ID-less legacy streams have only the node update as a boundary.
             self._finish_message(None)
-            for message in messages:
+            for value in values:
+                message = _to_message(value)
                 if isinstance(message, AIMessage):
+                    if message is not value:
+                        async for event in self.handle_message_chunk(message):
+                            yield event
                     self._finish_message(message.id or None)
                     for call in message.tool_calls or []:
                         self._queue_tool_call(call)
@@ -568,7 +576,7 @@ def _extract_ai_message(payload: Any) -> AIMessage | None:
     return None
 
 
-def _extract_node_updates(payload: Any) -> list[tuple[str, list[BaseMessage]]]:
+def _extract_node_updates(payload: Any) -> list[tuple[str, list[Any]]]:
     """Extract ``(node_name, messages)`` pairs from an ``updates`` payload.
 
     LangGraph 1.x emits ``{node_name: {"messages": [...]}}`` per node, or a
@@ -577,7 +585,8 @@ def _extract_node_updates(payload: Any) -> list[tuple[str, list[BaseMessage]]]:
     Older releases occasionally surface the per-node update directly
     (``{"messages": [...]}``); we accept both shapes and label the direct
     form with an empty node name. Like ``add_messages``, a single message
-    is accepted in place of a list.
+    is accepted in place of a list, and messages may be message-like
+    tuples or dicts.
 
     Args:
         payload: The ``updates`` payload from ``graph.astream``.
@@ -585,7 +594,7 @@ def _extract_node_updates(payload: Any) -> list[tuple[str, list[BaseMessage]]]:
     Returns:
         A list of ``(node_name, messages)`` pairs, one per node update found.
     """
-    result: list[tuple[str, list[BaseMessage]]] = []
+    result: list[tuple[str, list[Any]]] = []
     if not isinstance(payload, dict):
         return result
     # Per-node form: {node_name: {"messages": [...]}} or a list of those
@@ -607,4 +616,15 @@ def _extract_node_updates(payload: Any) -> list[tuple[str, list[BaseMessage]]]:
 
 
 def _as_message_list(messages: Any) -> Any:
-    return [messages] if isinstance(messages, BaseMessage) else messages or []
+    if isinstance(messages, (BaseMessage, tuple, dict)):
+        return [messages]
+    return messages or []
+
+
+def _to_message(value: Any) -> BaseMessage | None:
+    if isinstance(value, BaseMessage):
+        return value
+    try:
+        return convert_to_messages([value])[0]
+    except (NotImplementedError, ValueError):
+        return None
