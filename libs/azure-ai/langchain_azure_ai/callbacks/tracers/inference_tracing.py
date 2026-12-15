@@ -658,14 +658,12 @@ def _format_documents(
     *,
     record_content: bool,
 ) -> Optional[str]:
-    if not documents:
+    if not record_content or not documents:
         return None
-    serialised: List[Dict[str, Any]] = []
-    for doc in documents:
-        entry: Dict[str, Any] = {"metadata": dict(doc.metadata)}
-        if record_content:
-            entry["content"] = doc.page_content
-        serialised.append(entry)
+    serialised: List[Dict[str, Any]] = [
+        {"metadata": dict(doc.metadata), "content": doc.page_content}
+        for doc in documents
+    ]
     return _as_json_attribute(serialised)
 
 
@@ -2644,7 +2642,10 @@ class AzureAIOpenTelemetryTracer(BaseCallbackHandler):
         """Record retriever results and close the span.
 
         Formats retrieved documents and stores them as the
-        ``gen_ai.retriever.results`` span attribute.
+        ``gen_ai.retriever.results`` span attribute when
+        ``enable_content_recording`` is ``True``. Omits
+        ``gen_ai.retriever.results`` when content recording is disabled or no
+        documents are returned.
 
         Args:
             documents: Sequence of ``Document`` objects returned by the

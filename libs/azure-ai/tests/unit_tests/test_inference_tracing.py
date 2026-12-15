@@ -3532,6 +3532,50 @@ def test_retriever_start_redacts_query_when_content_recording_disabled() -> None
 
 
 @pytest.mark.parametrize("enable_content_recording", [True, False])
+def test_retriever_end_respects_content_recording(
+    span_exporter: InMemorySpanExporter,
+    enable_content_recording: bool,
+) -> None:
+    tracer = tracing.AzureAIOpenTelemetryTracer(
+        auto_configure_azure_monitor=False,
+        enable_content_recording=enable_content_recording,
+    )
+    run_id = uuid4()
+    documents = [
+        Document(
+            page_content="secret body",
+            metadata={
+                "summary": "verbatim secret summary",
+                "source": "internal.pdf",
+            },
+        )
+    ]
+    tracer.on_retriever_start({"name": "search"}, "private query", run_id=run_id)
+    tracer.on_retriever_end(documents, run_id=run_id)
+
+    (span,) = span_exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.OK
+    assert span.attributes is not None
+
+    if enable_content_recording:
+        assert span.attributes.get(tracing.Attrs.RETRIEVER_QUERY) == "private query"
+        raw_results = span.attributes.get(tracing.Attrs.RETRIEVER_RESULTS)
+        assert isinstance(raw_results, str)
+        assert json.loads(raw_results) == [
+            {
+                "metadata": {
+                    "summary": "verbatim secret summary",
+                    "source": "internal.pdf",
+                },
+                "content": "secret body",
+            }
+        ]
+    else:
+        assert span.attributes.get(tracing.Attrs.RETRIEVER_QUERY) == "[redacted]"
+        assert tracing.Attrs.RETRIEVER_RESULTS not in span.attributes
+
+
+@pytest.mark.parametrize("enable_content_recording", [True, False])
 def test_retriever_error_sets_status(enable_content_recording: bool) -> None:
     tracer = tracing.AzureAIOpenTelemetryTracer(
         enable_content_recording=enable_content_recording
@@ -3752,13 +3796,9 @@ def test_format_documents_with_empty_and_content_disabled() -> None:
     # Empty documents
     assert tracing._format_documents([], record_content=True) is None
     assert tracing._format_documents(None, record_content=True) is None
-    # With content recording disabled
-    docs = [Document(page_content="secret", metadata={"id": 1})]
-    result = tracing._format_documents(docs, record_content=False)
-    assert result is not None
-    parsed = json.loads(result)
-    assert "content" not in parsed[0]
-    assert parsed[0]["metadata"]["id"] == 1
+    # With content recording disabled, omit results entirely
+    docs = [Document(page_content="secret", metadata={"id": 1, "summary": "sensitive"})]
+    assert tracing._format_documents(docs, record_content=False) is None
 
 
 def test_first_non_empty_helper() -> None:
