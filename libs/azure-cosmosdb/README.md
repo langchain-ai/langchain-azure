@@ -314,6 +314,12 @@ requirements.
 
 ## Changelog
 
+### 1.2.0
+
+- We now pass self-query filter values to Cosmos DB as query parameters, fixing filters on values with apostrophes and on booleans. Search methods accept a new keyword-only `where_parameters` argument. **[NEW]** [#1495](https://github.com/langchain-ai/langchain-azure/pull/1495)
+- **[Breaking change]:** `AzureCosmosDbNoSQLTranslator` now returns `where` with placeholders plus `where_parameters`; pass both if you run the `where` string yourself. [#1495](https://github.com/langchain-ai/langchain-azure/pull/1495)
+- We fixed full-text and hybrid searches failing when a ranked field was also in `projection_mapping`. [#1498](https://github.com/langchain-ai/langchain-azure/pull/1498)
+
 ### 1.1.1
 
 - We replaced the direct `orjson` dependency with `meteorjson` to address disclosed security vulnerabilities. If your custom store deserializer accepts `orjson.Fragment`, use `meteorjson.Fragment` or raw bytes instead. [#1471](https://github.com/langchain-ai/langchain-azure/pull/1471)
