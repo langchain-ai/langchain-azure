@@ -217,6 +217,11 @@ messages instead of raw exception text. If SSE delivery falls back to
 `event: error` because a terminal stream event could not be delivered, the
 persisted result returned by `GET /invocations/{id}` is not rewritten.
 
+In direct execution, a graph-side cancellation while the HTTP response remains
+connected also ends with a safe `event: error` frame instead of `done`;
+cancellation of the HTTP request itself (such as client disconnect or server
+shutdown) propagates without emitting an error frame.
+
 Recognized downstream model failures during SSE graph streaming emit safe
 static errors with `code` set to `rate_limit_exceeded`,
 `context_length_exceeded`, `content_filter`, or `timeout`: direct SSE emits

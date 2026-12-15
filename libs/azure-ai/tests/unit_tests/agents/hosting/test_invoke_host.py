@@ -2241,6 +2241,116 @@ def test_direct_sse_sanitizes_mid_stream_graph_error(
     )
 
 
+@pytest.mark.parametrize(
+    ("scenario", "spec_version", "keepalive_interval"),
+    [
+        ("graph_cancel", "2.3", 0),
+        ("graph_cancel", "2.3", 15),
+        ("graph_cancel", "2.4", 0),
+        ("graph_cancel", "2.4", 15),
+        ("http_disconnect", "2.3", 0),
+        ("http_disconnect", "2.3", 15),
+    ],
+)
+async def test_direct_sse_cancellation(
+    scenario: str,
+    spec_version: str,
+    keepalive_interval: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SSE_KEEPALIVE_INTERVAL", str(keepalive_interval))
+    secret = "SECRET-DIRECT-GRAPH-CANCEL"
+    server = InvocationsHostServer(make_echo_graph())
+    token_received = asyncio.Event()
+    awaiting_next = asyncio.Event()
+    graph_cancelled = asyncio.Event()
+    graph_closed = asyncio.Event()
+
+    async def _stream(*_: Any, **__: Any) -> AsyncIterator[Any]:
+        try:
+            yield (AIMessageChunk(content="hi "), {})
+            await token_received.wait()
+            if scenario == "graph_cancel":
+                raise asyncio.CancelledError(secret)
+            awaiting_next.set()
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            graph_cancelled.set()
+            raise
+        finally:
+            graph_closed.set()
+
+    monkeypatch.setattr(server.graph, "astream", _stream)
+
+    request_body = json.dumps({"message": "hello", "stream": True}).encode("utf-8")
+    sent_request = False
+    status_code: int | None = None
+    chunks: list[bytes] = []
+    completed_response = False
+
+    async def _receive() -> dict[str, Any]:
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": request_body, "more_body": False}
+        if scenario == "http_disconnect":
+            await awaiting_next.wait()
+            return {"type": "http.disconnect"}
+        await asyncio.Future()
+        return {"type": "http.disconnect"}
+
+    async def _send(message: MutableMapping[str, Any]) -> None:
+        nonlocal status_code, completed_response
+        if message["type"] == "http.response.start":
+            status_code = message["status"]
+            return
+        if message["type"] == "http.response.body":
+            chunk = message.get("body", b"")
+            if chunk:
+                chunks.append(chunk)
+            if chunk == _TOKEN_FRAME:
+                token_received.set()
+            if not message.get("more_body", False):
+                completed_response = True
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": spec_version},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/invocations",
+        "raw_path": b"/invocations",
+        "query_string": b"",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(request_body)).encode("ascii")),
+        ],
+        "client": ("127.0.0.1", 0),
+        "server": ("testserver", 80),
+    }
+
+    async with server.app.router.lifespan_context(server.app):
+        async with asyncio.timeout(5.0):
+            await server.app(scope, _receive, _send)
+            await graph_closed.wait()
+
+    assert status_code == 200
+    assert graph_closed.is_set()
+    body = b"".join(chunks)
+    if scenario == "graph_cancel":
+        assert completed_response is True
+        assert body == (
+            _TOKEN_FRAME
+            + b'event: error\ndata: {"error": "Invocation was cancelled."}\n\n'
+        )
+        assert secret.encode() not in body
+    else:
+        assert graph_cancelled.is_set()
+        assert body == _TOKEN_FRAME
+        assert completed_response is False
+
+
 def test_direct_sse_guards_post_graph_hitl_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
