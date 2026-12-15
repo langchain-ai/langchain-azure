@@ -125,6 +125,7 @@ _METADATA_CHECKPOINT_THREAD_ID = "langgraph_thread_id"
 _METADATA_GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id"
 _REPLAY_EVENT_TTL_SECONDS = 600.0
 _INTERNAL_ERROR_MESSAGE = "Internal server error."
+_CANCELLED_ERROR_MESSAGE = "Invocation was cancelled."
 _USER_ID_HEADER = "x-agent-user-id"
 _FOUNDRY_CALL_ID_HEADER = "x-agent-foundry-call-id"
 
@@ -134,7 +135,7 @@ class _SSEFailureMarker:
     invocation_id: str
     task_id: str
     event_stream: EventStream
-    future: asyncio.Future[None]
+    future: asyncio.Future[bytes]
 
 
 class _HITLRequestError(ValueError):
@@ -373,9 +374,17 @@ _SSE_INTERNAL_ERROR_FRAME = _encode_sse_event(
     "error",
     {"code": "internal_error", "message": _INTERNAL_ERROR_MESSAGE},
 )
+_SSE_CANCELLED_ERROR_FRAME = _encode_sse_event(
+    "error",
+    {"code": "cancelled", "message": _CANCELLED_ERROR_MESSAGE},
+)
 _DIRECT_SSE_INTERNAL_ERROR_FRAME = _encode_sse_event(
     "error",
     {"error": _INTERNAL_ERROR_MESSAGE},
+)
+_DIRECT_SSE_CANCELLED_ERROR_FRAME = _encode_sse_event(
+    "error",
+    {"error": "Invocation was cancelled."},
 )
 
 
@@ -1351,6 +1360,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         context: TaskContext[dict[str, Any]],
     ) -> dict[str, Any]:
         failure_marker: Optional[_SSEFailureMarker] = None
+        invocation_id: Optional[str] = None
         try:
             raw_user_id = context.input.get("user_id")
             user_id = (
@@ -1374,12 +1384,19 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 session_id=session_id,
             ):
                 return await self._execute_task_invocation_with_context(context)
-        except Exception:
+        except (asyncio.CancelledError, Exception) as exc:
+            if invocation_id is not None:
+                self._cancel_requests.pop(invocation_id, None)
             if failure_marker is not None and self._clear_sse_failure_marker(
                 failure_marker
             ):
                 if not failure_marker.future.done():
-                    failure_marker.future.set_result(None)
+                    frame = (
+                        _SSE_CANCELLED_ERROR_FRAME
+                        if isinstance(exc, asyncio.CancelledError)
+                        else _SSE_INTERNAL_ERROR_FRAME
+                    )
+                    failure_marker.future.set_result(frame)
             raise
         finally:
             if failure_marker is not None:
@@ -2064,6 +2081,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         subscriber: Optional[AsyncIterator[Any]] = None
         next_event: Optional[asyncio.Task[Any]] = None
         failure_future = failure_marker.future if failure_marker is not None else None
+        fallback_frame = _SSE_INTERNAL_ERROR_FRAME
         try:
             subscriber = aiter(event_stream.subscribe())
             while True:
@@ -2084,8 +2102,11 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                         try:
                             event = current_event_task.result()
                         except StopAsyncIteration:
+                            if failure_future.done():
+                                fallback_frame = failure_future.result()
                             break
                     else:
+                        fallback_frame = failure_future.result()
                         break
 
                 if not isinstance(event, dict):
@@ -2133,7 +2154,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                         "Task-backed invocation SSE subscriber close failure",
                         exc_info=exc,
                     )
-        yield _SSE_INTERNAL_ERROR_FRAME
+        yield fallback_frame
 
     async def _stream_tokens(
         self,
@@ -2185,6 +2206,14 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     )
                 for item in interrupt_output_items(active_interrupts):
                     yield _encode_sse_event("output_item", item)
+            except asyncio.CancelledError:
+                # Re-raise task/transport cancel; emit error only on graph cancel.
+                current_task = asyncio.current_task()
+                if current_task is not None and current_task.cancelling() > 0:
+                    raise
+                logger.warning("LangGraph streaming invocation cancelled")
+                yield _DIRECT_SSE_CANCELLED_ERROR_FRAME
+                return
             except Exception:  # noqa: BLE001
                 logger.exception("LangGraph streaming invocation failed")
                 yield _DIRECT_SSE_INTERNAL_ERROR_FRAME
