@@ -36,8 +36,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
+import sys
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -82,6 +84,8 @@ except ImportError as exc:
         "`pip install langchain-azure-ai[hosting]`."
     ) from exc
 
+from azure.core.exceptions import HttpResponseError
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import Runnable, RunnableConfig
 from langgraph.types import Command
@@ -362,6 +366,61 @@ async def _close_async_iterator(iterator: AsyncIterator[Any]) -> None:
     close = getattr(iterator, "aclose", None)
     if close is not None:
         await close()
+
+
+_CONTEXT_OVERFLOW_MESSAGE = "The request exceeds the model's context limit."
+_CONTENT_FILTER_MESSAGE = (
+    "The model provider blocked the request under its content policy."
+)
+_RATE_LIMIT_MESSAGE = "An upstream service rate limit was exceeded."
+_TIMEOUT_MESSAGE = "An upstream request timed out."
+
+
+def _loaded_exception_type(
+    module_name: str, attr_name: str
+) -> Optional[type[BaseException]]:
+    """Return an exception class from an already-initialized module, if present."""
+    module = sys.modules.get(module_name)
+    if module is None:
+        return None
+    candidate = inspect.getattr_static(module, attr_name, None)
+    if isinstance(candidate, type) and issubclass(candidate, BaseException):
+        return candidate
+    return None
+
+
+def _map_invocation_sse_error(exc: Exception) -> Optional[tuple[str, str]]:
+    """Return a sanitized ``(code, message)`` for allowlisted model SSE errors."""
+    if isinstance(exc, ContextOverflowError):
+        return "context_length_exceeded", _CONTEXT_OVERFLOW_MESSAGE
+
+    openai_bad_request = _loaded_exception_type("openai", "BadRequestError")
+    if openai_bad_request is not None and isinstance(exc, openai_bad_request):
+        code = getattr(exc, "code", None)
+        if isinstance(code, str):
+            if code == "context_length_exceeded":
+                return "context_length_exceeded", _CONTEXT_OVERFLOW_MESSAGE
+            if code == "content_filter":
+                return "content_filter", _CONTENT_FILTER_MESSAGE
+
+    for module_name in ("openai", "anthropic"):
+        rate_limit = _loaded_exception_type(module_name, "RateLimitError")
+        if rate_limit is not None and isinstance(exc, rate_limit):
+            return "rate_limit_exceeded", _RATE_LIMIT_MESSAGE
+
+    if isinstance(exc, HttpResponseError) and exc.status_code == 429:
+        return "rate_limit_exceeded", _RATE_LIMIT_MESSAGE
+
+    for module_name, attr_name in (
+        ("openai", "APITimeoutError"),
+        ("anthropic", "APITimeoutError"),
+        ("langchain_openai", "StreamChunkTimeoutError"),
+    ):
+        timeout_type = _loaded_exception_type(module_name, attr_name)
+        if timeout_type is not None and isinstance(exc, timeout_type):
+            return "timeout", _TIMEOUT_MESSAGE
+
+    return None
 
 
 def _encode_sse_event(event_name: str, payload: Any) -> bytes:
@@ -1559,6 +1618,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 config=config,
             )
         graph_iterator = aiter(cast(AsyncIterator[Any], graph_stream))
+        chunk_error: Optional[Exception] = None
 
         try:
             while True:
@@ -1580,7 +1640,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 await asyncio.gather(*pending, return_exceptions=True)
 
                 stream_finished = False
-                chunk_error: Optional[Exception] = None
+                chunk_error = None
                 if next_chunk in done:
                     try:
                         chunk = next_chunk.result()
@@ -1688,8 +1748,18 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 return result
             self._cancel_requests.pop(invocation_id, None)
             raise
-        except Exception:
+        except Exception as exc:
             logger.exception("Task-backed LangGraph invocation failed")
+            mapped = (
+                _map_invocation_sse_error(exc)
+                if stream_tokens and exc is chunk_error
+                else None
+            )
+            error_code, error_message = (
+                mapped
+                if mapped is not None
+                else ("internal_error", _INTERNAL_ERROR_MESSAGE)
+            )
             try:
                 await self._emit_invocation_status(
                     event_stream,
@@ -1697,8 +1767,8 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     session_id=session_id,
                     status="failed",
                     error={
-                        "code": "internal_error",
-                        "message": _INTERNAL_ERROR_MESSAGE,
+                        "code": error_code,
+                        "message": error_message,
                     },
                     close=True,
                 )
@@ -2142,6 +2212,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
     ) -> AsyncIterator[bytes]:
         with _hosting_feature_scope(self._hosting_features):
             active_interrupts: list[Any] = []
+            in_graph_stream = True
             try:
                 if (
                     self._supports_langgraph_stream_modes
@@ -2175,6 +2246,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                         continue
                     payload = json.dumps({"token": text}, ensure_ascii=False)
                     yield f"data: {payload}\n\n".encode("utf-8")
+                in_graph_stream = False
 
                 if not (
                     self._supports_langgraph_stream_modes
@@ -2185,9 +2257,14 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     )
                 for item in interrupt_output_items(active_interrupts):
                     yield _encode_sse_event("output_item", item)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 logger.exception("LangGraph streaming invocation failed")
-                yield _DIRECT_SSE_INTERNAL_ERROR_FRAME
+                mapped = _map_invocation_sse_error(exc) if in_graph_stream else None
+                if mapped is not None:
+                    code, message = mapped
+                    yield _encode_sse_event("error", {"error": message, "code": code})
+                else:
+                    yield _DIRECT_SSE_INTERNAL_ERROR_FRAME
                 return
 
             yield b"event: done\ndata: {}\n\n"

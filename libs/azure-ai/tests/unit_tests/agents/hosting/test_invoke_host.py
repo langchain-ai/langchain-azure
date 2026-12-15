@@ -1855,6 +1855,214 @@ def test_previous_invocation_id_mismatch_returns_conflict() -> None:
     assert "previous_invocation_id" in second.json()["error"]
 
 
+def _make_sse_host(
+    task_backed: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> InvocationsHostServer[Any, Any]:
+    if not task_backed:
+        return InvocationsHostServer(make_echo_graph())
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    return InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+
+
+def test_map_invocation_sse_error_allowlist() -> None:
+    import anthropic
+    import httpx
+    import openai
+    from azure.core.exceptions import HttpResponseError
+
+    from langchain_azure_ai.agents.hosting._invoke_host import (
+        _map_invocation_sse_error,
+    )
+
+    secret = "SECRET-INVOKE-ERR"
+    req: Any = httpx.Request("POST", f"https://internal.local/{secret}")
+    r400: Any = httpx.Response(400, request=req)
+    r429: Any = httpx.Response(429, request=req)
+    az429, az500 = HttpResponseError(secret), HttpResponseError(secret)
+    az429.status_code, az500.status_code = 429, 500
+
+    cases: list[tuple[Exception, str | None]] = [
+        (
+            openai.BadRequestError(
+                secret, response=r400, body={"code": "context_length_exceeded"}
+            ),
+            "context_length_exceeded",
+        ),
+        (
+            anthropic.RateLimitError(secret, response=r429, body={}),
+            "rate_limit_exceeded",
+        ),
+        (az429, "rate_limit_exceeded"),
+        (openai.APITimeoutError(request=req), "timeout"),
+        (anthropic.APITimeoutError(request=req), "timeout"),
+        (
+            openai.BadRequestError(
+                secret, response=r400, body={"code": "unsupported_value"}
+            ),
+            None,
+        ),
+        (openai.AuthenticationError(secret, response=r400, body={}), None),
+        (az500, None),
+        (TimeoutError(secret), None),
+    ]
+    for exc, expected_code in cases:
+        mapped = _map_invocation_sse_error(exc)
+        if expected_code is None:
+            assert mapped is None
+        else:
+            assert mapped is not None and mapped[0] == expected_code
+            assert secret not in mapped[1]
+
+
+@pytest.mark.parametrize("task_backed", [False, True], ids=["direct", "task-backed"])
+@pytest.mark.parametrize(
+    ("code", "msg"),
+    [
+        ("rate_limit_exceeded", "An upstream service rate limit was exceeded."),
+        ("context_length_exceeded", "The request exceeds the model's context limit."),
+        (
+            "content_filter",
+            "The model provider blocked the request under its content policy.",
+        ),
+        ("timeout", "An upstream request timed out."),
+    ],
+)
+def test_invocation_sse_classifies_mid_stream_model_errors(
+    task_backed: bool,
+    code: str,
+    msg: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import httpx
+    import langchain_openai
+    import openai
+    from langchain_core.exceptions import ContextOverflowError
+
+    secret = f"SECRET-SSE-{code}"
+    req: Any = httpx.Request("POST", f"https://internal.local/{secret}")
+    r400: Any = httpx.Response(400, request=req)
+    r429: Any = httpx.Response(429, request=req)
+    errors: dict[str, Exception] = {
+        "rate_limit_exceeded": openai.RateLimitError(secret, response=r429, body={}),
+        "context_length_exceeded": ContextOverflowError(secret),
+        "content_filter": openai.BadRequestError(
+            secret, response=r400, body={"code": "content_filter"}
+        ),
+        "timeout": langchain_openai.StreamChunkTimeoutError(15.0, model_name=secret),
+    }
+    exc = errors[code]
+    server = _make_sse_host(task_backed, monkeypatch, tmp_path)
+
+    async def _failing_stream(*_: Any, **__: Any) -> AsyncIterator[Any]:
+        chunk: Any = (AIMessageChunk(content="hi "), {})
+        yield ("messages", chunk) if task_backed else chunk
+        raise exc
+
+    monkeypatch.setattr(server.graph, "astream", _failing_stream)
+    with _client(server) as client:
+        resp = client.post(
+            f"/invocations?agent_session_id=sse-cls-{task_backed}-{code}",
+            json={"message": "hello", "stream": True},
+        )
+        payload = (
+            {"code": code, "message": msg}
+            if task_backed
+            else {"error": msg, "code": code}
+        )
+        assert resp.status_code == 200
+        assert resp.text == (
+            f'data: {{"token": "hi "}}\n\nevent: error\ndata: {json.dumps(payload)}\n\n'
+        )
+        if task_backed:
+            polled = client.get(f"/invocations/{resp.headers['x-agent-invocation-id']}")
+            assert polled.json()["status"] == "failed"
+            assert polled.json()["error"] == payload
+
+
+@pytest.mark.parametrize("task_backed", [False, True], ids=["direct", "task-backed"])
+def test_invocation_sse_ignores_non_graph_azure_429(
+    task_backed: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from azure.core.exceptions import HttpResponseError
+
+    store_429 = HttpResponseError(message="SECRET-STORE-429")
+    store_429.status_code = 429
+    streamed = False
+    server = _make_sse_host(task_backed, monkeypatch, tmp_path)
+
+    async def _stream(*_: Any, **__: Any) -> AsyncIterator[Any]:
+        nonlocal streamed
+        streamed = True
+        chunk: Any = (AIMessageChunk(content="hi "), {})
+        yield ("messages", chunk) if task_backed else chunk
+        if task_backed:
+            yield ("values", {"messages": [AIMessage(content="hi ")]})
+
+    async def _fail(*_: Any, **__: Any) -> Any:
+        if task_backed or streamed:
+            raise store_429
+        return []
+
+    monkeypatch.setattr(server.graph, "astream", _stream)
+    if task_backed:
+        monkeypatch.setattr(server, "_set_task_recovery_state", _fail)
+    else:
+        monkeypatch.setattr(
+            "langchain_azure_ai.agents.hosting._invoke_host.detect_pending_interrupts",
+            _fail,
+        )
+    with _client(server) as client:
+        resp = client.post(
+            f"/invocations?agent_session_id=sse-store-429-{task_backed}",
+            json={"message": "hello", "stream": True},
+        )
+        expected = (
+            {"code": "internal_error", "message": "Internal server error."}
+            if task_backed
+            else {"error": "Internal server error."}
+        )
+        assert resp.status_code == 200
+        assert resp.text == (
+            'data: {"token": "hi "}\n\n'
+            f"event: error\ndata: {json.dumps(expected)}\n\n"
+        )
+        if task_backed:
+            inv_id = resp.headers["x-agent-invocation-id"]
+            assert client.get(f"/invocations/{inv_id}").json()["error"] == expected
+
+
+def test_task_backed_non_streaming_keeps_internal_error_on_model_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from langchain_core.exceptions import ContextOverflowError
+
+    server = _make_sse_host(True, monkeypatch, tmp_path)
+
+    async def _failing_stream(*_: Any, **__: Any) -> AsyncIterator[tuple[str, Any]]:
+        raise ContextOverflowError("SECRET")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(server.graph, "astream", _failing_stream)
+    with _client(server) as client:
+        resp = client.post(
+            "/invocations?agent_session_id=non-stream-err",
+            json={"message": "hello", "stream": False},
+        )
+        polled = client.get(f"/invocations/{resp.headers['x-agent-invocation-id']}")
+
+    assert resp.status_code == 500
+    assert resp.json() == {"error": "Internal server error."}
+    assert polled.json()["status"] == "failed"
+    assert polled.json()["error"] == {
+        "code": "internal_error",
+        "message": "Internal server error.",
+    }
+
+
 def test_task_backed_sse_sanitizes_mid_stream_worker_error(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

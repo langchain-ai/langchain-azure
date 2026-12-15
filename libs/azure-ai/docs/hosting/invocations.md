@@ -217,6 +217,13 @@ exception text. If SSE delivery falls back to `event: error` because a terminal
 stream event could not be delivered, the persisted result returned by
 `GET /invocations/{id}` is not rewritten.
 
+Recognized downstream model failures during SSE graph streaming emit safe
+static errors with `code` set to `rate_limit_exceeded`,
+`context_length_exceeded`, `content_filter`, or `timeout`: direct SSE emits
+`{"error": "...", "code": "..."}` and task-backed SSE emits and persists
+`{"code": "...", "message": "..."}` for `GET /invocations/{id}`. Unrecognized,
+non-graph, and non-streaming/background failures keep their generic fallbacks.
+
 ## 3. Conversation and state
 
 Reuse the `x-agent-session-id` response header as the next request's
