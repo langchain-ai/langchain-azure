@@ -5,10 +5,14 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import mimetypes
+import re
 from copy import deepcopy
 from typing import Any, Iterable, Sequence, TypeGuard
+from urllib.parse import unquote_to_bytes
 
 from azure.ai.agentserver.responses.models import (
     FunctionCallOutputItemParam,
@@ -29,6 +33,8 @@ from langchain_core.messages.tool import ToolCall
 from ._hitl import hitl_call_ids
 
 logger = logging.getLogger(__name__)
+
+_DATA_URL_RE = re.compile(r"^data:([^,]*),(.*)$", re.IGNORECASE | re.DOTALL)
 
 _ROLE_TO_MESSAGE_CLS: dict[
     str, type[HumanMessage] | type[SystemMessage] | type[AIMessage]
@@ -170,17 +176,12 @@ def _content_to_message_content(content: Any) -> str | list[str | dict[str, Any]
         )
         for part in content
     ):
-        # Responses-native references are forwarded by LangChain models using
-        # use_responses_api=True. Keep the original blocks independent of state.
         rich_parts = [
             {**deepcopy(part), "type": "text"}
             if _is_text_content(part)
-            else deepcopy(part)
+            else _attachment_to_content_block(part)
             for part in content
         ]
-        for part in rich_parts:
-            if isinstance(part, dict) and part.get("type") == "input_image":
-                part.setdefault("detail", "auto")
         return rich_parts
     if isinstance(content, str):
         return content
@@ -199,6 +200,87 @@ def _content_to_message_content(content: Any) -> str | list[str | dict[str, Any]
                 parts.append(part)
         return "".join(parts)
     return str(content) if content is not None else ""
+
+
+def _parse_data_url(value: str) -> tuple[str, bool, str] | None:
+    match = _DATA_URL_RE.match(value)
+    if match is None:
+        return None
+    meta, payload = match.groups()
+    tokens = [token.strip() for token in meta.split(";")]
+    is_base64 = len(tokens) >= 2 and tokens[-1].lower() == "base64"
+    return tokens[0].lower(), is_base64, payload
+
+
+def _normalize_image_data_url(url: Any) -> Any:
+    if not isinstance(url, str):
+        return url
+    parsed = _parse_data_url(url)
+    if parsed is None:
+        return url
+    mime_type, is_base64, payload = parsed
+    if not mime_type:
+        return url
+    if not is_base64:
+        payload = base64.b64encode(unquote_to_bytes(payload)).decode("ascii")
+    return f"data:{mime_type};base64,{payload}"
+
+
+def _attachment_to_content_block(part: Any) -> Any:
+    part = deepcopy(part)
+    if not isinstance(part, dict):
+        return part
+    if part.get("type") == "input_image":
+        if not part.get("image_url"):
+            # LangChain's OpenAI adapter cannot serialize standard image file IDs.
+            part["detail"] = part.get("detail") or "auto"
+            return part
+        image_block: dict[str, Any] = {
+            "type": "image_url",
+            "image_url": {
+                "url": _normalize_image_data_url(part["image_url"]),
+                "detail": part.get("detail") or "auto",
+            },
+        }
+        if part.get("prompt_cache_breakpoint") is not None:
+            image_block["prompt_cache_breakpoint"] = part["prompt_cache_breakpoint"]
+        return image_block
+    if part.get("type") == "input_file":
+        block: dict[str, Any] = {"type": "file"}
+        extras: dict[str, Any] = {}
+        if filename := part.get("filename"):
+            extras["filename"] = filename
+        if part.get("prompt_cache_breakpoint") is not None:
+            extras["prompt_cache_breakpoint"] = part["prompt_cache_breakpoint"]
+        if extras:
+            block["extras"] = extras
+        if part.get("file_id"):
+            block["file_id"] = part["file_id"]
+        elif part.get("file_url"):
+            block["url"] = part["file_url"]
+        elif file_data := part.get("file_data"):
+            parsed = _parse_data_url(file_data) if isinstance(file_data, str) else None
+            if parsed is not None:
+                mime_type, is_base64, payload = parsed
+                data = (
+                    payload
+                    if is_base64
+                    else base64.b64encode(unquote_to_bytes(payload)).decode("ascii")
+                )
+            else:
+                mime_type = ""
+                data = file_data
+            filename_str = filename if isinstance(filename, str) else ""
+            resolved_mime = (
+                mime_type
+                or mimetypes.guess_type(filename_str)[0]
+                or "application/octet-stream"
+            )
+            block.update(mime_type=resolved_mime, base64=data)
+        else:
+            return part
+        return block
+    return part
 
 
 def build_messages_input(
