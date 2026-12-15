@@ -305,6 +305,103 @@ def test_construct_query_rejects_conflicting_where_parameter() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "method, last_positional",
+    [
+        ("similarity_search", "threshold"),
+        ("similarity_search_with_score", "threshold"),
+        ("max_marginal_relevance_search", "weights"),
+        ("max_marginal_relevance_search_by_vector", "weights"),
+    ],
+)
+def test_where_parameters_is_keyword_only(method: str, last_positional: str) -> None:
+    import inspect
+
+    params = inspect.signature(
+        getattr(AzureCosmosDBNoSqlVectorSearch, method)
+    ).parameters
+    positional = [
+        name
+        for name, p in params.items()
+        if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    ]
+    assert positional[-2:] == ["where", "weights"] or positional[-3:] == [
+        "where",
+        "weights",
+        "threshold",
+    ]
+    assert positional[-1] == last_positional
+    assert params["where_parameters"].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def test_similarity_search_positional_weights_still_bind_to_weights() -> None:
+    from unittest.mock import patch
+
+    store = _make_full_store()
+    with patch.object(
+        store, "similarity_search_with_score", return_value=[]
+    ) as mock_search:
+        store.similarity_search(
+            "q", 4, False, "hybrid", None, None, None, None, [0.5, 0.5]
+        )
+    assert mock_search.call_args.kwargs["weights"] == [0.5, 0.5]
+    assert mock_search.call_args.kwargs["where_parameters"] is None
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"projection_mapping": {"text": "text", "filter_value_0": "f"}},
+        {
+            "search_type": "hybrid",
+            "full_text_rank_filter": [
+                {"search_field": "filter_value_0", "search_text": "a b"}
+            ],
+        },
+        {
+            "search_type": "hybrid",
+            "projection_mapping": {"text": "text"},
+            "full_text_rank_filter": [
+                {"search_field": "text", "search_text": "a"},
+                {"search_field": "embeddings", "search_text": "b"},
+            ],
+        },
+    ],
+)
+def test_construct_query_generated_names_never_collide(
+    extra: Dict[str, Any],
+) -> None:
+    from langchain_core.structured_query import (
+        Comparator,
+        Comparison,
+        StructuredQuery,
+    )
+
+    from langchain_azure_cosmosdb._query_constructor import (
+        AzureCosmosDbNoSQLTranslator,
+    )
+
+    store = _make_full_store()
+    _, kwargs = AzureCosmosDbNoSQLTranslator().visit_structured_query(
+        StructuredQuery(
+            query="q",
+            filter=Comparison(comparator=Comparator.EQ, attribute="t", value="A"),
+        )
+    )
+    args: Dict[str, Any] = {
+        "k": 4,
+        "search_type": "vector",
+        "embeddings": [0.1, 0.2, 0.3],
+        **kwargs,
+    }
+    args.update(extra)
+    query, params = store._construct_query(**args)
+    names = [p["name"] for p in params]
+    assert len(names) == len(set(names))
+    for name in names:
+        assert name in query or name in ("@textKey", "@metadataKey")
+
+
 @pytest.mark.parametrize("search_type", ["vector", "full_text_search"])
 def test_structured_query_filter_sent_as_query_parameters(search_type: str) -> None:
     from langchain_core.structured_query import (
