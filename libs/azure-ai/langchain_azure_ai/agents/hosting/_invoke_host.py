@@ -377,6 +377,10 @@ _DIRECT_SSE_INTERNAL_ERROR_FRAME = _encode_sse_event(
     "error",
     {"error": _INTERNAL_ERROR_MESSAGE},
 )
+_DIRECT_SSE_CANCELLED_ERROR_FRAME = _encode_sse_event(
+    "error",
+    {"error": "Invocation was cancelled."},
+)
 
 
 class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
@@ -2185,6 +2189,14 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     )
                 for item in interrupt_output_items(active_interrupts):
                     yield _encode_sse_event("output_item", item)
+            except asyncio.CancelledError:
+                # Re-raise task/transport cancel; emit error only on graph cancel.
+                current_task = asyncio.current_task()
+                if current_task is not None and current_task.cancelling() > 0:
+                    raise
+                logger.warning("LangGraph streaming invocation cancelled")
+                yield _DIRECT_SSE_CANCELLED_ERROR_FRAME
+                return
             except Exception:  # noqa: BLE001
                 logger.exception("LangGraph streaming invocation failed")
                 yield _DIRECT_SSE_INTERNAL_ERROR_FRAME
