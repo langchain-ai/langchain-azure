@@ -15,9 +15,18 @@ import os
 import sys
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Awaitable, Sequence
+from typing import TYPE_CHECKING, Any, Awaitable, Sequence
 
-from azure.ai.agentserver.responses import ResponsesServerOptions
+import langchain_azure_ai.agents.hosting as _hosting
+
+if TYPE_CHECKING:
+    from . import ResponsesServerOptions as ResponsesServerOptions
+
+
+def __getattr__(name: str) -> type[_hosting.ResponsesServerOptions]:
+    if name == "ResponsesServerOptions":
+        return _hosting.ResponsesServerOptions
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -197,10 +206,13 @@ def _parse_option(raw_option: str) -> tuple[str, Any]:
     return name, value
 
 
-def _server_options(raw_options: Sequence[str]) -> ResponsesServerOptions:
+def _server_options(raw_options: Sequence[str]) -> _hosting.ResponsesServerOptions:
     kwargs = dict(_parse_option(raw_option) for raw_option in raw_options)
+    options_type: type[_hosting.ResponsesServerOptions] = globals().get(
+        "ResponsesServerOptions", _hosting.ResponsesServerOptions
+    )
     try:
-        return ResponsesServerOptions(**kwargs)
+        return options_type(**kwargs)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"invalid server options: {exc}") from exc
 
@@ -209,7 +221,7 @@ def _run_server(
     graph: Any,
     *,
     protocol: str,
-    options: ResponsesServerOptions | None,
+    options: _hosting.ResponsesServerOptions | None,
     host: str,
     port: int | None,
 ) -> None:
