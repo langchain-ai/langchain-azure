@@ -70,15 +70,10 @@ try:
         set_resilient_tasks_enabled,
     )
     from azure.ai.agentserver.invocations import InvocationAgentServerHost
-    from azure.ai.agentserver.responses import (
-        ResponsesAgentServerHost,
-        ResponsesServerOptions,
-    )
 except ImportError as exc:
     raise ImportError(
-        "The azure-ai-agentserver-invocations and "
-        "azure-ai-agentserver-responses packages are required to use "
-        "InvocationsHostServer. Please install them via "
+        "The azure-ai-agentserver-invocations package is required to use "
+        "InvocationsHostServer. Please install it via "
         "`pip install langchain-azure-ai[hosting]`."
     ) from exc
 
@@ -88,6 +83,7 @@ from langgraph.types import Command
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
+import langchain_azure_ai.agents.hosting as _hosting
 from langchain_azure_ai.agents.hosting import (
     HostingFeature,
     _add_process_hosting_features,
@@ -491,7 +487,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         graph: Runnable[GraphInputT, GraphOutputT],
         *,
         output_parser: Optional[InvocationOutputParser[GraphOutputT]] = None,
-        options: Optional[ResponsesServerOptions] = None,
+        options: Optional[_hosting.ResponsesServerOptions] = None,
         app: Optional[InvocationAgentServerHost] = None,
         applicationinsights_connection_string: Optional[str] = None,
         graceful_shutdown_timeout: Optional[int] = None,
@@ -530,7 +526,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             )
         _add_process_hosting_features(self._hosting_features)
         self._output_parser = output_parser
-        self._options = options or ResponsesServerOptions()
+        self._options: Optional[_hosting.ResponsesServerOptions] = options or None
         self._invocation_task: Optional[
             MultiTurnTask[dict[str, Any], dict[str, Any]]
         ] = None
@@ -555,7 +551,9 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 host_kwargs["graceful_shutdown_timeout"] = graceful_shutdown_timeout
             self._app = InvocationAgentServerHost(**host_kwargs)
 
-        if self._options.resilient_background or self._options.steerable_conversations:
+        if self._options is not None and (
+            self._options.resilient_background or self._options.steerable_conversations
+        ):
             if not resilient_tasks_enabled():
                 set_resilient_tasks_enabled(True)
             self._invocation_state_store = create_invocation_state_store(
@@ -568,11 +566,19 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     serializer=_serialize_stream_event,
                     deserializer=_deserialize_stream_event,
                 )
-            elif app is None or not isinstance(app, ResponsesAgentServerHost):
-                streams.use_in_memory_replay(
-                    cursor_fn=_invocation_event_cursor,
-                    ttl_seconds=_REPLAY_EVENT_TTL_SECONDS,
-                )
+            else:
+                use_in_memory_replay = app is None
+                if not use_in_memory_replay:
+                    from azure.ai.agentserver.responses import (
+                        ResponsesAgentServerHost,
+                    )
+
+                    use_in_memory_replay = not isinstance(app, ResponsesAgentServerHost)
+                if use_in_memory_replay:
+                    streams.use_in_memory_replay(
+                        cursor_fn=_invocation_event_cursor,
+                        ttl_seconds=_REPLAY_EVENT_TTL_SECONDS,
+                    )
             self._invocation_task = self._register_invocation_task()
             self._app.get_invocation_handler(self._handle_get_invocation)
             self._app.cancel_invocation_handler(self._handle_cancel_invocation)
@@ -1041,7 +1047,11 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         *,
         previous_invocation_id: Optional[str],
     ) -> Response:
-        if not self._options.resilient_background or self._invocation_task is None:
+        if (
+            self._options is None
+            or not self._options.resilient_background
+            or self._invocation_task is None
+        ):
             return JSONResponse(
                 {
                     "error": "Background invocations require "
@@ -1303,7 +1313,9 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
 
         @multi_turn_task(
             name=_INVOCATION_TASK_NAME,
-            steerable=self._options.steerable_conversations,
+            steerable=bool(
+                self._options is not None and self._options.steerable_conversations
+            ),
         )
         async def _run_invocation(
             ctx: TaskContext[dict[str, Any]],
