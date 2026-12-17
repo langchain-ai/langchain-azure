@@ -147,6 +147,10 @@ with SessionsBashTool(pool_management_endpoint=POOL_MANAGEMENT_ENDPOINT) as tool
 
 ## Changelog
 
+- **1.0.5**:
+
+    - We removed the Azure Identity and requests upper version bounds to allow newer releases while retaining the existing minimum versions. [#1222](https://github.com/langchain-ai/langchain-azure/pull/1222)
+
 - **1.0.4**:
 
     - We raised the minimum supported Python version from 3.10 to 3.11 in accordance with the repository's Python support policy. Users running Python 3.10 must upgrade their runtime to install this release. [#1021](https://github.com/langchain-ai/langchain-azure/pull/1021)
