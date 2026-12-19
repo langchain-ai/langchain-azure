@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 
 USER_AGENT = "langchain-azure-cosmosdb-checkpoint"
 COSMOSDB_KEY_SEPARATOR = "$"
+_COSMOS_ILLEGAL_ID_CHARS = frozenset("/\\?#\t\r\n")
+_B64_ID_PREFIX = "b64~"
 
 
 def _validate_key_part(value: str, name: str) -> None:
@@ -74,10 +76,35 @@ class _CosmosSerializer:
         return self.serde.loads_typed((type_name, serialized_bytes))
 
 
+def _encode_key_part(value: str) -> str:
+    """Encode a checkpoint key part when needed for Cosmos DB item ID safety."""
+    if (
+        value.startswith(_B64_ID_PREFIX)
+        or any(ch in _COSMOS_ILLEGAL_ID_CHARS for ch in value)
+        or value.endswith(" ")
+    ):
+        encoded = base64.urlsafe_b64encode(value.encode("utf-8")).decode("ascii")
+        return f"{_B64_ID_PREFIX}{encoded}"
+    return value
+
+
+def _decode_key_part(value: str) -> str:
+    """Decode a checkpoint key part previously encoded by ``_encode_key_part``."""
+    if value.startswith(_B64_ID_PREFIX):
+        encoded = value[len(_B64_ID_PREFIX) :]
+        return base64.urlsafe_b64decode(encoded.encode("ascii")).decode("utf-8")
+    return value
+
+
 def _make_checkpoint_key(thread_id: str, checkpoint_ns: str, checkpoint_id: str) -> str:
     """Create a checkpoint key for CosmosDB."""
     return COSMOSDB_KEY_SEPARATOR.join(
-        ["checkpoint", thread_id, checkpoint_ns, checkpoint_id]
+        [
+            "checkpoint",
+            _encode_key_part(thread_id),
+            _encode_key_part(checkpoint_ns),
+            _encode_key_part(checkpoint_id),
+        ]
     )
 
 
@@ -89,13 +116,16 @@ def _make_checkpoint_writes_key(
     idx: int | None,
 ) -> str:
     """Create a writes key for CosmosDB."""
-    if idx is None:
-        return COSMOSDB_KEY_SEPARATOR.join(
-            ["writes", thread_id, checkpoint_ns, checkpoint_id, task_id]
-        )
-    return COSMOSDB_KEY_SEPARATOR.join(
-        ["writes", thread_id, checkpoint_ns, checkpoint_id, task_id, str(idx)]
-    )
+    parts = [
+        "writes",
+        _encode_key_part(thread_id),
+        _encode_key_part(checkpoint_ns),
+        _encode_key_part(checkpoint_id),
+        _encode_key_part(task_id),
+    ]
+    if idx is not None:
+        parts.append(str(idx))
+    return COSMOSDB_KEY_SEPARATOR.join(parts)
 
 
 def _parse_checkpoint_key(cosmosdb_key: str) -> dict[str, str]:
@@ -107,9 +137,9 @@ def _parse_checkpoint_key(cosmosdb_key: str) -> dict[str, str]:
     if namespace != "checkpoint":
         raise ValueError("Expected checkpoint key to start with 'checkpoint'")
     return {
-        "thread_id": thread_id,
-        "checkpoint_ns": checkpoint_ns,
-        "checkpoint_id": checkpoint_id,
+        "thread_id": _decode_key_part(thread_id),
+        "checkpoint_ns": _decode_key_part(checkpoint_ns),
+        "checkpoint_id": _decode_key_part(checkpoint_id),
     }
 
 
@@ -122,10 +152,10 @@ def _parse_checkpoint_writes_key(cosmosdb_key: str) -> dict[str, str]:
     if namespace != "writes":
         raise ValueError("Expected writes key to start with 'writes'")
     return {
-        "thread_id": thread_id,
-        "checkpoint_ns": checkpoint_ns,
-        "checkpoint_id": checkpoint_id,
-        "task_id": task_id,
+        "thread_id": _decode_key_part(thread_id),
+        "checkpoint_ns": _decode_key_part(checkpoint_ns),
+        "checkpoint_id": _decode_key_part(checkpoint_id),
+        "task_id": _decode_key_part(task_id),
         "idx": idx,
     }
 
