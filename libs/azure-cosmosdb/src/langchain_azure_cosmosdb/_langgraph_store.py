@@ -6,6 +6,7 @@ with optional vector search support.
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import logging
 import re
@@ -50,6 +51,8 @@ logger = logging.getLogger(__name__)
 
 USER_AGENT = "langchain-azure-cosmosdb-lgstore"
 _NS_SEPARATOR = "|"
+_COSMOS_ILLEGAL_ID_CHARS = frozenset("/\\?#\t\r\n")
+_B64_ID_PREFIX = "b64~"
 _SAFE_FILTER_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -110,9 +113,13 @@ class BaseCosmosDBStore(Generic[C]):
     index_config: CosmosDBIndexConfig | None
 
     def _make_doc_id(self, namespace: tuple[str, ...], key: str) -> str:
-        """Create a unique document ID from namespace and key."""
+        """Create a unique, Cosmos DB-safe document ID from namespace and key."""
         prefix = _namespace_to_text(namespace)
-        return f"{prefix}:{key}"
+        raw_id = f"{prefix}:{key}"
+        if any(ch in _COSMOS_ILLEGAL_ID_CHARS for ch in raw_id) or raw_id.endswith(" "):
+            encoded = base64.urlsafe_b64encode(raw_id.encode("utf-8")).decode("ascii")
+            return f"{_B64_ID_PREFIX}{encoded}"
+        return raw_id
 
     def _build_get_query(
         self,

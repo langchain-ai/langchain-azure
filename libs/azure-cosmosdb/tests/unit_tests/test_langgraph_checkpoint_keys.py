@@ -346,3 +346,105 @@ def test_cosmos_client_kwargs_forwarded() -> None:
         )
         _, kwargs = mock_cls.call_args
         assert kwargs.get("retry_total") == 5
+
+
+class TestCosmosSafeCheckpointKeys:
+    @pytest.mark.parametrize(
+        "thread_id,checkpoint_ns,checkpoint_id",
+        [
+            ("user/123", "", "cp1"),
+            ("user\\123", "ns/sub", "cp1"),
+            ("user?a=1", "ns#frag", "cp1"),
+            ("user\t1", "ns\n2", "cp\r3"),
+            ("user ", "ns ", "cp1 "),
+            ("b64~literal", "b64~ns", "cp1"),
+            ("user/123", "a/b?c#d\\e", "1ef663ba-28fe-6528-8002-5a559208592c"),
+        ],
+    )
+    def test_checkpoint_key_safe_and_roundtrips(
+        self, thread_id: str, checkpoint_ns: str, checkpoint_id: str
+    ) -> None:
+        from azure.cosmos._base import _validate_resource
+
+        key = _make_checkpoint_key(thread_id, checkpoint_ns, checkpoint_id)
+        _validate_resource({"id": key})
+        assert _parse_checkpoint_key(key) == {
+            "thread_id": thread_id,
+            "checkpoint_ns": checkpoint_ns,
+            "checkpoint_id": checkpoint_id,
+        }
+
+    @pytest.mark.parametrize(
+        "thread_id,checkpoint_ns,checkpoint_id,task_id,idx",
+        [
+            ("user/123", "", "cp1", "task/1", 0),
+            ("user?q=1", "ns#1", "cp\\1", "task?2", 3),
+            ("b64~t", "ns ", "cp1", "task ", 1),
+        ],
+    )
+    def test_writes_key_safe_and_roundtrips(
+        self,
+        thread_id: str,
+        checkpoint_ns: str,
+        checkpoint_id: str,
+        task_id: str,
+        idx: int,
+    ) -> None:
+        from azure.cosmos._base import _validate_resource
+
+        key = _make_checkpoint_writes_key(
+            thread_id, checkpoint_ns, checkpoint_id, task_id, idx
+        )
+        _validate_resource({"id": key})
+        assert _parse_checkpoint_writes_key(key) == {
+            "thread_id": thread_id,
+            "checkpoint_ns": checkpoint_ns,
+            "checkpoint_id": checkpoint_id,
+            "task_id": task_id,
+            "idx": str(idx),
+        }
+
+    def test_checkpoint_id_ordering_preserved_with_encoded_thread_id(self) -> None:
+        ids = [
+            "1ef663ba-28fe-6528-8000-5a559208592c",
+            "1ef663ba-28fe-6528-8001-5a559208592c",
+            "1ef663ba-28fe-6528-8002-5a559208592c",
+            "1ef663ba-28fe-6528-8009-5a559208592c",
+            "1ef663ba-28fe-6528-800a-5a559208592c",
+        ]
+        keys = [_make_checkpoint_key("user/123", "sub/ns", cid) for cid in ids]
+        assert keys == sorted(keys)
+
+    def test_put_with_illegal_thread_id_passes_sdk_validation(self) -> None:
+        from unittest.mock import MagicMock
+
+        from azure.cosmos._base import _validate_resource
+        from langchain_core.runnables import RunnableConfig
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+        from langchain_azure_cosmosdb._langgraph_checkpoint_store import (
+            CosmosDBSaverSync,
+            _CosmosSerializer,
+        )
+
+        saver = CosmosDBSaverSync.__new__(CosmosDBSaverSync)
+        saver.serde = JsonPlusSerializer()
+        saver.cosmos_serde = _CosmosSerializer(saver.serde)
+        saver.client = MagicMock()
+        saver.container = MagicMock()
+
+        config: RunnableConfig = {
+            "configurable": {
+                "thread_id": "user/123?role=admin#1",
+                "checkpoint_ns": "sub\\ns",
+                "checkpoint_id": None,
+            }
+        }
+        saver.put(config, {"id": "cp-1"}, {"step": 1}, {})
+        upserted_doc = saver.container.upsert_item.call_args[0][0]
+        _validate_resource(upserted_doc)
+        assert _parse_checkpoint_key(upserted_doc["id"]) == {
+            "thread_id": "user/123?role=admin#1",
+            "checkpoint_ns": "sub\\ns",
+            "checkpoint_id": "cp-1",
+        }
