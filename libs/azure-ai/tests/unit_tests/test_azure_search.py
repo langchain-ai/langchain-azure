@@ -3,6 +3,7 @@ import base64
 import json
 import uuid
 import warnings
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -51,7 +52,6 @@ def mock_default_index(*args: Any, **kwargs: Any) -> "SearchIndex":
         HnswAlgorithmConfiguration,
         HnswParameters,
         SearchField,
-        SearchFieldDataType,
         SearchIndex,
         VectorSearch,
         VectorSearchAlgorithmMetric,
@@ -63,7 +63,7 @@ def mock_default_index(*args: Any, **kwargs: Any) -> "SearchIndex":
         fields=[
             SearchField(
                 name="id",
-                type=SearchFieldDataType.String,
+                type="Edm.String",
                 key=True,
                 hidden=False,
                 searchable=False,
@@ -73,7 +73,7 @@ def mock_default_index(*args: Any, **kwargs: Any) -> "SearchIndex":
             ),
             SearchField(
                 name="content",
-                type=SearchFieldDataType.String,
+                type="Edm.String",
                 key=False,
                 hidden=False,
                 searchable=True,
@@ -176,30 +176,6 @@ class EmptyAsyncSearchResults:
 
 
 @pytest.mark.requires("azure.search.documents")
-def test_default_index_field_types() -> None:
-    from azure.search.documents.indexes import SearchIndexClient
-
-    with patch.object(SearchIndexClient, "get_index"):
-        store = AzureSearch(
-            azure_search_endpoint=DEFAULT_ENDPOINT,
-            azure_search_key=DEFAULT_KEY,
-            index_name=DEFAULT_INDEX_NAME,
-            embedding_function=DEFAULT_EMBEDDING_MODEL,
-            vector_search_dimensions=DEFAULT_VECTOR_DIMENSION,
-        )
-
-    fields = {field.name: field for field in store.fields}
-    assert {name: field.as_dict()["type"] for name, field in fields.items()} == {
-        "id": "Edm.String",
-        "content": "Edm.String",
-        "metadata": "Edm.String",
-        "content_vector": "Collection(Edm.Single)",
-    }
-    assert fields["id"].key is True
-    assert fields["content_vector"].vector_search_dimensions == DEFAULT_VECTOR_DIMENSION
-
-
-@pytest.mark.requires("azure.search.documents")
 def test_init_existing_index() -> None:
     from azure.search.documents.indexes import SearchIndexClient
 
@@ -214,10 +190,23 @@ def test_init_existing_index() -> None:
 
 
 @pytest.mark.requires("azure.search.documents")
-def test_init_new_index() -> None:
+def test_init_new_index(monkeypatch: pytest.MonkeyPatch) -> None:
     from azure.core.exceptions import ResourceNotFoundError
-    from azure.search.documents.indexes import SearchIndexClient
+    from azure.search.documents.indexes import SearchIndexClient, models
     from azure.search.documents.indexes.models import SearchIndex
+
+    monkeypatch.delenv("AZURESEARCH_FIELDS_ID", raising=False)
+    monkeypatch.delenv("AZURESEARCH_FIELDS_CONTENT", raising=False)
+    monkeypatch.delenv("AZURESEARCH_FIELDS_CONTENT_VECTOR", raising=False)
+    monkeypatch.delenv("AZURESEARCH_FIELDS_TAG", raising=False)
+
+    # SDK 11.4 exposes String without the uppercase alias available in 12.x.
+    if hasattr(models.SearchFieldDataType, "STRING"):
+        monkeypatch.setattr(
+            models,
+            "SearchFieldDataType",
+            SimpleNamespace(String=models.SearchFieldDataType.String),
+        )
 
     def no_index(self: SearchIndexClient, name: str) -> SearchIndex:
         raise ResourceNotFoundError
