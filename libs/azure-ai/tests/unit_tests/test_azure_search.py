@@ -176,6 +176,30 @@ class EmptyAsyncSearchResults:
 
 
 @pytest.mark.requires("azure.search.documents")
+def test_default_index_field_types() -> None:
+    from azure.search.documents.indexes import SearchIndexClient
+
+    with patch.object(SearchIndexClient, "get_index"):
+        store = AzureSearch(
+            azure_search_endpoint=DEFAULT_ENDPOINT,
+            azure_search_key=DEFAULT_KEY,
+            index_name=DEFAULT_INDEX_NAME,
+            embedding_function=DEFAULT_EMBEDDING_MODEL,
+            vector_search_dimensions=DEFAULT_VECTOR_DIMENSION,
+        )
+
+    fields = {field.name: field for field in store.fields}
+    assert {name: field.as_dict()["type"] for name, field in fields.items()} == {
+        "id": "Edm.String",
+        "content": "Edm.String",
+        "metadata": "Edm.String",
+        "content_vector": "Collection(Edm.Single)",
+    }
+    assert fields["id"].key is True
+    assert fields["content_vector"].vector_search_dimensions == DEFAULT_VECTOR_DIMENSION
+
+
+@pytest.mark.requires("azure.search.documents")
 def test_init_existing_index() -> None:
     from azure.search.documents.indexes import SearchIndexClient
 

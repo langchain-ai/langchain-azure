@@ -419,7 +419,7 @@ class AzureSearch(VectorStore):
         default_fields = [
             SimpleField(
                 name=self._field_names.id,
-                type=SearchFieldDataType.STRING,
+                type=SearchFieldDataType.String,
                 key=True,
                 filterable=True,
             ),
