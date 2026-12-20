@@ -3,7 +3,6 @@ import base64
 import json
 import uuid
 import warnings
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -200,12 +199,18 @@ def test_init_new_index(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AZURESEARCH_FIELDS_CONTENT_VECTOR", raising=False)
     monkeypatch.delenv("AZURESEARCH_FIELDS_TAG", raising=False)
 
-    # SDK 11.4 exposes String without the uppercase alias available in 12.x.
-    if hasattr(models.SearchFieldDataType, "STRING"):
+    field_types = models.SearchFieldDataType
+
+    class FieldTypesWithoutUppercaseString:
+        def __getattr__(self, name: str) -> Any:
+            if name == "STRING":
+                raise AttributeError(name)
+            return getattr(field_types, name)
+
+    # SDK 11.4 lacks the uppercase alias available in 12.x.
+    if hasattr(field_types, "STRING"):
         monkeypatch.setattr(
-            models,
-            "SearchFieldDataType",
-            SimpleNamespace(String=models.SearchFieldDataType.String),
+            models, "SearchFieldDataType", FieldTypesWithoutUppercaseString()
         )
 
     def no_index(self: SearchIndexClient, name: str) -> SearchIndex:
