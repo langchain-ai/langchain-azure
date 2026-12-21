@@ -556,6 +556,8 @@ class ResponsesHostServer:
         if self._graph_has_checkpointer:
             self._stream_modes.append("checkpoints")
             self._durability = "sync"
+        else:
+            self._stream_modes.append("values")
         self._steerable_conversations = bool(
             options is not None and options.steerable_conversations
         )

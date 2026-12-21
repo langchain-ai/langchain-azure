@@ -6,8 +6,10 @@
 Drives :meth:`CompiledStateGraph.astream` with
 ``stream_mode=["updates", "messages", "checkpoints"]`` so the converter
 receives per-token text chunks, per-node state updates, and the exact persisted
-checkpoint config for the invocation. Checkpoint events stay internal while
-tool calls and tool-message results are surfaced to the client in real time.
+checkpoint config for the invocation. Graphs without a checkpointer stream
+``"values"`` instead of ``"checkpoints"``. Checkpoint and state events stay
+internal while tool calls and tool-message results are surfaced to the client in
+real time.
 
 Lifecycle per turn (a "turn" is everything appended after the last
 :class:`HumanMessage`):
@@ -42,10 +44,10 @@ Lifecycle per turn (a "turn" is everything appended after the last
 
    Message-like tuples and dicts never reach the ``messages`` channel, so
    their text is surfaced from node updates as well, unless it repeats a
-   message that was already streamed or checkpointed.
+   message that was already streamed.
 
-   Tool calls and results already in a checkpointed state are not surfaced
-   again, since a node can return messages from earlier turns.
+   Messages, tool calls and results already in the graph state are not
+   surfaced again, since a node can return messages from earlier turns.
 """
 
 from __future__ import annotations
@@ -94,7 +96,8 @@ async def stream_graph_to_events(
 
     Args:
         graph_stream: The ``CompiledStateGraph.astream`` iterator,
-            opened with ``stream_mode=["updates", "messages", "checkpoints"]``.
+            opened with ``stream_mode=["updates", "messages", "checkpoints"]``,
+            or ``"values"`` in place of ``"checkpoints"`` without a checkpointer.
         stream: The :class:`ResponseEventStream` to emit events through.
         cancellation_signal: Set by the responses host when the request
             is cancelled; iteration stops on set.
@@ -145,11 +148,13 @@ async def stream_graph_to_events(
             checkpoint_ref = _extract_checkpoint_ref(payload)
             if checkpoint_ref is not None:
                 task_storage.store_checkpoint_ref(checkpoint_ref)
-            converter.skip_messages(_extract_checkpoint_messages(payload))
+            converter.finish_step(_extract_checkpoint_messages(payload))
             async for event in converter.checkpoint():
                 yield event
                 if stop_requested():
                     break
+        elif mode == "values":
+            converter.finish_step(_extract_state_messages(payload))
         if stop_requested():
             break
 
@@ -376,6 +381,24 @@ class _ReasoningEmitter:
             yield self._builder.emit_done()
 
 
+@dataclass
+class _StreamedMessage:
+    """Content of one ``messages`` channel message, to match its copies."""
+
+    text: list[str] = field(default_factory=list)
+    reasoning: list[str] = field(default_factory=list)
+
+    def add(self, message: AIMessage) -> None:
+        self.text.extend(delta.text for delta in text_deltas(message.content))
+        self.reasoning.extend(extract_reasoning_summary_fragments(message.content))
+
+    def matches(self, other: "_StreamedMessage") -> bool:
+        if text := "".join(other.text).strip():
+            return "".join(self.text).strip() == text
+        reasoning = "".join(other.reasoning)
+        return bool(reasoning) and "".join(self.reasoning) == reasoning
+
+
 class StreamConverter:
     """Route graph messages to one ordered output lifecycle queue.
 
@@ -398,8 +421,8 @@ class StreamConverter:
         self._emitted_tool_call_ids: set[str] = set()
         self._emitted_tool_output_call_ids: set[str] = set()
         self._emitted_message_ids: set[str] = set()
-        # Text streamed by each node, by message id, until its node update.
-        self._streamed_text: dict[str, dict[str | None, list[str]]] = {}
+        # Messages streamed by each node in the current step, by message id.
+        self._streamed: dict[str, dict[str | None, _StreamedMessage]] = {}
 
     def _finish(self, key: tuple[str, str | None]) -> None:
         emitter = self._emitters.pop(key, None)
@@ -411,8 +434,9 @@ class StreamConverter:
         self._finish(("reasoning", message_id))
         self._finish(("text", message_id))
 
-    def skip_messages(self, messages: list[BaseMessage]) -> None:
-        """Treat *messages* and their tool calls/results as already emitted."""
+    def finish_step(self, messages: list[BaseMessage]) -> None:
+        """Treat the state's *messages* and tool calls/results as emitted."""
+        self._streamed.clear()
         for message in messages:
             if isinstance(message, AIMessage):
                 if message.id:
@@ -434,8 +458,8 @@ class StreamConverter:
         message = _extract_ai_message(payload)
         if message is None:
             return
-        streamed = self._streamed_text.setdefault(_extract_node_name(payload), {})
-        streamed.setdefault(message.id or None, []).append(message.text)
+        streamed = self._streamed.setdefault(_extract_node_name(payload), {})
+        streamed.setdefault(message.id or None, _StreamedMessage()).add(message)
         async for event in self._emit_message(message):
             yield event
 
@@ -469,11 +493,16 @@ class StreamConverter:
         for node_name, values in _extract_node_updates(payload):
             # ID-less legacy streams have only the node update as a boundary.
             self._finish_message(None)
-            for value in values:
-                message = _to_message(value)
+            messages = [_to_message(value) for value in values]
+            # A streamed message that is returned itself has no other copy.
+            for message in messages:
+                if isinstance(message, AIMessage) and message.id:
+                    self._streamed.get(node_name, {}).pop(message.id, None)
+            for value, message in zip(values, messages, strict=True):
                 if isinstance(message, AIMessage):
-                    is_repeated = self._is_repeated(node_name, message)
-                    if message is not value and not is_repeated:
+                    if message is not value and not self._is_repeated(
+                        node_name, message
+                    ):
                         async for event in self._emit_message(message):
                             yield event
                     self._finish_message(message.id or None)
@@ -495,18 +524,18 @@ class StreamConverter:
                 yield event
 
     def _is_repeated(self, node_name: str, message: AIMessage) -> bool:
-        """Match a returned message to one already emitted.
+        """Whether a message-like value repeats a message already emitted.
 
         A node can return an LLM response as a dict or tuple without its id, so
-        fall back to the text that the same node streamed.
+        those are compared to what the same node streamed.
         """
-        streamed = self._streamed_text.get(node_name, {})
-        if message.id and message.id in self._emitted_message_ids:
-            streamed.pop(message.id, None)
-            return True
-        text = message.text.strip()
-        for message_id, fragments in streamed.items():
-            if "".join(fragments).strip() == text:
+        if message.id:
+            return message.id in self._emitted_message_ids
+        returned = _StreamedMessage()
+        returned.add(message)
+        streamed = self._streamed.get(node_name, {})
+        for message_id, candidate in streamed.items():
+            if candidate.matches(returned):
                 del streamed[message_id]
                 return True
         return False
@@ -580,10 +609,14 @@ def _extract_checkpoint_messages(payload: Any) -> list[BaseMessage]:
     """Extract the ``messages`` state from a LangGraph checkpoint event."""
     if not isinstance(payload, dict):
         return []
-    values = payload.get("values")
-    if not isinstance(values, dict):
+    return _extract_state_messages(payload.get("values"))
+
+
+def _extract_state_messages(state: Any) -> list[BaseMessage]:
+    """Extract ``messages`` from a LangGraph state."""
+    if not isinstance(state, dict):
         return []
-    messages = values.get("messages")
+    messages = state.get("messages")
     return messages if isinstance(messages, list) else []
 
 

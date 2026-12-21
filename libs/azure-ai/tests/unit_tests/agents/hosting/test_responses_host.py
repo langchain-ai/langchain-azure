@@ -33,6 +33,8 @@ from azure.ai.agentserver.responses.models import (
 )
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, Interrupt
 from starlette.testclient import TestClient
 from starlette.types import Message
@@ -1262,6 +1264,96 @@ def test_store_false_continuation_without_checkpointer_preserves_parent(
         assert retained_parent.status_code == 200, retained_parent.text
         assert retained_parent.json()["status"] == "completed"
         assert retained_parent.json()["output"] == parent["output"]
+
+
+def _message_like_graph(*nodes: Any) -> CompiledStateGraph:
+    builder = StateGraph(MessagesState)
+    builder.add_sequence([(f"node_{i}", node) for i, node in enumerate(nodes)])
+    builder.add_edge(START, "node_0")
+    return builder.compile()
+
+
+def _create_response(client: TestClient, **request: Any) -> dict[str, Any]:
+    resp = client.post("/responses", json=request)
+    assert resp.status_code == 200, resp.text
+    if not request["stream"]:
+        return resp.json()
+    kind, payload = _parse_sse(resp.text)[-1]
+    assert kind == "response.completed", resp.text
+    return payload["response"]
+
+
+def _output_items(response: dict[str, Any]) -> list[tuple[str, str]]:
+    return [
+        (
+            item["type"],
+            "".join(part["text"] for part in item["content"])
+            if item["type"] == "message"
+            else item["call_id"],
+        )
+        for item in response["output"]
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_output_text_blocks_in_message_like_values_are_emitted(
+    streaming: bool,
+) -> None:
+    def output_text(text: str) -> list[str | dict[str, Any]]:
+        return [{"type": "output_text", "text": text}]
+
+    def node(state: MessagesState) -> dict[str, Any]:
+        first = AIMessage(content=output_text("first text block"))
+        second = {"role": "assistant", "content": output_text("second text block")}
+        return {"messages": [second, first]}
+
+    with _client(ResponsesHostServer(_message_like_graph(node))) as client:
+        response = _create_response(client, input="hi", stream=streaming)
+
+    assert _output_items(response) == [
+        ("message", "first text block"),
+        ("message", "second text block"),
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_message_like_history_without_checkpointer_is_not_emitted_again(
+    streaming: bool,
+) -> None:
+    """Nodes can return messages of an earlier turn, or of an earlier node, as
+    dicts that keep their ids."""
+
+    def answer(state: MessagesState) -> dict[str, Any]:
+        turn = sum(message.type == "human" for message in state["messages"])
+        call = {"name": "get_weather", "id": f"call_{turn}", "args": {}}
+        history = [message.model_dump() for message in state["messages"]]
+        return {
+            "messages": [
+                *history,
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "content": "sunny", "tool_call_id": call["id"]},
+                {"role": "assistant", "content": f"reply {turn}"},
+            ]
+        }
+
+    def replay(state: MessagesState) -> dict[str, Any]:
+        return {"messages": [message.model_dump() for message in state["messages"]]}
+
+    with _client(ResponsesHostServer(_message_like_graph(answer, replay))) as client:
+        first = _create_response(client, input="hi", stream=streaming)
+        second = _create_response(
+            client,
+            input="again",
+            stream=streaming,
+            previous_response_id=first["id"],
+        )
+
+    for turn, response in enumerate([first, second], start=1):
+        assert _output_items(response) == [
+            ("function_call", f"call_{turn}"),
+            ("function_call_output", f"call_{turn}"),
+            ("message", f"reply {turn}"),
+        ]
 
 
 @pytest.mark.parametrize("store", [None, True])
