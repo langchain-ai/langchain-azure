@@ -219,6 +219,14 @@ def test_langchain_client_created_later_sends_dynamic_user_agent(
         from langchain_azure_ai._user_agent import BASE_USER_AGENT
 
         provider, mode = sys.argv[1:]
+        http = httpx
+        if provider == "anthropic":
+            from anthropic import DefaultHttpxClient
+
+            if not issubclass(DefaultHttpxClient, httpx.Client):
+                import httpx2
+
+                http = httpx2
         sent_headers = []
 
         def respond(request):
@@ -240,10 +248,10 @@ def test_langchain_client_created_later_sends_dynamic_user_agent(
                     "stop_reason": "end_turn", "stop_sequence": None,
                     "usage": {"input_tokens": 1, "output_tokens": 1},
                 }
-            return httpx.Response(200, json=body, request=request)
+            return http.Response(200, json=body, request=request)
 
-        sync_http = httpx.Client(transport=httpx.MockTransport(respond))
-        async_http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        sync_http = http.Client(transport=http.MockTransport(respond))
+        async_http = http.AsyncClient(transport=http.MockTransport(respond))
         options = dict(
             model="test", api_key="test-key",
             default_headers={"User-Agent": "test-app/1.0", "X-Test": "preserved"},
