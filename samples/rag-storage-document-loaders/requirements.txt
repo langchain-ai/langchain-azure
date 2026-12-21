@@ -1,7 +1,7 @@
 langchain-azure-storage==1.2.2
-langchain-azure-ai==1.4.2
+langchain-azure-ai==1.4.3
 langchain-community==0.4.2
-pypdf==7.3.0
+pypdf==7.3.1
 python-dotenv[cli]==1.2.4
 langchain-text-splitters==1.2.0
 azure-storage-blob==12.31.1
