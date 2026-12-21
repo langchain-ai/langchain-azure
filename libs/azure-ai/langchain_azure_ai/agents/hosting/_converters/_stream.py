@@ -149,6 +149,7 @@ async def stream_graph_to_events(
             if checkpoint_ref is not None:
                 task_storage.store_checkpoint_ref(checkpoint_ref)
             converter.skip_messages(_extract_checkpoint_messages(payload))
+            converter.finished_nodes = _extract_finished_nodes(payload)
             async for event in converter.checkpoint():
                 yield event
                 if stop_requested():
@@ -403,6 +404,8 @@ class StreamConverter:
         self._emitted_tool_call_ids: set[str] = set()
         self._emitted_tool_output_call_ids: set[str] = set()
         self._emitted_message_ids: set[str] = set()
+        # Nodes that finished before the current interrupt was answered.
+        self.finished_nodes: set[str] = set()
 
     def _finish(self, key: tuple[str, str | None]) -> None:
         emitter = self._emitters.pop(key, None)
@@ -463,15 +466,18 @@ class StreamConverter:
 
     async def handle_update(self, payload: Any) -> AsyncIterator[Any]:
         """Complete matching messages and enqueue their tool calls/results."""
-        for _, values in _extract_node_updates(payload):
+        cached = _is_cached_update(payload)
+        for node_name, values in _extract_node_updates(payload):
             # ID-less legacy streams have only the node update as a boundary.
             self._finish_message(None)
             for value in values:
                 message = _to_message(value)
                 if isinstance(message, AIMessage):
+                    # ID-less messages were already on the ``messages`` channel.
                     if (
-                        message is not value
+                        (message.id or message is not value)
                         and message.id not in self._emitted_message_ids
+                        and not (cached and node_name in self.finished_nodes)
                     ):
                         async for event in self.handle_message_chunk(message):
                             yield event
@@ -565,6 +571,21 @@ def _extract_checkpoint_messages(payload: Any) -> list[BaseMessage]:
     return _extract_state_messages(payload.get("values"))
 
 
+def _extract_finished_nodes(payload: Any) -> set[str]:
+    """Extract the nodes that finished while a parallel one was interrupted.
+
+    LangGraph repeats their updates on resume, but the response that reported
+    the interrupt already has their output. After a crash there is no
+    interrupt, and the output may not have been saved.
+    """
+    if not isinstance(payload, dict):
+        return set()
+    tasks = payload.get("tasks") or ()
+    if not any(task.get("interrupts") for task in tasks):
+        return set()
+    return {task["name"] for task in tasks if task.get("result") is not None}
+
+
 def _extract_state_messages(state: Any) -> list[BaseMessage]:
     """Extract ``messages`` from a LangGraph state."""
     if not isinstance(state, dict):
@@ -592,6 +613,12 @@ def _extract_ai_message(payload: Any) -> AIMessage | None:
         if isinstance(candidate, AIMessage):
             return candidate
     return None
+
+
+def _is_cached_update(payload: Any) -> bool:
+    """Whether an ``updates`` payload repeats a stored result."""
+    metadata = payload.get("__metadata__") if isinstance(payload, dict) else None
+    return isinstance(metadata, dict) and bool(metadata.get("cached"))
 
 
 def _extract_node_updates(payload: Any) -> list[tuple[str, list[Any]]]:

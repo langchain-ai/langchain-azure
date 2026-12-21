@@ -21,6 +21,8 @@ from langchain_core.messages import (  # noqa: E402
     AIMessageChunk,
     ToolMessage,
 )
+from langgraph.checkpoint.memory import InMemorySaver  # noqa: E402
+from langgraph.graph import START, MessagesState, StateGraph  # noqa: E402
 
 from langchain_azure_ai.agents.hosting._converters._stream import (  # noqa: E402
     UsageAccumulator,
@@ -588,6 +590,26 @@ async def test_message_like_tool_items_in_node_updates_are_emitted() -> None:
     ]
 
 
+async def test_message_only_in_node_updates_is_emitted() -> None:
+    """LangGraph 1.3 converts tuples to messages with an id in ``updates``, but
+    still doesn't publish them on the ``messages`` channel."""
+    events = await _drive(
+        [
+            (
+                "updates",
+                {"agent": {"messages": [AIMessage(content="hello", id="msg-1")]}},
+            )
+        ]
+    )
+
+    done_texts = [
+        event["text"]
+        for event in events
+        if event["type"] == "response.output_text.done"
+    ]
+    assert done_texts == ["hello"]
+
+
 async def test_streamed_message_returned_with_its_id_is_not_duplicated() -> None:
     """Only the id tells a copy of a streamed message from another message that
     has the same text."""
@@ -644,6 +666,47 @@ async def test_checkpointed_message_like_text_is_not_emitted_again() -> None:
         if isinstance(event, dict) and event["type"] == "response.output_text.done"
     ]
     assert done_texts == ["second"]
+
+
+async def test_message_like_text_of_finished_node_is_emitted_after_failure() -> None:
+    """Without an interrupt, no earlier response has a finished node's text."""
+    failed = False
+
+    def finished(state: MessagesState) -> dict[str, Any]:
+        return {"messages": [("ai", "finished")]}
+
+    async def retried(state: MessagesState) -> dict[str, Any]:
+        nonlocal failed
+        if not failed:
+            failed = True
+            # Let the other node finish first.
+            await asyncio.sleep(0.05)
+            raise RuntimeError("failed")
+        return {"messages": [("ai", "retried")]}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("finished", finished)
+    builder.add_node("retried", retried)
+    builder.add_edge(START, "finished")
+    builder.add_edge(START, "retried")
+    graph = builder.compile(checkpointer=InMemorySaver())
+    config: Any = {"configurable": {"thread_id": "t"}}
+    with pytest.raises(RuntimeError, match="failed"):
+        await graph.ainvoke(cast(Any, {"messages": [("user", "hi")]}), config)
+    chunks = [
+        chunk
+        async for chunk in graph.astream(
+            None, config, stream_mode=["updates", "messages", "checkpoints"]
+        )
+    ]
+    events = await _drive(chunks)
+
+    done_texts = [
+        event["text"]
+        for event in events
+        if isinstance(event, dict) and event["type"] == "response.output_text.done"
+    ]
+    assert done_texts == ["finished", "retried"]
 
 
 async def test_checkpoint_event_captures_config_and_commits_response() -> None:

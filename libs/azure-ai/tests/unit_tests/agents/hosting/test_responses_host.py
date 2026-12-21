@@ -34,9 +34,11 @@ from azure.ai.agentserver.responses.models import (
 from langchain_core.language_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
+from langgraph.cache.memory import InMemoryCache
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import Command, Interrupt, Send
+from langgraph.types import CachePolicy, Command, Interrupt, Send, interrupt
 from starlette.testclient import TestClient
 from starlette.types import Message
 
@@ -1400,6 +1402,70 @@ def test_parallel_message_like_reply_matching_streamed_text_is_emitted(
 
     assert _output_items(first) == [("message", "same"), ("message", "same")]
     assert history == [[], ["same", "same"]]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_message_like_reply_is_not_repeated_when_a_parallel_run_resumes(
+    streaming: bool,
+) -> None:
+    """LangGraph sends the update of a finished run again on resume."""
+
+    def worker(state: dict[str, Any]) -> dict[str, Any]:
+        if state["ask"]:
+            return {"messages": [("assistant", interrupt("question"))]}
+        return {"messages": [("assistant", "finished")]}
+
+    def fan_out(state: MessagesState) -> list[Send]:
+        return [Send("worker", {"ask": value}) for value in (False, True)]
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("worker", cast(Any, worker))
+    builder.add_conditional_edges(START, fan_out, ["worker"])
+    graph = builder.compile(checkpointer=InMemorySaver())
+    with _client(ResponsesHostServer(graph)) as client:
+        first = _create_response(client, input="hi", stream=streaming)
+        call_id = next(
+            item["call_id"]
+            for item in first["output"]
+            if item["type"] == "function_call"
+        )
+        second = _create_response(
+            client,
+            input=[
+                {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": json.dumps({"resume": "answer"}),
+                }
+            ],
+            stream=streaming,
+            previous_response_id=first["id"],
+        )
+
+    assert _output_items({"output": first["output"][:1]}) == [("message", "finished")]
+    assert _output_items(second) == [("message", "answer")]
+
+
+def test_message_like_reply_from_node_cache_is_emitted() -> None:
+    """A node cache hit is a new reply, although its update is marked cached."""
+
+    def agent(state: MessagesState) -> dict[str, Any]:
+        return {"messages": [("assistant", "hello")]}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node(
+        "agent", agent, cache_policy=CachePolicy(key_func=lambda *_: "key")
+    )
+    builder.add_edge(START, "agent")
+    graph = builder.compile(checkpointer=InMemorySaver(), cache=InMemoryCache())
+    with _client(ResponsesHostServer(graph)) as client:
+        responses = [
+            _create_response(client, input="hi", stream=False) for _ in range(2)
+        ]
+
+    assert [_output_items(response) for response in responses] == [
+        [("message", "hello")]
+    ] * 2
 
 
 @pytest.mark.parametrize("streaming", [False, True])
