@@ -43,8 +43,8 @@ Lifecycle per turn (a "turn" is everything appended after the last
    - :class:`ToolMessage` → ``function_call_output`` output items.
 
    Message-like tuples and dicts never reach the ``messages`` channel, so
-   their text is surfaced from node updates as well, unless it repeats a
-   message that was already streamed.
+   their text is surfaced from node updates as well, unless a message with the
+   same id was already surfaced.
 
    Messages, tool calls and results already in the graph state are not
    surfaced again, since a node can return messages from earlier turns.
@@ -148,13 +148,13 @@ async def stream_graph_to_events(
             checkpoint_ref = _extract_checkpoint_ref(payload)
             if checkpoint_ref is not None:
                 task_storage.store_checkpoint_ref(checkpoint_ref)
-            converter.finish_step(_extract_checkpoint_messages(payload))
+            converter.skip_messages(_extract_checkpoint_messages(payload))
             async for event in converter.checkpoint():
                 yield event
                 if stop_requested():
                     break
         elif mode == "values":
-            converter.finish_step(_extract_state_messages(payload))
+            converter.skip_messages(_extract_state_messages(payload))
         if stop_requested():
             break
 
@@ -381,24 +381,6 @@ class _ReasoningEmitter:
             yield self._builder.emit_done()
 
 
-@dataclass
-class _StreamedMessage:
-    """Content of one ``messages`` channel message, to match its copies."""
-
-    text: list[str] = field(default_factory=list)
-    reasoning: list[str] = field(default_factory=list)
-
-    def add(self, message: AIMessage) -> None:
-        self.text.extend(delta.text for delta in text_deltas(message.content))
-        self.reasoning.extend(extract_reasoning_summary_fragments(message.content))
-
-    def matches(self, other: "_StreamedMessage") -> bool:
-        if text := "".join(other.text).strip():
-            return "".join(self.text).strip() == text
-        reasoning = "".join(other.reasoning)
-        return bool(reasoning) and "".join(self.reasoning) == reasoning
-
-
 class StreamConverter:
     """Route graph messages to one ordered output lifecycle queue.
 
@@ -421,8 +403,6 @@ class StreamConverter:
         self._emitted_tool_call_ids: set[str] = set()
         self._emitted_tool_output_call_ids: set[str] = set()
         self._emitted_message_ids: set[str] = set()
-        # Messages streamed by each node in the current step, by message id.
-        self._streamed: dict[str, dict[str | None, _StreamedMessage]] = {}
 
     def _finish(self, key: tuple[str, str | None]) -> None:
         emitter = self._emitters.pop(key, None)
@@ -434,9 +414,8 @@ class StreamConverter:
         self._finish(("reasoning", message_id))
         self._finish(("text", message_id))
 
-    def finish_step(self, messages: list[BaseMessage]) -> None:
-        """Treat the state's *messages* and tool calls/results as emitted."""
-        self._streamed.clear()
+    def skip_messages(self, messages: list[BaseMessage]) -> None:
+        """Treat *messages* and their tool calls/results as already emitted."""
         for message in messages:
             if isinstance(message, AIMessage):
                 if message.id:
@@ -458,16 +437,10 @@ class StreamConverter:
         message = _extract_ai_message(payload)
         if message is None:
             return
-        streamed = self._streamed.setdefault(_extract_node_name(payload), {})
-        streamed.setdefault(message.id or None, _StreamedMessage()).add(message)
-        async for event in self._emit_message(message):
-            yield event
-
-    async def _emit_message(self, message: AIMessage) -> AsyncIterator[Any]:
-        if message.id:
-            self._emitted_message_ids.add(message.id)
         self._usage.add(message)
         message_id = message.id or None
+        if message_id:
+            self._emitted_message_ids.add(message_id)
         reasoning_key = ("reasoning", message_id)
         fragments = extract_reasoning_summary_fragments(message.content)
         if any(fragments) or (fragments and reasoning_key in self._emitters):
@@ -490,20 +463,17 @@ class StreamConverter:
 
     async def handle_update(self, payload: Any) -> AsyncIterator[Any]:
         """Complete matching messages and enqueue their tool calls/results."""
-        for node_name, values in _extract_node_updates(payload):
+        for _, values in _extract_node_updates(payload):
             # ID-less legacy streams have only the node update as a boundary.
             self._finish_message(None)
-            messages = [_to_message(value) for value in values]
-            # A streamed message that is returned itself has no other copy.
-            for message in messages:
-                if isinstance(message, AIMessage) and message.id:
-                    self._streamed.get(node_name, {}).pop(message.id, None)
-            for value, message in zip(values, messages, strict=True):
+            for value in values:
+                message = _to_message(value)
                 if isinstance(message, AIMessage):
-                    if message is not value and not self._is_repeated(
-                        node_name, message
+                    if (
+                        message is not value
+                        and message.id not in self._emitted_message_ids
                     ):
-                        async for event in self._emit_message(message):
+                        async for event in self.handle_message_chunk(message):
                             yield event
                     self._finish_message(message.id or None)
                     for call in message.tool_calls or []:
@@ -522,23 +492,6 @@ class StreamConverter:
                         self._outputs.finish(key)
             for event in self._outputs.drain():
                 yield event
-
-    def _is_repeated(self, node_name: str, message: AIMessage) -> bool:
-        """Whether a message-like value repeats a message already emitted.
-
-        A node can return an LLM response as a dict or tuple without its id, so
-        those are compared to what the same node streamed.
-        """
-        if message.id:
-            return message.id in self._emitted_message_ids
-        returned = _StreamedMessage()
-        returned.add(message)
-        streamed = self._streamed.get(node_name, {})
-        for message_id, candidate in streamed.items():
-            if candidate.matches(returned):
-                del streamed[message_id]
-                return True
-        return False
 
     async def flush(self) -> AsyncIterator[Any]:
         """Complete every pending output in order; repeated calls are no-ops."""
@@ -639,14 +592,6 @@ def _extract_ai_message(payload: Any) -> AIMessage | None:
         if isinstance(candidate, AIMessage):
             return candidate
     return None
-
-
-def _extract_node_name(payload: Any) -> str:
-    """Return the node that produced a ``messages`` payload."""
-    metadata = payload[1] if isinstance(payload, tuple) and len(payload) > 1 else None
-    if not isinstance(metadata, dict):
-        return ""
-    return str(metadata.get("langgraph_node") or "")
 
 
 def _extract_node_updates(payload: Any) -> list[tuple[str, list[Any]]]:

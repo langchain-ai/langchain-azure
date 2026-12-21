@@ -588,124 +588,25 @@ async def test_message_like_tool_items_in_node_updates_are_emitted() -> None:
     ]
 
 
-@pytest.mark.parametrize(
-    "returned",
-    [
-        {"role": "assistant", "content": "The answer is 42.", "id": "msg-1"},
-        {"role": "assistant", "content": "The answer is 42."},
-        {
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": "The answer is 42."}],
-        },
-        ("ai", "The answer is 42."),
-    ],
-)
-async def test_streamed_text_returned_as_message_like_is_not_duplicated(
-    returned: Any,
-) -> None:
-    """A node can call an LLM, whose text is streamed on ``messages``, and
-    return the response as a dict or tuple, often without its id."""
-    metadata = {"langgraph_node": "agent"}
+async def test_streamed_message_returned_with_its_id_is_not_duplicated() -> None:
+    """Only the id tells a copy of a streamed message from another message that
+    has the same text."""
+    message = AIMessage(content="The answer is 42.", id="msg-1")
     events = await _drive(
         [
-            ("messages", (AIMessageChunk(content="The answer ", id="msg-1"), metadata)),
-            ("messages", (AIMessageChunk(content="is 42.", id="msg-1"), metadata)),
-            ("updates", {"agent": {"messages": [returned]}}),
-        ]
-    )
-
-    done_texts = [
-        event["text"]
-        for event in events
-        if event["type"] == "response.output_text.done"
-    ]
-    assert done_texts == ["The answer is 42."]
-
-
-async def test_streamed_text_matches_one_message_like_value() -> None:
-    """Parallel runs of a node can give the same answer, streamed or not."""
-    events = await _drive(
-        [
-            (
-                "messages",
-                (AIMessage(content="yes", id="msg-1"), {"langgraph_node": "agent"}),
-            ),
-            ("updates", {"agent": {"messages": [("ai", "yes")]}}),
-            ("updates", {"agent": {"messages": [("ai", "yes")]}}),
-        ]
-    )
-
-    done_texts = [
-        event["text"]
-        for event in events
-        if event["type"] == "response.output_text.done"
-    ]
-    assert done_texts == ["yes", "yes"]
-
-
-async def test_message_like_text_matching_another_node_is_emitted() -> None:
-    """Parallel nodes can give the same answer."""
-    message = AIMessage(content="yes", id="msg-1")
-    events = await _drive(
-        [
-            ("messages", (message, {"langgraph_node": "first"})),
-            ("updates", {"second": {"messages": [("ai", "yes")]}}),
-            ("updates", {"first": {"messages": [message]}}),
-        ]
-    )
-
-    done_texts = [
-        event["text"]
-        for event in events
-        if event["type"] == "response.output_text.done"
-    ]
-    assert done_texts == ["yes", "yes"]
-
-
-@pytest.mark.parametrize("values", [[("ai", "summary")], []])
-@pytest.mark.parametrize("mode", ["checkpoints", "values"])
-async def test_streamed_text_is_not_matched_after_its_step(
-    mode: str, values: list[Any]
-) -> None:
-    """A node can discard the text it streamed and return it in a later step."""
-    state: dict[str, Any] = {"messages": []}
-    events = await _drive(
-        [
-            (
-                "messages",
-                (AIMessage(content="draft", id="msg-1"), {"langgraph_node": "agent"}),
-            ),
-            ("updates", {"agent": {"messages": values} if values else None}),
-            (mode, {"values": state} if mode == "checkpoints" else state),
-            ("updates", {"agent": {"messages": [("ai", "draft")]}}),
-        ]
-    )
-
-    done_texts = [
-        event["text"]
-        for event in events
-        if isinstance(event, dict) and event["type"] == "response.output_text.done"
-    ]
-    assert done_texts == ["draft", *(text for _, text in values), "draft"]
-
-
-@pytest.mark.parametrize(
-    ("message_id", "returns_streamed"),
-    [("msg-2", True), ("msg-2", False), (None, True)],
-)
-async def test_distinct_message_like_text_matching_streamed_text_is_emitted(
-    message_id: str | None, returns_streamed: bool
-) -> None:
-    """A message with its own id, or returned next to the streamed message, is
-    not a copy of it."""
-    message = AIMessage(content="yes", id="msg-1")
-    returned = {"role": "assistant", "content": "yes", "id": message_id}
-    events = await _drive(
-        [
-            ("messages", (message, {"langgraph_node": "agent"})),
+            ("messages", (AIMessageChunk(content="The answer ", id="msg-1"), {})),
+            ("messages", (AIMessageChunk(content="is 42.", id="msg-1"), {})),
             (
                 "updates",
-                {"agent": {"messages": [returned, *([message] * returns_streamed)]}},
+                {
+                    "agent": {
+                        "messages": [
+                            message.model_dump(),
+                            {**message.model_dump(), "id": "msg-2"},
+                            ("ai", "The answer is 42."),
+                        ]
+                    }
+                },
             ),
         ]
     )
@@ -715,34 +616,7 @@ async def test_distinct_message_like_text_matching_streamed_text_is_emitted(
         for event in events
         if event["type"] == "response.output_text.done"
     ]
-    assert done_texts == ["yes", "yes"]
-
-
-async def test_streamed_reasoning_returned_as_message_like_is_not_duplicated() -> None:
-    """Without text, reasoning tells a copy from another message."""
-
-    def reasoning(text: str) -> list[str | dict[str, Any]]:
-        summary = [{"type": "summary_text", "text": text}]
-        return [{"type": "reasoning", "summary": summary}]
-
-    message = AIMessage(content=reasoning("first"), id="msg-1")
-    returned = [
-        {"role": "assistant", "content": reasoning("second")},
-        {"role": "assistant", "content": reasoning("first")},
-    ]
-    events = await _drive(
-        [
-            ("messages", (message, {"langgraph_node": "agent"})),
-            ("updates", {"agent": {"messages": returned}}),
-        ]
-    )
-
-    summaries = [
-        event["text"]
-        for event in events
-        if event["type"] == "response.reasoning_summary_text.done"
-    ]
-    assert summaries == ["first", "second"]
+    assert done_texts == ["The answer is 42."] * 3
 
 
 async def test_checkpointed_message_like_text_is_not_emitted_again() -> None:

@@ -31,11 +31,12 @@ from azure.ai.agentserver.responses.models import (
     MessageContentInputTextContent,
     ResponseObject,
 )
+from langchain_core.language_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
-from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import Command, Interrupt
+from langgraph.types import Command, Interrupt, Send
 from starlette.testclient import TestClient
 from starlette.types import Message
 
@@ -1354,6 +1355,73 @@ def test_message_like_history_without_checkpointer_is_not_emitted_again(
             ("function_call_output", f"call_{turn}"),
             ("message", f"reply {turn}"),
         ]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_parallel_message_like_reply_matching_streamed_text_is_emitted(
+    streaming: bool,
+) -> None:
+    """Parallel runs of a node can give the same reply, one streamed by a model
+    and one returned as a tuple."""
+    history: list[list[Any]] = []
+    streamed = asyncio.Event()
+
+    def start(state: MessagesState) -> dict[str, Any]:
+        history.append([m.text for m in state["messages"] if m.type == "ai"])
+        return {}
+
+    async def worker(state: dict[str, Any]) -> dict[str, Any]:
+        if state["use_model"]:
+            model = GenericFakeChatModel(messages=iter([AIMessage(content="same")]))
+            reply = await model.ainvoke("hi")
+            streamed.set()
+            # Let the other run finish first.
+            await asyncio.sleep(0.05)
+            return {"messages": [reply]}
+        await streamed.wait()
+        return {"messages": [("assistant", "same")]}
+
+    def fan_out(state: MessagesState) -> list[Send]:
+        return [Send("worker", {"use_model": value}) for value in (True, False)]
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("start", start)
+    builder.add_node("worker", cast(Any, worker))
+    builder.add_edge(START, "start")
+    builder.add_conditional_edges("start", fan_out, ["worker"])
+    with _client(ResponsesHostServer(builder.compile())) as client:
+        first = _create_response(client, input="hi", stream=streaming)
+        _create_response(
+            client,
+            input="again",
+            stream=streaming,
+            previous_response_id=first["id"],
+        )
+
+    assert _output_items(first) == [("message", "same"), ("message", "same")]
+    assert history == [[], ["same", "same"]]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_message_like_reply_matching_text_of_routing_step_is_emitted(
+    streaming: bool,
+) -> None:
+    """A routing-only step streams text without writing to the state."""
+    replies = iter(["draft"])
+
+    def agent(state: MessagesState) -> Command:
+        if text := next(replies, None):
+            GenericFakeChatModel(messages=iter([AIMessage(content=text)])).invoke("hi")
+            return Command(goto="agent")
+        return Command(goto=END, update={"messages": [("assistant", "draft")]})
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("agent", agent, destinations=("agent", END))
+    builder.add_edge(START, "agent")
+    with _client(ResponsesHostServer(builder.compile())) as client:
+        response = _create_response(client, input="hi", stream=streaming)
+
+    assert _output_items(response) == [("message", "draft"), ("message", "draft")]
 
 
 @pytest.mark.parametrize("store", [None, True])
