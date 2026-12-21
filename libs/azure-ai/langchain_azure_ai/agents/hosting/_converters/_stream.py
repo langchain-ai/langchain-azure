@@ -41,7 +41,8 @@ Lifecycle per turn (a "turn" is everything appended after the last
    - :class:`ToolMessage` → ``function_call_output`` output items.
 
    Message-like tuples and dicts never reach the ``messages`` channel, so
-   their text is surfaced from node updates as well.
+   their text is surfaced from node updates as well, unless it repeats a
+   message that was already streamed or checkpointed.
 
    Tool calls and results already in a checkpointed state are not surfaced
    again, since a node can return messages from earlier turns.
@@ -144,7 +145,7 @@ async def stream_graph_to_events(
             checkpoint_ref = _extract_checkpoint_ref(payload)
             if checkpoint_ref is not None:
                 task_storage.store_checkpoint_ref(checkpoint_ref)
-            converter.skip_tool_items(_extract_checkpoint_messages(payload))
+            converter.skip_messages(_extract_checkpoint_messages(payload))
             async for event in converter.checkpoint():
                 yield event
                 if stop_requested():
@@ -396,6 +397,9 @@ class StreamConverter:
         ] = {}
         self._emitted_tool_call_ids: set[str] = set()
         self._emitted_tool_output_call_ids: set[str] = set()
+        self._emitted_message_ids: set[str] = set()
+        # Text streamed by each node, by message id, until its node update.
+        self._streamed_text: dict[str, dict[str | None, list[str]]] = {}
 
     def _finish(self, key: tuple[str, str | None]) -> None:
         emitter = self._emitters.pop(key, None)
@@ -407,10 +411,12 @@ class StreamConverter:
         self._finish(("reasoning", message_id))
         self._finish(("text", message_id))
 
-    def skip_tool_items(self, messages: list[BaseMessage]) -> None:
-        """Treat tool calls/results in *messages* as already emitted."""
+    def skip_messages(self, messages: list[BaseMessage]) -> None:
+        """Treat *messages* and their tool calls/results as already emitted."""
         for message in messages:
             if isinstance(message, AIMessage):
+                if message.id:
+                    self._emitted_message_ids.add(message.id)
                 self._emitted_tool_call_ids.update(
                     _tool_call_id(call) for call in message.tool_calls
                 )
@@ -428,6 +434,14 @@ class StreamConverter:
         message = _extract_ai_message(payload)
         if message is None:
             return
+        streamed = self._streamed_text.setdefault(_extract_node_name(payload), {})
+        streamed.setdefault(message.id or None, []).append(message.text)
+        async for event in self._emit_message(message):
+            yield event
+
+    async def _emit_message(self, message: AIMessage) -> AsyncIterator[Any]:
+        if message.id:
+            self._emitted_message_ids.add(message.id)
         self._usage.add(message)
         message_id = message.id or None
         reasoning_key = ("reasoning", message_id)
@@ -452,14 +466,15 @@ class StreamConverter:
 
     async def handle_update(self, payload: Any) -> AsyncIterator[Any]:
         """Complete matching messages and enqueue their tool calls/results."""
-        for _, values in _extract_node_updates(payload):
+        for node_name, values in _extract_node_updates(payload):
             # ID-less legacy streams have only the node update as a boundary.
             self._finish_message(None)
             for value in values:
                 message = _to_message(value)
                 if isinstance(message, AIMessage):
-                    if message is not value:
-                        async for event in self.handle_message_chunk(message):
+                    is_repeated = self._is_repeated(node_name, message)
+                    if message is not value and not is_repeated:
+                        async for event in self._emit_message(message):
                             yield event
                     self._finish_message(message.id or None)
                     for call in message.tool_calls or []:
@@ -478,6 +493,23 @@ class StreamConverter:
                         self._outputs.finish(key)
             for event in self._outputs.drain():
                 yield event
+
+    def _is_repeated(self, node_name: str, message: AIMessage) -> bool:
+        """Match a returned message to one already emitted.
+
+        A node can return an LLM response as a dict or tuple without its id, so
+        fall back to the text that the same node streamed.
+        """
+        streamed = self._streamed_text.get(node_name, {})
+        if message.id and message.id in self._emitted_message_ids:
+            streamed.pop(message.id, None)
+            return True
+        text = message.text.strip()
+        for message_id, fragments in streamed.items():
+            if "".join(fragments).strip() == text:
+                del streamed[message_id]
+                return True
+        return False
 
     async def flush(self) -> AsyncIterator[Any]:
         """Complete every pending output in order; repeated calls are no-ops."""
@@ -574,6 +606,14 @@ def _extract_ai_message(payload: Any) -> AIMessage | None:
         if isinstance(candidate, AIMessage):
             return candidate
     return None
+
+
+def _extract_node_name(payload: Any) -> str:
+    """Return the node that produced a ``messages`` payload."""
+    metadata = payload[1] if isinstance(payload, tuple) and len(payload) > 1 else None
+    if not isinstance(metadata, dict):
+        return ""
+    return str(metadata.get("langgraph_node") or "")
 
 
 def _extract_node_updates(payload: Any) -> list[tuple[str, list[Any]]]:

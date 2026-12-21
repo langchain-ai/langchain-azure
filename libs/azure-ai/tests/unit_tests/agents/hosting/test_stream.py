@@ -588,6 +588,84 @@ async def test_message_like_tool_items_in_node_updates_are_emitted() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "returned",
+    [
+        {"role": "assistant", "content": "The answer is 42.", "id": "msg-1"},
+        {"role": "assistant", "content": "The answer is 42."},
+        ("ai", "The answer is 42."),
+    ],
+)
+async def test_streamed_text_returned_as_message_like_is_not_duplicated(
+    returned: Any,
+) -> None:
+    """A node can call an LLM, whose text is streamed on ``messages``, and
+    return the response as a dict or tuple, often without its id."""
+    metadata = {"langgraph_node": "agent"}
+    events = await _drive(
+        [
+            ("messages", (AIMessageChunk(content="The answer ", id="msg-1"), metadata)),
+            ("messages", (AIMessageChunk(content="is 42.", id="msg-1"), metadata)),
+            ("updates", {"agent": {"messages": [returned]}}),
+            # Giving the same answer again later is a new message.
+            ("updates", {"agent": {"messages": [("ai", "The answer is 42.")]}}),
+        ]
+    )
+
+    done_texts = [
+        event["text"]
+        for event in events
+        if event["type"] == "response.output_text.done"
+    ]
+    assert done_texts == ["The answer is 42."] * 2
+
+
+async def test_message_like_text_matching_another_node_is_emitted() -> None:
+    """Parallel nodes can give the same answer."""
+    message = AIMessage(content="yes", id="msg-1")
+    events = await _drive(
+        [
+            ("messages", (message, {"langgraph_node": "first"})),
+            ("updates", {"second": {"messages": [("ai", "yes")]}}),
+            ("updates", {"first": {"messages": [message]}}),
+        ]
+    )
+
+    done_texts = [
+        event["text"]
+        for event in events
+        if event["type"] == "response.output_text.done"
+    ]
+    assert done_texts == ["yes", "yes"]
+
+
+async def test_checkpointed_message_like_text_is_not_emitted_again() -> None:
+    """A node can return the messages of earlier turns as dicts."""
+    previous = AIMessage(content="first", id="msg-1")
+    events = await _drive(
+        [
+            (
+                "checkpoints",
+                {
+                    "config": {"configurable": {"thread_id": "t"}},
+                    "values": {"messages": [previous]},
+                },
+            ),
+            (
+                "updates",
+                {"agent": {"messages": [previous.model_dump(), ("ai", "second")]}},
+            ),
+        ]
+    )
+
+    done_texts = [
+        event["text"]
+        for event in events
+        if isinstance(event, dict) and event["type"] == "response.output_text.done"
+    ]
+    assert done_texts == ["second"]
+
+
 async def test_checkpoint_event_captures_config_and_commits_response() -> None:
     stream = ResponseEventStream(response_id="resp-test")
     stream.emit_created()
