@@ -2132,6 +2132,67 @@ def test_direct_input_preparation_records_failure(
     assert not span.events
 
 
+@pytest.mark.parametrize("hook", ["build_runnable_config", "parse_output"])
+def test_direct_hook_timeout_records_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    invocation_error_exporter: InMemorySpanExporter,
+    hook: str,
+) -> None:
+    server = InvocationsHostServer(make_echo_graph())
+
+    def fail_hook(_: Any) -> Any:
+        raise TimeoutError("SECRET-DIRECT-HOOK")
+
+    monkeypatch.setattr(server, hook, fail_hook)
+    with _client(server) as client:
+        response = client.post("/invocations", json={"message": "hello"})
+
+    assert response.status_code == 500, response.text
+    assert response.headers["content-type"] == "application/json"
+    assert "SECRET-DIRECT-HOOK" not in response.text
+    (span,) = invocation_error_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes == {
+        "error.code": "timeout",
+        "invocation.failure_stage": "direct_execution",
+        "invocation.id": response.headers["x-agent-invocation-id"],
+    }
+    assert not span.events
+
+
+def test_direct_sse_records_langgraph_node_timeout(
+    invocation_error_exporter: InMemorySpanExporter,
+) -> None:
+    from langgraph.graph import END, START, MessagesState, StateGraph
+
+    async def blocked_node(_: MessagesState) -> dict[str, Any]:
+        await asyncio.sleep(0.25)
+        return {}
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("blocked", RunnableLambda(blocked_node), timeout=0.01)
+    graph.add_edge(START, "blocked")
+    graph.add_edge("blocked", END)
+    server = InvocationsHostServer(graph.compile())
+    with _client(server) as client:
+        response = client.post(
+            "/invocations", json={"message": "hello", "stream": True}
+        )
+
+    assert response.status_code == 200, response.text
+    assert (
+        response.text == 'event: error\ndata: {"error": "Internal server error."}\n\n'
+    )
+    (span,) = invocation_error_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes == {
+        "error.code": "timeout",
+        "invocation.failure_stage": "direct_execution",
+        "invocation.id": response.headers["x-agent-invocation-id"],
+    }
+    assert not span.events
+
+
 @pytest.mark.parametrize(
     ("scenario", "code", "status"),
     [

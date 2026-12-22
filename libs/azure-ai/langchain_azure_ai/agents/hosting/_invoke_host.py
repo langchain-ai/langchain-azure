@@ -1020,7 +1020,14 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             )
 
         invocation_id = getattr(request.state, "invocation_id", None)
-        config = self.build_runnable_config(request)
+        try:
+            config = self.build_runnable_config(request)
+        except Exception as exc:
+            _record_invocation_failure(
+                exc, stage="direct_execution", invocation_id=invocation_id
+            )
+            raise
+
         try:
             graph_input, pending_items = await self._prepare_graph_input(
                 message, config
@@ -1068,7 +1075,13 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             logger.exception("LangGraph invocation failed")
             return JSONResponse({"error": "Internal server error."}, status_code=500)
 
-        text = self.parse_output(output)
+        try:
+            text = self.parse_output(output)
+        except Exception as exc:
+            _record_invocation_failure(
+                exc, stage="direct_execution", invocation_id=invocation_id
+            )
+            raise
         body: dict[str, Any] = {"response": text}
         pending_items = interrupt_output_items(active_interrupts)
         if pending_items:

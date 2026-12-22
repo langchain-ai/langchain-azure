@@ -15,6 +15,7 @@ from azure.core.exceptions import (
 )
 from httpx import HTTPStatusError, TimeoutException
 from langchain_core.exceptions import ContextOverflowError
+from langgraph.errors import NodeTimeoutError
 from pydantic import ValidationError
 
 _INPUT_ERROR_CODES = {"context_length_exceeded", "content_filter"}
@@ -73,6 +74,7 @@ def invocation_error_attributes(exc: Exception) -> dict[str, str | int]:
         (
             TimeoutError,
             TimeoutException,
+            NodeTimeoutError,
             ServiceRequestTimeoutError,
             ServiceResponseTimeoutError,
         ),
