@@ -1019,14 +1019,23 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 status_code=400,
             )
 
+        invocation_id = getattr(request.state, "invocation_id", None)
         config = self.build_runnable_config(request)
         try:
             graph_input, pending_items = await self._prepare_graph_input(
                 message, config
             )
         except _HITLRequestError as exc:
+            _record_invocation_failure(
+                exc.code, stage="direct_execution", invocation_id=invocation_id
+            )
             status_code = 409 if exc.code == "interrupt_rejected" else 400
             return JSONResponse({"error": str(exc)}, status_code=status_code)
+        except Exception as exc:
+            _record_invocation_failure(
+                exc, stage="direct_execution", invocation_id=invocation_id
+            )
+            raise
 
         if graph_input is None:
             if stream:
@@ -1040,7 +1049,6 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 )
             return JSONResponse({"response": "", "output": pending_items})
 
-        invocation_id = getattr(request.state, "invocation_id", None)
         if stream:
             return StreamingResponse(
                 self._stream_tokens(graph_input, config, invocation_id=invocation_id),

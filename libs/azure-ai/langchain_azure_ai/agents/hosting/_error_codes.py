@@ -8,7 +8,11 @@ from __future__ import annotations
 import inspect
 import sys
 
-from azure.core.exceptions import HttpResponseError
+from azure.core.exceptions import (
+    HttpResponseError,
+    ServiceRequestTimeoutError,
+    ServiceResponseTimeoutError,
+)
 from httpx import HTTPStatusError, TimeoutException
 from langchain_core.exceptions import ContextOverflowError
 from pydantic import ValidationError
@@ -64,9 +68,15 @@ def invocation_error_attributes(exc: Exception) -> dict[str, str | int]:
         code = "context_length_exceeded"
     elif isinstance(exc, ValidationError):
         code = "validation_error"
-    elif isinstance(exc, (TimeoutError, TimeoutException)) or _is_model_sdk_error(
-        exc, "APITimeoutError"
-    ):
+    elif isinstance(
+        exc,
+        (
+            TimeoutError,
+            TimeoutException,
+            ServiceRequestTimeoutError,
+            ServiceResponseTimeoutError,
+        ),
+    ) or _is_model_sdk_error(exc, "APITimeoutError"):
         code = "timeout"
     elif status is None:
         code = "internal_error"

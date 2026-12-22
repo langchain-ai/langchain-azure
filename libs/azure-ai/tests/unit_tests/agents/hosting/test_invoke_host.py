@@ -2070,6 +2070,46 @@ async def test_stream_task_events_early_close_closes_only_subscriber() -> None:
     assert stream_closed is False
 
 
+@pytest.mark.parametrize("invalid_hitl", [False, True])
+def test_direct_input_preparation_records_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    invocation_error_exporter: InMemorySpanExporter,
+    invalid_hitl: bool,
+) -> None:
+    server = InvocationsHostServer(make_echo_graph())
+    if invalid_hitl:
+        message: str | list[dict[str, str]] = [
+            {"type": "function_call_output", "call_id": "missing", "output": "ok"}
+        ]
+    else:
+        message = "hello"
+
+        def fail_build_input(_: str) -> Any:
+            raise RuntimeError("SECRET-INPUT-PREPARATION")
+
+        monkeypatch.setattr(server, "build_input", fail_build_input)
+
+    with _client(server) as client:
+        resp = client.post("/invocations", json={"message": message, "stream": True})
+
+    assert resp.status_code == (400 if invalid_hitl else 500), resp.text
+    assert resp.headers["content-type"] == "application/json"
+    if invalid_hitl:
+        assert resp.json() == {
+            "error": "Structured HITL items require a pending LangGraph interrupt."
+        }
+    else:
+        assert "SECRET-INPUT-PREPARATION" not in resp.text
+    (span,) = invocation_error_exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes == {
+        "error.code": "invalid_hitl_input" if invalid_hitl else "internal_error",
+        "invocation.failure_stage": "direct_execution",
+        "invocation.id": resp.headers["x-agent-invocation-id"],
+    }
+    assert not span.events
+
+
 @pytest.mark.parametrize(
     ("scenario", "code", "status"),
     [
@@ -2078,6 +2118,8 @@ async def test_stream_task_events_early_close_closes_only_subscriber() -> None:
         ("adapted_overflow", "context_length_exceeded", 400),
         ("openai_timeout", "timeout", None),
         ("anthropic_timeout", "timeout", None),
+        ("azure_request_timeout", "timeout", None),
+        ("azure_response_timeout", "timeout", None),
     ],
 )
 def test_direct_sse_sanitizes_mid_stream_graph_error(
@@ -2090,6 +2132,10 @@ def test_direct_sse_sanitizes_mid_stream_graph_error(
     import anthropic
     import httpx
     import openai
+    from azure.core.exceptions import (
+        ServiceRequestTimeoutError,
+        ServiceResponseTimeoutError,
+    )
 
     class _AdapterOverflowError(ContextOverflowError, openai.BadRequestError):
         pass
@@ -2109,6 +2155,8 @@ def test_direct_sse_sanitizes_mid_stream_graph_error(
         ),
         "openai_timeout": openai.APITimeoutError(request=request),
         "anthropic_timeout": anthropic.APITimeoutError(request=request),
+        "azure_request_timeout": ServiceRequestTimeoutError(message),
+        "azure_response_timeout": ServiceResponseTimeoutError(message),
     }
 
     async def _failing_stream(*_: Any, **__: Any) -> AsyncIterator[Any]:
