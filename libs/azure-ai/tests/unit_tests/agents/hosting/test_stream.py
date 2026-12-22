@@ -424,7 +424,10 @@ async def test_whole_ai_message_is_streamed() -> None:
                 "messages",
                 (AIMessage(content="Trip confirmed.", id="msg-1"), {}),
             ),
-            ("updates", {"finalize": {"messages": [AIMessage(content="ignored")]}}),
+            (
+                "updates",
+                {"finalize": {"messages": [AIMessage(content="ignored", id=None)]}},
+            ),
         ]
     )
 
