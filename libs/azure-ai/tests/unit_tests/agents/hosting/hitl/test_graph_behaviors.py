@@ -408,13 +408,11 @@ class TestSequentialInterrupts:
     def test_walks_sequential_interrupts_in_one_node(self) -> None:
         """Several ``interrupt()`` calls in one node surface one pause at a time.
 
-        LangGraph stores resume values per *task* and matches them to
-        ``interrupt()`` calls strictly by index, so both pauses share the
-        same ``call_id``. That is a real constraint on clients: within a
-        node, the id does not identify *which question* is being asked — only
-        the ``value`` envelope does. Pinning it here stops anyone from
-        "fixing" the host to mint a fresh id per pause, which would break
-        resume matching.
+        LangGraph before 1.2.20 gives both pauses the same id, and later
+        versions give each its own, so clients must answer with the
+        ``call_id`` of the latest pause. Comparing it with the graph state
+        stops anyone from "fixing" the host to mint its own id per pause,
+        which would break resume matching.
         """
         host = ResponsesHostServer(build_sequential_interrupt_graph())
         conversation_id = "conv-sequential"
@@ -441,8 +439,11 @@ class TestSequentialInterrupts:
             second_sentinels = sentinels(second_payload)
             assert len(second_sentinels) == 1, second_payload
             assert interrupt_value(second_sentinels[0]) == "city?"
-            # Same task → same interrupt id, even though it is a new question.
-            assert second_sentinels[0]["call_id"] == call_id, second_payload
+            call_id = second_sentinels[0]["call_id"]
+            state = host.graph.get_state(
+                {"configurable": {"thread_id": conversation_id}}
+            )
+            assert [it.id for it in state.interrupts] == [call_id], second_payload
 
             third = client.post(
                 "/responses",

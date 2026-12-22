@@ -122,9 +122,8 @@ def test_memory_middleware_retries_after_failed_flush() -> None:
             update_every_n_turns=1,
         )
 
-    update = middleware.after_agent(
-        {"messages": [HumanMessage(content="first")]}, Mock()
-    )
+    first = HumanMessage(content="first", id="first")
+    update = middleware.after_agent({"messages": [first]}, Mock())
     first_call = mock_client.beta.memory_stores.begin_update_memories.call_args_list[0][
         1
     ]
@@ -136,8 +135,8 @@ def test_memory_middleware_retries_after_failed_flush() -> None:
             {
                 **(update or {}),
                 "messages": [
-                    HumanMessage(content="first"),
-                    HumanMessage(content="second"),
+                    first,
+                    HumanMessage(content="second", id="second"),
                 ],
             },
         ),
