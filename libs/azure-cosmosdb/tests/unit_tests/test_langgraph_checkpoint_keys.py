@@ -529,7 +529,7 @@ class TestCosmosSafeCheckpointKeys:
         self,
     ) -> None:
         import asyncio
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock, MagicMock, patch
 
         from langchain_core.runnables import RunnableConfig
         from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -608,19 +608,21 @@ class TestCosmosSafeCheckpointKeys:
                 if kwargs.get("partition_key") == "checkpoint$user $$":
                     yield legacy_doc
 
-            async_saver._query_items = AsyncMock(side_effect=_fake_query)
             async_saver.container.query_items.side_effect = _fake_async_iter
-            agot = await async_saver.aget_tuple(config)
-            assert agot is not None
-            assert agot.config["configurable"]["thread_id"] == "user "
-            assert agot.config["configurable"]["checkpoint_id"] == "cp1"
+            with patch.object(
+                async_saver, "_query_items", AsyncMock(side_effect=_fake_query)
+            ):
+                agot = await async_saver.aget_tuple(config)
+                assert agot is not None
+                assert agot.config["configurable"]["thread_id"] == "user "
+                assert agot.config["configurable"]["checkpoint_id"] == "cp1"
 
-            alisted = [
-                item
-                async for item in async_saver.alist(
-                    {"configurable": {"thread_id": "user ", "checkpoint_ns": ""}}
-                )
-            ]
+                alisted = [
+                    item
+                    async for item in async_saver.alist(
+                        {"configurable": {"thread_id": "user ", "checkpoint_ns": ""}}
+                    )
+                ]
             assert len(alisted) == 1
             assert alisted[0].config["configurable"]["thread_id"] == "user "
 
