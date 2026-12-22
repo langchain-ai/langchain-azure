@@ -322,13 +322,8 @@ class SessionsPythonREPLTool(BaseTool):
         """
         if data and local_file_path:
             raise ValueError("data and local_file_path cannot be provided together")
-
-        if data:
-            file_data = data
-        elif local_file_path:
-            if not remote_file_path:
-                remote_file_path = os.path.basename(local_file_path)
-            file_data = open(local_file_path, "rb")
+        if not data and not local_file_path:
+            raise ValueError("data or local_file_path must be provided")
 
         access_token = self.access_token_provider()
         api_url = self._build_url("files/upload")
@@ -336,11 +331,21 @@ class SessionsPythonREPLTool(BaseTool):
             "Authorization": f"Bearer {access_token}",
             "User-Agent": USER_AGENT,
         }
-        files = [("file", (remote_file_path, file_data, "application/octet-stream"))]
 
-        response = requests.request(
-            "POST", api_url, headers=headers, data={}, files=files
-        )
+        if data:
+            files = [("file", (remote_file_path, data, "application/octet-stream"))]
+            response = requests.request(
+                "POST", api_url, headers=headers, data={}, files=files
+            )
+        else:
+            assert local_file_path is not None
+            if not remote_file_path:
+                remote_file_path = os.path.basename(local_file_path)
+            with open(local_file_path, "rb") as f:
+                files = [("file", (remote_file_path, f, "application/octet-stream"))]
+                response = requests.request(
+                    "POST", api_url, headers=headers, data={}, files=files
+                )
         response.raise_for_status()
 
         response_json = response.json()
