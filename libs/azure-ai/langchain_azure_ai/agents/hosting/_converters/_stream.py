@@ -711,5 +711,6 @@ def _to_message(value: Any) -> BaseMessage | None:
         return value
     try:
         return convert_to_messages([value])[0]
-    except (KeyError, NotImplementedError, ValueError):
+    except Exception:
+        # A custom reducer can accept values that are not messages.
         return None

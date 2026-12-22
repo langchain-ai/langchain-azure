@@ -593,13 +593,26 @@ async def test_message_like_tool_items_in_node_updates_are_emitted() -> None:
     ]
 
 
-async def test_incomplete_message_like_value_is_ignored() -> None:
-    """A custom reducer can accept values that ``add_messages`` rejects."""
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"role": "tool", "content": "sunny"},
+        {"role": "assistant", "content": "", "tool_calls": [None]},
+    ],
+)
+async def test_malformed_message_like_value_is_skipped(value: dict[str, Any]) -> None:
+    """A custom reducer can accept values that ``add_messages`` rejects. The
+    rest of the update is still emitted."""
     events = await _drive(
-        [("updates", {"tools": {"messages": [{"role": "tool", "content": "sunny"}]}})]
+        [("updates", {"agent": {"messages": [value, ("ai", "hello")]}})]
     )
 
-    assert events == []
+    done_texts = [
+        event["text"]
+        for event in events
+        if event["type"] == "response.output_text.done"
+    ]
+    assert done_texts == ["hello"]
 
 
 async def test_message_only_in_node_updates_is_emitted() -> None:
