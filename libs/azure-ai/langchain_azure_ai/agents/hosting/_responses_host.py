@@ -30,10 +30,8 @@ Then call the local server::
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import logging
-import sys
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, closing
 from functools import wraps
@@ -91,6 +89,7 @@ from ._converters import (
     track_pending_interrupts,
     validate_approval_responses,
 )
+from ._error_codes import loaded_exception_type
 from ._responses import (
     CONVERSATION_CHECKPOINT_KEY,
     METADATA_LANGGRAPH_ROOT_RESPONSE_ID,
@@ -169,25 +168,12 @@ _CONTENT_FILTER_MESSAGE = (
 _RATE_LIMIT_MESSAGE = "An upstream service rate limit was exceeded."
 
 
-def _loaded_exception_type(
-    module_name: str, attr_name: str
-) -> Optional[type[BaseException]]:
-    """Return an exception class from an already-initialized module, if present."""
-    module = sys.modules.get(module_name)
-    if module is None:
-        return None
-    candidate = inspect.getattr_static(module, attr_name, None)
-    if isinstance(candidate, type) and issubclass(candidate, BaseException):
-        return candidate
-    return None
-
-
 def _map_responses_error(exc: Exception) -> tuple[str, str]:
     """Return a schema-valid Responses ``(code, message)`` pair for *exc*."""
     if isinstance(exc, ContextOverflowError):
         return "invalid_prompt", _CONTEXT_OVERFLOW_MESSAGE
 
-    openai_bad_request = _loaded_exception_type("openai", "BadRequestError")
+    openai_bad_request = loaded_exception_type("openai", "BadRequestError")
     if openai_bad_request is not None and isinstance(exc, openai_bad_request):
         code = getattr(exc, "code", None)
         if isinstance(code, str):
@@ -197,7 +183,7 @@ def _map_responses_error(exc: Exception) -> tuple[str, str]:
                 return "invalid_prompt", _CONTENT_FILTER_MESSAGE
 
     for module_name in ("openai", "anthropic"):
-        rate_limit = _loaded_exception_type(module_name, "RateLimitError")
+        rate_limit = loaded_exception_type(module_name, "RateLimitError")
         if rate_limit is not None and isinstance(exc, rate_limit):
             return "rate_limit_exceeded", _RATE_LIMIT_MESSAGE
 

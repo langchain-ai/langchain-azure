@@ -80,6 +80,7 @@ except ImportError as exc:
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import Runnable, RunnableConfig
 from langgraph.types import Command
+from opentelemetry import trace
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
@@ -101,12 +102,14 @@ from ._converters import (
     track_pending_interrupts,
     validate_approval_responses,
 )
+from ._error_codes import invocation_error_attributes
 from ._invocation_store import (
     InvocationStateStore,
     create_invocation_state_store,
 )
 
 logger = logging.getLogger(__name__)
+_tracer = trace.get_tracer(__name__)
 
 GraphInputT = TypeVar("GraphInputT")
 GraphOutputT = TypeVar("GraphOutputT")
@@ -359,6 +362,26 @@ async def _close_async_iterator(iterator: AsyncIterator[Any]) -> None:
     close = getattr(iterator, "aclose", None)
     if close is not None:
         await close()
+
+
+def _record_invocation_failure(
+    error: Exception | str, *, stage: str, invocation_id: str | None
+) -> None:
+    try:
+        attributes: dict[str, str | int] = (
+            {"error.code": error}
+            if isinstance(error, str)
+            else invocation_error_attributes(error)
+        )
+        attributes["invocation.failure_stage"] = stage
+        if invocation_id is not None:
+            attributes["invocation.id"] = invocation_id
+        with _tracer.start_as_current_span(
+            "invocation.failure", attributes=attributes, record_exception=False
+        ) as span:
+            span.set_status(trace.StatusCode.ERROR)
+    except Exception:  # noqa: BLE001
+        logger.debug("Could not record invocation failure telemetry", exc_info=True)
 
 
 def _encode_sse_event(event_name: str, payload: Any) -> bytes:
@@ -1017,9 +1040,10 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 )
             return JSONResponse({"response": "", "output": pending_items})
 
+        invocation_id = getattr(request.state, "invocation_id", None)
         if stream:
             return StreamingResponse(
-                self._stream_tokens(graph_input, config),
+                self._stream_tokens(graph_input, config, invocation_id=invocation_id),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -1029,7 +1053,10 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
 
         try:
             output, active_interrupts = await self._invoke_graph(graph_input, config)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            _record_invocation_failure(
+                exc, stage="direct_execution", invocation_id=invocation_id
+            )
             logger.exception("LangGraph invocation failed")
             return JSONResponse({"error": "Internal server error."}, status_code=500)
 
@@ -1136,7 +1163,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             (
                 task_run,
                 event_stream,
-                _,
+                invocation_id,
                 _,
                 failure_marker,
             ) = await self._start_task_invocation(
@@ -1192,6 +1219,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             return StreamingResponse(
                 self._stream_task_events(
                     event_stream,
+                    invocation_id=invocation_id,
                     failure_marker=failure_marker,
                 ),
                 media_type="text/event-stream",
@@ -1397,6 +1425,10 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             ):
                 return await self._execute_task_invocation_with_context(context)
         except (asyncio.CancelledError, Exception) as exc:
+            if isinstance(exc, Exception) and not isinstance(exc, TaskCancelled):
+                _record_invocation_failure(
+                    exc, stage="task_worker", invocation_id=invocation_id
+                )
             if invocation_id is not None:
                 self._cancel_requests.pop(invocation_id, None)
             if failure_marker is not None and self._clear_sse_failure_marker(
@@ -2088,6 +2120,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         self,
         event_stream: EventStream,
         *,
+        invocation_id: str | None = None,
         failure_marker: Optional[_SSEFailureMarker] = None,
     ) -> AsyncIterator[bytes]:
         subscriber: Optional[AsyncIterator[Any]] = None
@@ -2137,12 +2170,22 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     yield _encode_sse_event("error", event.get("error") or {})
                     return
         except Exception as exc:
+            _record_invocation_failure(
+                exc, stage="stream_delivery", invocation_id=invocation_id
+            )
             logger.warning(
                 "Task-backed invocation SSE stream failed: error_type=%s",
                 type(exc).__name__,
             )
             logger.debug("Task-backed invocation SSE stream failure", exc_info=exc)
         else:
+            # The worker already reports any failure delivered through this future.
+            if failure_future is None or not failure_future.done():
+                _record_invocation_failure(
+                    "stream_ended_without_final_event",
+                    stage="stream_delivery",
+                    invocation_id=invocation_id,
+                )
             logger.warning(
                 "Task-backed invocation SSE stream ended without a terminal event"
             )
@@ -2172,6 +2215,8 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         self,
         graph_input: GraphInputT,
         config: RunnableConfig,
+        *,
+        invocation_id: str | None = None,
     ) -> AsyncIterator[bytes]:
         with _hosting_feature_scope(self._hosting_features):
             active_interrupts: list[Any] = []
@@ -2226,7 +2271,10 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 logger.warning("LangGraph streaming invocation cancelled")
                 yield _DIRECT_SSE_CANCELLED_ERROR_FRAME
                 return
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                _record_invocation_failure(
+                    exc, stage="direct_execution", invocation_id=invocation_id
+                )
                 logger.exception("LangGraph streaming invocation failed")
                 yield _DIRECT_SSE_INTERNAL_ERROR_FRAME
                 return

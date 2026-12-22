@@ -11,11 +11,11 @@ import json
 import os
 import threading
 import uuid
-from collections.abc import AsyncIterator, MutableMapping
+from collections.abc import AsyncIterator, Iterator, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
@@ -36,9 +36,12 @@ from azure.ai.agentserver.responses import (
     ResponsesAgentServerHost,
     ResponsesServerOptions,
 )
+from azure.core.exceptions import HttpResponseError
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.runnables import RunnableLambda
 from langgraph.types import Command, Interrupt
+from opentelemetry.trace import StatusCode
 from starlette.requests import Request
 from starlette.testclient import TestClient
 
@@ -71,9 +74,37 @@ from .hitl.graphs import (  # noqa: E402
     build_simple_interrupt_graph,
 )
 
+if TYPE_CHECKING:
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
 
 def _client(server: InvocationsHostServer) -> TestClient:
     return TestClient(server.app)
+
+
+@pytest.fixture
+def invocation_error_exporter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[InMemorySpanExporter]:
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(
+        "langchain_azure_ai.agents.hosting._invoke_host._tracer",
+        provider.get_tracer(__name__),
+    )
+    try:
+        yield exporter
+    finally:
+        provider.shutdown()
 
 
 async def _set_recovery_state(
@@ -1855,9 +1886,12 @@ def test_previous_invocation_id_mismatch_returns_conflict() -> None:
     assert "previous_invocation_id" in second.json()["error"]
 
 
+@pytest.mark.parametrize("status", [429, 500])
 def test_task_backed_sse_sanitizes_mid_stream_worker_error(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    invocation_error_exporter: InMemorySpanExporter,
+    status: int,
 ) -> None:
     monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
     secret = "SECRET-TASK-WORKER-BOOM"
@@ -1868,7 +1902,9 @@ def test_task_backed_sse_sanitizes_mid_stream_worker_error(
 
     async def _failing_stream(*_: Any, **__: Any) -> AsyncIterator[tuple[str, Any]]:
         yield ("messages", (AIMessageChunk(content="hi "), {}))
-        raise RuntimeError(secret)
+        exc = HttpResponseError(message=secret)
+        exc.status_code = status
+        raise exc
 
     monkeypatch.setattr(server.graph, "astream", _failing_stream)
 
@@ -1894,6 +1930,18 @@ def test_task_backed_sse_sanitizes_mid_stream_worker_error(
         "code": "internal_error",
         "message": "Internal server error.",
     }
+    (span,) = invocation_error_exporter.get_finished_spans()
+    assert span.name == "invocation.failure"
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes == {
+        "error.code": "rate_limit_exceeded"
+        if status == 429
+        else "upstream_server_error",
+        "invocation.failure_stage": "task_worker",
+        "invocation.id": invocation_id,
+        "error.upstream_http_status_code": status,
+    }
+    assert not span.events
 
 
 _TOKEN_FRAME = b'data: {"token": "hi "}\n\n'
@@ -1934,6 +1982,7 @@ _CANCELLED_ERROR_FRAME = (
 async def test_stream_task_events_guards_reader_failures_and_cleanup(
     mode: str,
     expected_frames: list[bytes],
+    invocation_error_exporter: InMemorySpanExporter,
 ) -> None:
     secret = "SECRET-READER-ERR"
     subscriber_closed = False
@@ -1981,6 +2030,18 @@ async def test_stream_task_events_guards_reader_failures_and_cleanup(
     assert stream_closed is False
     if mode != "subscribe_error":
         assert subscriber_closed is True
+    expected_codes = {
+        "subscribe_error": ["internal_error"],
+        "read_error": ["internal_error"],
+        "encoding_error": ["internal_error"],
+        "premature_eof": ["stream_ended_without_final_event"],
+        "close_after_domain_error": [],
+    }
+    assert [
+        (span.attributes or {})["error.code"]
+        for span in invocation_error_exporter.get_finished_spans()
+        if (span.attributes or {}).get("invocation.failure_stage") == "stream_delivery"
+    ] == expected_codes[mode]
 
 
 async def test_stream_task_events_early_close_closes_only_subscriber() -> None:
@@ -2009,14 +2070,24 @@ async def test_stream_task_events_early_close_closes_only_subscriber() -> None:
     assert stream_closed is False
 
 
+@pytest.mark.parametrize(
+    ("exception_type", "code"),
+    [
+        (RuntimeError, "internal_error"),
+        (ContextOverflowError, "context_length_exceeded"),
+    ],
+)
 def test_direct_sse_sanitizes_mid_stream_graph_error(
     monkeypatch: pytest.MonkeyPatch,
+    invocation_error_exporter: InMemorySpanExporter,
+    exception_type: type[Exception],
+    code: str,
 ) -> None:
     server = InvocationsHostServer(make_echo_graph())
 
     async def _failing_stream(*_: Any, **__: Any) -> AsyncIterator[Any]:
         yield (AIMessageChunk(content="hi "), {})
-        raise RuntimeError("SECRET-DIRECT-GRAPH-BOOM")
+        raise exception_type("SECRET-DIRECT-GRAPH-BOOM")
 
     monkeypatch.setattr(server.graph, "astream", _failing_stream)
 
@@ -2031,6 +2102,15 @@ def test_direct_sse_sanitizes_mid_stream_graph_error(
         'data: {"token": "hi "}\n\n'
         'event: error\ndata: {"error": "Internal server error."}\n\n'
     )
+    (span,) = invocation_error_exporter.get_finished_spans()
+    assert span.name == "invocation.failure"
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes == {
+        "error.code": code,
+        "invocation.failure_stage": "direct_execution",
+        "invocation.id": resp.headers["x-agent-invocation-id"],
+    }
+    assert not span.events
 
 
 @pytest.mark.parametrize(
