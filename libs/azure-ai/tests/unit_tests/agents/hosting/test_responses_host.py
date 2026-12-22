@@ -1360,6 +1360,40 @@ def test_message_like_history_without_checkpointer_is_not_emitted_again(
 
 
 @pytest.mark.parametrize("streaming", [False, True])
+def test_call_id_reused_in_a_later_turn_without_checkpointer_is_emitted(
+    streaming: bool,
+) -> None:
+    """Only the tool items of an earlier message are history."""
+
+    def agent(state: MessagesState) -> dict[str, Any]:
+        turn = sum(message.type == "human" for message in state["messages"])
+        call = {"name": "get_weather", "id": "call_1", "args": {}}
+        return {
+            "messages": [
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "content": "sunny", "tool_call_id": call["id"]},
+                {"role": "assistant", "content": f"reply {turn}"},
+            ]
+        }
+
+    with _client(ResponsesHostServer(_message_like_graph(agent))) as client:
+        first = _create_response(client, input="hi", stream=streaming)
+        second = _create_response(
+            client,
+            input="again",
+            stream=streaming,
+            previous_response_id=first["id"],
+        )
+
+    for turn, response in enumerate([first, second], start=1):
+        assert _output_items(response) == [
+            ("function_call", "call_1"),
+            ("function_call_output", "call_1"),
+            ("message", f"reply {turn}"),
+        ]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
 def test_parallel_message_like_reply_matching_streamed_text_is_emitted(
     streaming: bool,
 ) -> None:
@@ -1413,7 +1447,14 @@ def test_message_like_reply_is_not_repeated_when_a_parallel_run_resumes(
     def worker(state: dict[str, Any]) -> dict[str, Any]:
         if state["ask"]:
             return {"messages": [("assistant", interrupt("question"))]}
-        return {"messages": [("assistant", "finished")]}
+        call = {"name": "get_weather", "id": "call_1", "args": {}}
+        return {
+            "messages": [
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "content": "sunny", "tool_call_id": call["id"]},
+                ("assistant", "finished"),
+            ]
+        }
 
     def fan_out(state: MessagesState) -> list[Send]:
         return [Send("worker", {"ask": value}) for value in (False, True)]
@@ -1427,7 +1468,7 @@ def test_message_like_reply_is_not_repeated_when_a_parallel_run_resumes(
         call_id = next(
             item["call_id"]
             for item in first["output"]
-            if item["type"] == "function_call"
+            if item["type"] == "function_call" and item["call_id"] != "call_1"
         )
         second = _create_response(
             client,
@@ -1442,7 +1483,11 @@ def test_message_like_reply_is_not_repeated_when_a_parallel_run_resumes(
             previous_response_id=first["id"],
         )
 
-    assert _output_items({"output": first["output"][:1]}) == [("message", "finished")]
+    assert _output_items({"output": first["output"][:3]}) == [
+        ("function_call", "call_1"),
+        ("function_call_output", "call_1"),
+        ("message", "finished"),
+    ]
     assert _output_items(second) == [("message", "answer")]
 
 

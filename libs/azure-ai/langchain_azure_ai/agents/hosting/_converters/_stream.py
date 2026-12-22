@@ -54,10 +54,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections import deque
+from collections import Counter, deque
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypedDict, cast
+from uuid import uuid4
 
 from azure.ai.agentserver.responses import ResponseEventStream
 from azure.ai.agentserver.responses.models import ResponseUsage
@@ -149,13 +150,15 @@ async def stream_graph_to_events(
             if checkpoint_ref is not None:
                 task_storage.store_checkpoint_ref(checkpoint_ref)
             converter.skip_messages(_extract_checkpoint_messages(payload))
-            converter.finished_nodes = _extract_finished_nodes(payload)
+            converter.finished_tasks = _extract_finished_tasks(payload)
             async for event in converter.checkpoint():
                 yield event
                 if stop_requested():
                     break
         elif mode == "values":
-            converter.skip_messages(_extract_state_messages(payload))
+            converter.skip_messages(
+                _extract_state_messages(payload), reusable_call_ids=True
+            )
         if stop_requested():
             break
 
@@ -404,8 +407,9 @@ class StreamConverter:
         self._emitted_tool_call_ids: set[str] = set()
         self._emitted_tool_output_call_ids: set[str] = set()
         self._emitted_message_ids: set[str] = set()
-        # Nodes that finished before the current interrupt was answered.
-        self.finished_nodes: set[str] = set()
+        self._skipped_tool_items: set[tuple[str, str]] = set()
+        # Runs of each node that finished before the interrupt was answered.
+        self.finished_tasks: Counter[str] = Counter()
 
     def _finish(self, key: tuple[str, str | None]) -> None:
         emitter = self._emitters.pop(key, None)
@@ -417,17 +421,28 @@ class StreamConverter:
         self._finish(("reasoning", message_id))
         self._finish(("text", message_id))
 
-    def skip_messages(self, messages: list[BaseMessage]) -> None:
-        """Treat *messages* and their tool calls/results as already emitted."""
-        for message in messages:
+    def skip_messages(
+        self, messages: list[Any], *, reusable_call_ids: bool = False
+    ) -> None:
+        """Treat *messages* and their tool calls/results as already emitted.
+
+        With *reusable_call_ids*, another message can use the same call ids.
+        """
+        for message in map(_to_message, messages):
             if isinstance(message, AIMessage):
                 if message.id:
                     self._emitted_message_ids.add(message.id)
-                self._emitted_tool_call_ids.update(
-                    _tool_call_id(call) for call in message.tool_calls
-                )
+                call_ids = [_tool_call_id(call) for call in message.tool_calls]
+                emitted = self._emitted_tool_call_ids
             elif isinstance(message, ToolMessage) and message.tool_call_id:
-                self._emitted_tool_output_call_ids.add(message.tool_call_id)
+                call_ids = [message.tool_call_id]
+                emitted = self._emitted_tool_output_call_ids
+            else:
+                continue
+            if not reusable_call_ids:
+                emitted.update(call_ids)
+            elif message.id:
+                self._skipped_tool_items.update((message.id, i) for i in call_ids)
 
     async def checkpoint(self) -> AsyncIterator[Any]:
         """Drain all item lifecycles before persisting the SDK checkpoint."""
@@ -466,27 +481,31 @@ class StreamConverter:
 
     async def handle_update(self, payload: Any) -> AsyncIterator[Any]:
         """Complete matching messages and enqueue their tool calls/results."""
-        cached = _is_cached_update(payload)
-        for node_name, values in _extract_node_updates(payload):
+        if self._is_repeated_update(payload):
+            return
+        for _, values in _extract_node_updates(payload):
             # ID-less legacy streams have only the node update as a boundary.
             self._finish_message(None)
             for value in values:
                 message = _to_message(value)
                 if isinstance(message, AIMessage):
+                    if message is not value and not message.id:
+                        # Keeps its output apart from other converted messages.
+                        message.id = str(uuid4())
                     # ID-less messages were already on the ``messages`` channel.
-                    if (
-                        (message.id or message is not value)
-                        and message.id not in self._emitted_message_ids
-                        and not (cached and node_name in self.finished_nodes)
-                    ):
+                    if message.id and message.id not in self._emitted_message_ids:
                         async for event in self.handle_message_chunk(message):
                             yield event
                     self._finish_message(message.id or None)
                     for call in message.tool_calls or []:
-                        self._queue_tool_call(call)
+                        self._queue_tool_call(call, message.id)
                 elif isinstance(message, ToolMessage):
                     call_id = message.tool_call_id
-                    if call_id and call_id not in self._emitted_tool_output_call_ids:
+                    if (
+                        call_id
+                        and call_id not in self._emitted_tool_output_call_ids
+                        and (message.id, call_id) not in self._skipped_tool_items
+                    ):
                         self._emitted_tool_output_call_ids.add(call_id)
                         key = ("function_call_output", call_id)
                         self._outputs.add(
@@ -506,10 +525,28 @@ class StreamConverter:
         for event in self._outputs.drain():
             yield event
 
-    def _queue_tool_call(self, call: Any) -> None:
+    def _is_repeated_update(self, payload: Any) -> bool:
+        """Whether *payload* repeats the update of a finished run.
+
+        LangGraph repeats those before it reports node cache hits, which are
+        marked the same way but are new output.
+        """
+        if _is_cached_update(payload):
+            for node_name in payload:
+                if self.finished_tasks[node_name] > 0:
+                    self.finished_tasks[node_name] -= 1
+                    return True
+        return False
+
+    def _queue_tool_call(self, call: Any, message_id: str | None) -> None:
         name = str(call.get("name") or "")
         call_id = _tool_call_id(call)
-        if not name or not call_id or call_id in self._emitted_tool_call_ids:
+        if (
+            not name
+            or not call_id
+            or call_id in self._emitted_tool_call_ids
+            or (message_id, call_id) in self._skipped_tool_items
+        ):
             return
         self._emitted_tool_call_ids.add(call_id)
         args = call.get("args")
@@ -571,19 +608,19 @@ def _extract_checkpoint_messages(payload: Any) -> list[BaseMessage]:
     return _extract_state_messages(payload.get("values"))
 
 
-def _extract_finished_nodes(payload: Any) -> set[str]:
-    """Extract the nodes that finished while a parallel one was interrupted.
+def _extract_finished_tasks(payload: Any) -> Counter[str]:
+    """Count each node's runs that finished while a parallel one was interrupted.
 
     LangGraph repeats their updates on resume, but the response that reported
     the interrupt already has their output. After a crash there is no
     interrupt, and the output may not have been saved.
     """
     if not isinstance(payload, dict):
-        return set()
+        return Counter()
     tasks = payload.get("tasks") or ()
     if not any(task.get("interrupts") for task in tasks):
-        return set()
-    return {task["name"] for task in tasks if task.get("result") is not None}
+        return Counter()
+    return Counter(task["name"] for task in tasks if task.get("result") is not None)
 
 
 def _extract_state_messages(state: Any) -> list[BaseMessage]:
@@ -671,5 +708,5 @@ def _to_message(value: Any) -> BaseMessage | None:
         return value
     try:
         return convert_to_messages([value])[0]
-    except (NotImplementedError, ValueError):
+    except (KeyError, NotImplementedError, ValueError):
         return None

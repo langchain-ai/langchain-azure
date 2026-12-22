@@ -590,6 +590,15 @@ async def test_message_like_tool_items_in_node_updates_are_emitted() -> None:
     ]
 
 
+async def test_incomplete_message_like_value_is_ignored() -> None:
+    """A custom reducer can accept values that ``add_messages`` rejects."""
+    events = await _drive(
+        [("updates", {"tools": {"messages": [{"role": "tool", "content": "sunny"}]}})]
+    )
+
+    assert events == []
+
+
 async def test_message_only_in_node_updates_is_emitted() -> None:
     """LangGraph 1.3 converts tuples to messages with an id in ``updates``, but
     still doesn't publish them on the ``messages`` channel."""
@@ -608,6 +617,57 @@ async def test_message_only_in_node_updates_is_emitted() -> None:
         if event["type"] == "response.output_text.done"
     ]
     assert done_texts == ["hello"]
+
+
+async def test_message_like_values_keep_their_order_behind_a_streaming_message() -> (
+    None
+):
+    """Output that waits for a parallel message is published in the order of
+    the update."""
+    tool_call = {"name": "get_weather", "id": "call_1", "args": {}}
+    events = await _drive(
+        [
+            ("messages", (AIMessageChunk(content="streamed", id="msg-1"), {})),
+            (
+                "updates",
+                {
+                    "other": {
+                        "messages": [
+                            ("ai", "first"),
+                            {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [tool_call],
+                            },
+                            {
+                                "role": "tool",
+                                "content": "sunny",
+                                "tool_call_id": "call_1",
+                            },
+                            ("ai", "second"),
+                        ]
+                    }
+                },
+            ),
+            (
+                "updates",
+                {"agent": {"messages": [AIMessage(content="streamed", id="msg-1")]}},
+            ),
+        ]
+    )
+
+    added = [
+        event["item"]["type"]
+        for event in events
+        if event["type"] == "response.output_item.added"
+    ]
+    assert added == [
+        "message",
+        "message",
+        "function_call",
+        "function_call_output",
+        "message",
+    ]
 
 
 async def test_streamed_message_returned_with_its_id_is_not_duplicated() -> None:
@@ -641,8 +701,12 @@ async def test_streamed_message_returned_with_its_id_is_not_duplicated() -> None
     assert done_texts == ["The answer is 42."] * 3
 
 
-async def test_checkpointed_message_like_text_is_not_emitted_again() -> None:
-    """A node can return the messages of earlier turns as dicts."""
+@pytest.mark.parametrize("as_dict", [False, True])
+async def test_checkpointed_message_like_text_is_not_emitted_again(
+    as_dict: bool,
+) -> None:
+    """A node can return the messages of earlier turns as dicts, and a reducer
+    can keep them as dicts in the state."""
     previous = AIMessage(content="first", id="msg-1")
     events = await _drive(
         [
@@ -650,13 +714,45 @@ async def test_checkpointed_message_like_text_is_not_emitted_again() -> None:
                 "checkpoints",
                 {
                     "config": {"configurable": {"thread_id": "t"}},
-                    "values": {"messages": [previous]},
+                    "values": {
+                        "messages": [previous.model_dump() if as_dict else previous]
+                    },
                 },
             ),
             (
                 "updates",
                 {"agent": {"messages": [previous.model_dump(), ("ai", "second")]}},
             ),
+        ]
+    )
+
+    done_texts = [
+        event["text"]
+        for event in events
+        if isinstance(event, dict) and event["type"] == "response.output_text.done"
+    ]
+    assert done_texts == ["second"]
+
+
+async def test_node_cache_hit_after_a_repeated_update_is_emitted() -> None:
+    """On resume, LangGraph first repeats the update of each finished run. A
+    node cache hit of the interrupted run is marked the same way."""
+    cached = {"__metadata__": {"cached": True}}
+    events = await _drive(
+        [
+            (
+                "checkpoints",
+                {
+                    "config": {"configurable": {"thread_id": "t"}},
+                    "values": {"messages": []},
+                    "tasks": [
+                        {"name": "worker", "result": {"messages": [("ai", "first")]}},
+                        {"name": "worker", "interrupts": [{"value": "question"}]},
+                    ],
+                },
+            ),
+            ("updates", {"worker": {"messages": [("ai", "first")]}, **cached}),
+            ("updates", {"worker": {"messages": [("ai", "second")]}, **cached}),
         ]
     )
 
@@ -852,6 +948,31 @@ async def test_checkpointed_tool_items_are_not_emitted_again() -> None:
         if isinstance(event, dict) and event["type"] == "response.output_item.added"
     ]
     assert added == [("function_call", "call_2")]
+
+
+async def test_tool_call_of_message_without_id_is_not_taken_for_history() -> None:
+    """Without an id, a message can't be matched with one in the state."""
+    tool_call = {"name": "get_weather", "id": "call_1", "args": {}}
+    events = await _drive(
+        [
+            ("values", {"messages": [AIMessage(content="", tool_calls=[tool_call])]}),
+            (
+                "updates",
+                {
+                    "model": {
+                        "messages": [AIMessage(content="", tool_calls=[tool_call])]
+                    }
+                },
+            ),
+        ]
+    )
+
+    added = [
+        event["item"]["call_id"]
+        for event in events
+        if event["type"] == "response.output_item.added"
+    ]
+    assert added == ["call_1"]
 
 
 async def test_checkpoint_event_is_committed_after_cancellation() -> None:
