@@ -2071,23 +2071,49 @@ async def test_stream_task_events_early_close_closes_only_subscriber() -> None:
 
 
 @pytest.mark.parametrize(
-    ("exception_type", "code"),
+    ("scenario", "code", "status"),
     [
-        (RuntimeError, "internal_error"),
-        (ContextOverflowError, "context_length_exceeded"),
+        ("internal", "internal_error", None),
+        ("overflow", "context_length_exceeded", None),
+        ("adapted_overflow", "context_length_exceeded", 400),
+        ("openai_timeout", "timeout", None),
+        ("anthropic_timeout", "timeout", None),
     ],
 )
 def test_direct_sse_sanitizes_mid_stream_graph_error(
     monkeypatch: pytest.MonkeyPatch,
     invocation_error_exporter: InMemorySpanExporter,
-    exception_type: type[Exception],
+    scenario: str,
     code: str,
+    status: int | None,
 ) -> None:
+    import anthropic
+    import httpx
+    import openai
+
+    class _AdapterOverflowError(ContextOverflowError, openai.BadRequestError):
+        pass
+
     server = InvocationsHostServer(make_echo_graph())
+    message = "SECRET-DIRECT-GRAPH-BOOM"
+    # The SDK versions can annotate these transport objects with different HTTPX types.
+    request: Any = httpx.Request("POST", "https://example.invalid/responses")
+    bad_response: Any = httpx.Response(400, request=request)
+    errors = {
+        "internal": RuntimeError(message),
+        "overflow": ContextOverflowError(message),
+        "adapted_overflow": _AdapterOverflowError(
+            message,
+            response=bad_response,
+            body={"code": "other"},
+        ),
+        "openai_timeout": openai.APITimeoutError(request=request),
+        "anthropic_timeout": anthropic.APITimeoutError(request=request),
+    }
 
     async def _failing_stream(*_: Any, **__: Any) -> AsyncIterator[Any]:
         yield (AIMessageChunk(content="hi "), {})
-        raise exception_type("SECRET-DIRECT-GRAPH-BOOM")
+        raise errors[scenario]
 
     monkeypatch.setattr(server.graph, "astream", _failing_stream)
 
@@ -2105,11 +2131,14 @@ def test_direct_sse_sanitizes_mid_stream_graph_error(
     (span,) = invocation_error_exporter.get_finished_spans()
     assert span.name == "invocation.failure"
     assert span.status.status_code is StatusCode.ERROR
-    assert span.attributes == {
+    expected: dict[str, str | int] = {
         "error.code": code,
         "invocation.failure_stage": "direct_execution",
         "invocation.id": resp.headers["x-agent-invocation-id"],
     }
+    if status is not None:
+        expected["error.upstream_http_status_code"] = status
+    assert span.attributes == expected
     assert not span.events
 
 

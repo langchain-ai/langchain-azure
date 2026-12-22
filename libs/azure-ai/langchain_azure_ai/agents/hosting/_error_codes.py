@@ -35,34 +35,42 @@ def loaded_exception_type(
     return None
 
 
-def invocation_error_attributes(exc: Exception) -> dict[str, str | int]:
-    """Return a bounded error code and any HTTP status recorded by a dependency."""
-    if isinstance(exc, ContextOverflowError):
-        return {"error.code": "context_length_exceeded"}
-    if isinstance(exc, ValidationError):
-        return {"error.code": "validation_error"}
-    if isinstance(exc, (TimeoutError, TimeoutException)):
-        return {"error.code": "timeout"}
+def _is_model_sdk_error(exc: Exception, attr_name: str) -> bool:
+    for module_name in ("openai", "anthropic"):
+        exc_type = loaded_exception_type(module_name, attr_name)
+        if exc_type is not None and isinstance(exc, exc_type):
+            return True
+    return False
 
+
+def _upstream_http_status(exc: Exception) -> int | None:
     status: int | None
     if isinstance(exc, HTTPStatusError):
         status = exc.response.status_code
-    elif isinstance(exc, HttpResponseError) or any(
-        cls is not None and isinstance(exc, cls)
-        for cls in (
-            loaded_exception_type("openai", "APIStatusError"),
-            loaded_exception_type("anthropic", "APIStatusError"),
-        )
+    elif isinstance(exc, HttpResponseError) or _is_model_sdk_error(
+        exc, "APIStatusError"
     ):
         status = getattr(exc, "status_code", None)
     else:
-        status = None
+        return None
+    return status if isinstance(status, int) and 400 <= status <= 599 else None
 
-    if not isinstance(status, int) or not 400 <= status <= 599:
-        return {"error.code": "internal_error"}
 
-    provider_code = getattr(exc, "code", None)
-    if (
+def invocation_error_attributes(exc: Exception) -> dict[str, str | int]:
+    """Return a bounded error code and any HTTP status recorded by a dependency."""
+    status = _upstream_http_status(exc)
+    provider_code = getattr(exc, "code", None) if status == 400 else None
+    if isinstance(exc, ContextOverflowError):
+        code = "context_length_exceeded"
+    elif isinstance(exc, ValidationError):
+        code = "validation_error"
+    elif isinstance(exc, (TimeoutError, TimeoutException)) or _is_model_sdk_error(
+        exc, "APITimeoutError"
+    ):
+        code = "timeout"
+    elif status is None:
+        code = "internal_error"
+    elif (
         status == 400
         and isinstance(provider_code, str)
         and provider_code in _INPUT_ERROR_CODES
@@ -72,4 +80,8 @@ def invocation_error_attributes(exc: Exception) -> dict[str, str | int]:
         code = "upstream_server_error"
     else:
         code = _UPSTREAM_ERROR_CODES.get(status, "upstream_client_error")
-    return {"error.code": code, "error.upstream_http_status_code": status}
+
+    attributes: dict[str, str | int] = {"error.code": code}
+    if status is not None:
+        attributes["error.upstream_http_status_code"] = status
+    return attributes
