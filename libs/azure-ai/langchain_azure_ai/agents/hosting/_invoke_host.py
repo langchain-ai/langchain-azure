@@ -1579,6 +1579,9 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     message, config
                 )
             except _HITLRequestError as exc:
+                _record_invocation_failure(
+                    exc.code, stage="task_worker", invocation_id=invocation_id
+                )
                 return await self._complete_failed_task_invocation(
                     event_stream,
                     invocation_id=invocation_id,

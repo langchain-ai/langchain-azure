@@ -694,7 +694,10 @@ def test_task_backed_mcp_rejection_does_not_resume_interrupt() -> None:
     assert "rejected" in rejected.json()["error"]
 
 
-def test_task_backed_invalid_hitl_input_returns_400() -> None:
+@pytest.mark.parametrize("stream", [False, True])
+def test_task_backed_invalid_hitl_input_records_failure(
+    invocation_error_exporter: InMemorySpanExporter, stream: bool
+) -> None:
     server = InvocationsHostServer(
         make_echo_graph(),
         options=ResponsesServerOptions(steerable_conversations=True),
@@ -710,12 +713,31 @@ def test_task_backed_invalid_hitl_input_returns_400() -> None:
                         "call_id": "not-pending",
                         "output": "Alice",
                     }
-                ]
+                ],
+                "stream": stream,
             },
         )
 
-    assert response.status_code == 400, response.text
-    assert "pending" in response.json()["error"]
+    message = "Structured HITL items require a pending LangGraph interrupt."
+    if stream:
+        assert response.status_code == 200, response.text
+        assert response.text == (
+            'event: error\ndata: {"code": "invalid_hitl_input", '
+            f'"message": "{message}"}}\n\n'
+        )
+    else:
+        assert response.status_code == 400, response.text
+        assert response.json() == {"error": message}
+
+    (span,) = invocation_error_exporter.get_finished_spans()
+    assert span.name == "invocation.failure"
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes == {
+        "error.code": "invalid_hitl_input",
+        "invocation.failure_stage": "task_worker",
+        "invocation.id": response.headers["x-agent-invocation-id"],
+    }
+    assert not span.events
 
 
 @REAL_INTERRUPT_ASYNC_XFAIL
