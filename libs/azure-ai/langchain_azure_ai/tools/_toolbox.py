@@ -141,6 +141,22 @@ def _normalize_scheme(scheme: str) -> str:
     return normalized[:-1] if normalized.endswith("s") else normalized
 
 
+# RFC 3986: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+_URI_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*")
+
+
+def _span_resource_scheme(scheme: Optional[str]) -> Optional[str]:
+    """Return the normalized scheme to record on a loading span, if it is one.
+
+    Only values with valid URI scheme syntax are recorded. Anything else, such
+    as a full resource URI passed by mistake, is left off the span so its path
+    or query string is never exported. Resource filtering is not affected.
+    """
+    if scheme is None or _URI_SCHEME_RE.fullmatch(scheme) is None:
+        return None
+    return _normalize_scheme(scheme)
+
+
 def _resource_name_from_uri(uri: str) -> str:
     """Extract the resource name from an MCP resource URI.
 
@@ -176,7 +192,10 @@ def _run_async(coro: Any) -> Any:
         return asyncio.run(coro)
 
     # Copy the caller's context so spans and other context variables (such as
-    # the current OpenTelemetry span) are visible inside the worker thread.
+    # the current OpenTelemetry span and the AgentServer request context that
+    # carries the Foundry call ID) are visible inside the worker thread. The
+    # sync wrappers then behave like their async forms, for example by
+    # forwarding ``x-agent-foundry-call-id`` on outbound toolbox requests.
     ctx = contextvars.copy_context()
     with ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(ctx.run, asyncio.run, coro).result()
@@ -219,6 +238,8 @@ async def _fetch_require_approval_tools(
     endpoint: str,
     auth: Any,
     extra_headers: dict[str, str],
+    *,
+    load_span: Optional[_ToolboxLoadSpan] = None,
 ) -> dict[str, str]:
     """Fetch tool approval configuration from the toolbox MCP endpoint.
 
@@ -238,11 +259,25 @@ async def _fetch_require_approval_tools(
         resp = await hc.post(endpoint, json=payload)
         resp.raise_for_status()
 
+    body = resp.json()
+    if (
+        load_span is not None
+        and isinstance(body, dict)
+        and body.get("error") is not None
+    ):
+        # A JSON-RPC error still yields an empty mapping for the caller, but the
+        # load did not succeed, so the span must not report success.
+        load_span.mark_error(_JSONRPC_ERROR_TYPE)
+
     return {
         t["name"]: t["_meta"]["tool_configuration"]["require_approval"]
-        for t in resp.json().get("result", {}).get("tools", [])
+        for t in body.get("result", {}).get("tools", [])
         if t.get("_meta", {}).get("tool_configuration", {}).get("require_approval")
     }
+
+
+_JSONRPC_ERROR_TYPE = "JSONRPCError"
+"""``error.type`` recorded when a toolbox returns a JSON-RPC error response."""
 
 
 # ── Loading spans ──────────────────────────────────────────────────────────────
@@ -254,6 +289,11 @@ class _ToolboxLoadSpan:
     def __init__(self, span: Any) -> None:
         self._span = span
         self.consent_required = False
+        self.error_type: Optional[str] = None
+
+    def mark_error(self, error_type: str) -> None:
+        """Mark the load as failed without raising, keeping the return value."""
+        self.error_type = error_type
 
     def set_item_count(self, count: int) -> None:
         """Record how many items the operation returned."""
@@ -319,7 +359,11 @@ def _trace_toolbox_load(
             span.set_status(Status(StatusCode.ERROR, error_type))
             raise
 
-        if load_span.consent_required:
+        if load_span.error_type is not None:
+            span.set_attribute("azure.ai.toolbox.outcome", "error")
+            span.set_attribute("error.type", load_span.error_type)
+            span.set_status(Status(StatusCode.ERROR, load_span.error_type))
+        elif load_span.consent_required:
             span.set_attribute("azure.ai.toolbox.outcome", "consent_required")
             span.set_attribute("azure.ai.toolbox.consent_required", True)
         else:
@@ -810,9 +854,11 @@ class AzureAIProjectToolbox(BaseModel):
                 self.toolbox_endpoint,
                 auth,
                 extra_headers,
+                load_span=load_span,
             )
             names = [name for name, val in approval_map.items() if val == "always"]
-            load_span.set_item_count(len(names))
+            if load_span.error_type is None:
+                load_span.set_item_count(len(names))
             return names
 
     async def aget_tools(self) -> List[BaseTool]:
@@ -857,9 +903,7 @@ class AzureAIProjectToolbox(BaseModel):
         Raises:
             ValueError: If ``project_endpoint`` or ``toolbox_name`` is not set.
         """
-        scheme_filter = (
-            _normalize_scheme(scheme) if scheme is not None and uris is None else None
-        )
+        scheme_filter = _span_resource_scheme(scheme) if uris is None else None
         with self._trace_load(
             "get_resources", resource_scheme=scheme_filter
         ) as load_span:
