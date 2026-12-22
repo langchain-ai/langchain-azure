@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
+import threading
+import time
+from contextvars import ContextVar
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
@@ -425,6 +429,171 @@ class TestAzureAIProjectToolboxAuthHeaders:
 
         assert request.headers["x-agent-foundry-call-id"] == "call-789"
         assert "x-agent-user-id" not in request.headers
+
+    async def test_async_token_acquisition_does_not_block_event_loop(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Token acquisition in async_auth_flow runs off the event loop thread."""
+        import httpx
+        from azure.core.credentials import AccessToken
+
+        call_id_var: ContextVar[str] = ContextVar("call_id", default="")
+
+        class ContextVarRequestContext:
+            def platform_headers(self) -> dict[str, str]:
+                val = call_id_var.get()
+                return {"x-agent-foundry-call-id": val} if val else {}
+
+        fake_core = ModuleType("azure.ai.agentserver.core")
+        fake_core.get_request_context = (  # type: ignore[attr-defined]
+            lambda: ContextVarRequestContext()
+        )
+        fake_agentserver = ModuleType("azure.ai.agentserver")
+        fake_agentserver.core = fake_core  # type: ignore[attr-defined]
+        fake_azure_ai = ModuleType("azure.ai")
+        fake_azure_ai.agentserver = fake_agentserver  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "azure.ai", fake_azure_ai)
+        monkeypatch.setitem(sys.modules, "azure.ai.agentserver", fake_agentserver)
+        monkeypatch.setitem(sys.modules, "azure.ai.agentserver.core", fake_core)
+
+        token_started = threading.Event()
+        release_token = threading.Event()
+        token_finished = threading.Event()
+        token_thread_id: int | None = None
+
+        class BlockingCredential:
+            def get_token(self, *scopes: str, **kwargs: Any) -> AccessToken:
+                nonlocal token_thread_id
+                token_thread_id = threading.get_ident()
+                token_started.set()
+                release_token.wait(timeout=0.25)
+                token_finished.set()
+                return AccessToken("synthetic-token", int(time.time()) + 3600)
+
+        toolbox = AzureAIProjectToolbox(
+            project_endpoint="https://resource.services.ai.azure.com/api/projects/p",
+            toolbox_name="tb",
+            credential=BlockingCredential(),  # type: ignore[arg-type]
+        )
+        auth, extra_headers = toolbox._build_auth_and_headers()
+
+        captured_headers: dict[str, str] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured_headers.update(dict(request.headers))
+            return httpx.Response(200, json={"ok": True})
+
+        heartbeat_ran_while_pending = False
+
+        async def heartbeat() -> None:
+            nonlocal heartbeat_ran_while_pending
+            while not token_started.is_set():
+                await asyncio.sleep(0.005)
+            heartbeat_ran_while_pending = not token_finished.is_set()
+            release_token.set()
+
+        loop_thread_id = threading.get_ident()
+        ctx_token = call_id_var.set("call-async-1")
+        try:
+            async with httpx.AsyncClient(
+                auth=auth,
+                headers=extra_headers,
+                transport=httpx.MockTransport(handler),
+            ) as client:
+                heartbeat_task = asyncio.create_task(heartbeat())
+                response = await client.get(toolbox.toolbox_endpoint)
+                await heartbeat_task
+        finally:
+            call_id_var.reset(ctx_token)
+
+        assert response.status_code == 200
+        assert heartbeat_ran_while_pending is True
+        assert token_thread_id is not None
+        assert token_thread_id != loop_thread_id
+        assert captured_headers["authorization"] == "Bearer synthetic-token"
+        assert captured_headers["x-agent-foundry-call-id"] == "call-async-1"
+        assert captured_headers[_FEATURES_HEADER.lower()] == _DEFAULT_FEATURES
+
+    async def test_async_static_token_preserves_bearer_and_platform_headers(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Static credentials preserve bearer and platform headers on async calls."""
+        import httpx
+
+        self._install_fake_agentserver_context(
+            monkeypatch,
+            {"x-agent-foundry-call-id": "call-static-1"},
+        )
+
+        toolbox = AzureAIProjectToolbox(
+            project_endpoint="https://resource.services.ai.azure.com/api/projects/p",
+            toolbox_name="tb",
+            credential="static-token-123",
+            extra_headers={"X-Test": "1"},
+        )
+        auth, extra_headers = toolbox._build_auth_and_headers()
+
+        captured_headers: dict[str, str] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured_headers.update(dict(request.headers))
+            return httpx.Response(200, json={"ok": True})
+
+        async with httpx.AsyncClient(
+            auth=auth,
+            headers=extra_headers,
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            response = await client.get(toolbox.toolbox_endpoint)
+
+        assert response.status_code == 200
+        assert captured_headers["authorization"] == "Bearer static-token-123"
+        assert captured_headers["x-agent-foundry-call-id"] == "call-static-1"
+        assert captured_headers["x-test"] == "1"
+        assert captured_headers[_FEATURES_HEADER.lower()] == _DEFAULT_FEATURES
+
+    def test_sync_client_preserves_token_and_platform_headers(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Sync httpx.Client still uses auth_flow and applies platform headers."""
+        import httpx
+        from azure.core.credentials import AccessToken
+
+        self._install_fake_agentserver_context(
+            monkeypatch,
+            {"x-agent-foundry-call-id": "call-sync-1"},
+        )
+
+        class SyncCredential:
+            def get_token(self, *scopes: str, **kwargs: Any) -> AccessToken:
+                return AccessToken("sync-token-123", int(time.time()) + 3600)
+
+        toolbox = AzureAIProjectToolbox(
+            project_endpoint="https://resource.services.ai.azure.com/api/projects/p",
+            toolbox_name="tb",
+            credential=SyncCredential(),  # type: ignore[arg-type]
+        )
+        auth, extra_headers = toolbox._build_auth_and_headers()
+
+        captured_headers: dict[str, str] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured_headers.update(dict(request.headers))
+            return httpx.Response(200, json={"ok": True})
+
+        with httpx.Client(
+            auth=auth,
+            headers=extra_headers,
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            response = client.get(toolbox.toolbox_endpoint)
+
+        assert response.status_code == 200
+        assert captured_headers["authorization"] == "Bearer sync-token-123"
+        assert captured_headers["x-agent-foundry-call-id"] == "call-sync-1"
 
 
 class TestSchemeAndUriHelpers:
