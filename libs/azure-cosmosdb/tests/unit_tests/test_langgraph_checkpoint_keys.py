@@ -448,3 +448,180 @@ class TestCosmosSafeCheckpointKeys:
             "checkpoint_ns": "sub\\ns",
             "checkpoint_id": "cp-1",
         }
+
+    def test_encoded_thread_does_not_collide_with_legacy_b64_literal_thread(
+        self,
+    ) -> None:
+        encoded_key = _make_checkpoint_key("user/123", "", "cp1")
+        encoded_pk = _make_checkpoint_key("user/123", "", "")
+        literal_key = _make_checkpoint_key("b64~dXNlci8xMjM=", "", "cp1")
+        literal_pk = _make_checkpoint_key("b64~dXNlci8xMjM=", "", "")
+
+        assert literal_key == "checkpoint$b64~dXNlci8xMjM=$$cp1"
+        assert literal_pk == "checkpoint$b64~dXNlci8xMjM=$$"
+        assert encoded_key.startswith("checkpoint_v2$")
+        assert encoded_pk.startswith("checkpoint_v2$")
+        assert encoded_key != literal_key
+        assert encoded_pk != literal_pk
+        assert _parse_checkpoint_key(encoded_key)["thread_id"] == "user/123"
+        assert _parse_checkpoint_key(literal_key)["thread_id"] == "b64~dXNlci8xMjM="
+
+    def test_legacy_writes_with_b64_prefix_task_id_parse_verbatim(self) -> None:
+        for task_id in ("b64~not-valid-base64!", "b64~dXNlci8xMjM="):
+            legacy_key = f"writes$t1$$cp1${task_id}$0"
+            assert (
+                _make_checkpoint_writes_key("t1", "", "cp1", task_id, 0) == legacy_key
+            )
+            assert _parse_checkpoint_writes_key(legacy_key) == {
+                "thread_id": "t1",
+                "checkpoint_ns": "",
+                "checkpoint_id": "cp1",
+                "task_id": task_id,
+                "idx": "0",
+            }
+
+    def test_mixed_b64_literal_and_illegal_char_roundtrips_in_v2(self) -> None:
+        from azure.cosmos._base import _validate_resource
+
+        ck = _make_checkpoint_key("b64~literal", "ns/sub", "cp1")
+        assert ck.startswith("checkpoint_v2$")
+        _validate_resource({"id": ck})
+        assert _parse_checkpoint_key(ck) == {
+            "thread_id": "b64~literal",
+            "checkpoint_ns": "ns/sub",
+            "checkpoint_id": "cp1",
+        }
+
+        wk = _make_checkpoint_writes_key("user/123", "", "cp1", "b64~task", 0)
+        assert wk.startswith("writes_v2$")
+        _validate_resource({"id": wk})
+        assert _parse_checkpoint_writes_key(wk) == {
+            "thread_id": "user/123",
+            "checkpoint_ns": "",
+            "checkpoint_id": "cp1",
+            "task_id": "b64~task",
+            "idx": "0",
+        }
+
+    def test_non_final_trailing_spaces_preserve_legacy_keys(self) -> None:
+        from azure.cosmos._base import _validate_resource
+
+        assert _make_checkpoint_key("user ", "", "cp1") == "checkpoint$user $$cp1"
+        assert _make_checkpoint_key("user ", "", "") == "checkpoint$user $$"
+        assert _make_checkpoint_key("user ", "ns ", "cp1") == "checkpoint$user $ns $cp1"
+        assert (
+            _make_checkpoint_writes_key("user ", "ns ", "cp1 ", "task ", 0)
+            == "writes$user $ns $cp1 $task $0"
+        )
+        # Final trailing space must still be encoded to satisfy Cosmos DB validation.
+        cp_trailing = _make_checkpoint_key("user ", "", "cp1 ")
+        assert cp_trailing.startswith("checkpoint_v2$")
+        _validate_resource({"id": cp_trailing})
+        assert _parse_checkpoint_key(cp_trailing)["checkpoint_id"] == "cp1 "
+
+        writes_pk_trailing = _make_checkpoint_writes_key(
+            "user ", "", "cp1", "task ", None
+        )
+        assert writes_pk_trailing.startswith("writes_v2$")
+        _validate_resource({"id": writes_pk_trailing})
+
+    def test_pre_upgrade_trailing_space_checkpoint_readable_sync_and_async(
+        self,
+    ) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+
+        from langchain_core.runnables import RunnableConfig
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+        from langchain_azure_cosmosdb._langgraph_checkpoint_store import (
+            CosmosDBSaverSync,
+            _CosmosSerializer,
+        )
+        from langchain_azure_cosmosdb.aio._langgraph_checkpoint_store import (
+            CosmosDBSaver,
+        )
+
+        serde = JsonPlusSerializer()
+        cosmos_serde = _CosmosSerializer(serde)
+        cp_type, cp_val = cosmos_serde.dumps_typed({"id": "cp1", "v": 1})
+        meta = cosmos_serde.dumps_typed({"step": 1})
+        legacy_doc = {
+            "id": "checkpoint$user $$cp1",
+            "partition_key": "checkpoint$user $$",
+            "type": cp_type,
+            "checkpoint": cp_val,
+            "metadata": meta,
+            "parent_checkpoint_id": "",
+        }
+        config: RunnableConfig = {
+            "configurable": {
+                "thread_id": "user ",
+                "checkpoint_ns": "",
+                "checkpoint_id": "cp1",
+            }
+        }
+
+        # Sync get_tuple & list
+        sync_saver = CosmosDBSaverSync.__new__(CosmosDBSaverSync)
+        sync_saver.serde = serde
+        sync_saver.cosmos_serde = cosmos_serde
+        sync_saver.client = MagicMock()
+        sync_saver.container = MagicMock()
+
+        def _sync_query(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("partition_key") == "checkpoint$user $$":
+                return iter([legacy_doc])
+            return iter([])
+
+        sync_saver.container.query_items.side_effect = _sync_query
+        got = sync_saver.get_tuple(config)
+        assert got is not None
+        assert got.config["configurable"]["thread_id"] == "user "
+        assert got.config["configurable"]["checkpoint_id"] == "cp1"
+
+        listed = list(
+            sync_saver.list(
+                {"configurable": {"thread_id": "user ", "checkpoint_ns": ""}}
+            )
+        )
+        assert len(listed) == 1
+        assert listed[0].config["configurable"]["thread_id"] == "user "
+
+        # Async aget_tuple & alist
+        async def _run_async() -> None:
+            async_saver = CosmosDBSaver.__new__(CosmosDBSaver)
+            async_saver.serde = serde
+            async_saver.cosmos_serde = cosmos_serde
+            async_saver.container = MagicMock()
+
+            async def _fake_query(
+                query: str,
+                parameters: list[dict[str, Any]],
+                partition_key: str,
+            ) -> list[dict[str, Any]]:
+                if partition_key == "checkpoint$user $$":
+                    return [legacy_doc]
+                return []
+
+            async def _fake_async_iter(*args: Any, **kwargs: Any) -> Any:
+                if kwargs.get("partition_key") == "checkpoint$user $$":
+                    yield legacy_doc
+
+            async_saver._query_items = AsyncMock(side_effect=_fake_query)
+            async_saver.container.query_items.side_effect = _fake_async_iter
+            agot = await async_saver.aget_tuple(config)
+            assert agot is not None
+            assert agot.config["configurable"]["thread_id"] == "user "
+            assert agot.config["configurable"]["checkpoint_id"] == "cp1"
+
+            alisted = [
+                item
+                async for item in async_saver.alist(
+                    {"configurable": {"thread_id": "user ", "checkpoint_ns": ""}}
+                )
+            ]
+            assert len(alisted) == 1
+            assert alisted[0].config["configurable"]["thread_id"] == "user "
+
+        asyncio.run(_run_async())

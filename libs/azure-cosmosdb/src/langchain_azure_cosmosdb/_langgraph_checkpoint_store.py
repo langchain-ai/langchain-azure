@@ -32,6 +32,8 @@ USER_AGENT = "langchain-azure-cosmosdb-checkpoint"
 COSMOSDB_KEY_SEPARATOR = "$"
 _COSMOS_ILLEGAL_ID_CHARS = frozenset("/\\?#\t\r\n")
 _B64_ID_PREFIX = "b64~"
+_CHECKPOINT_V2_PREFIX = "checkpoint_v2"
+_WRITES_V2_PREFIX = "writes_v2"
 
 
 def _validate_key_part(value: str, name: str) -> None:
@@ -76,12 +78,17 @@ class _CosmosSerializer:
         return self.serde.loads_typed((type_name, serialized_bytes))
 
 
-def _encode_key_part(value: str) -> str:
-    """Encode a checkpoint key part when needed for Cosmos DB item ID safety."""
+def _has_illegal_id_char(value: str) -> bool:
+    """Return True if *value* contains a character disallowed in Cosmos DB item IDs."""
+    return any(ch in _COSMOS_ILLEGAL_ID_CHARS for ch in value)
+
+
+def _encode_key_part(value: str, *, is_final: bool = False) -> str:
+    """Encode a v2 checkpoint key part when needed for Cosmos DB item ID safety."""
     if (
         value.startswith(_B64_ID_PREFIX)
-        or any(ch in _COSMOS_ILLEGAL_ID_CHARS for ch in value)
-        or value.endswith(" ")
+        or _has_illegal_id_char(value)
+        or (is_final and value.endswith(" "))
     ):
         encoded = base64.urlsafe_b64encode(value.encode("utf-8")).decode("ascii")
         return f"{_B64_ID_PREFIX}{encoded}"
@@ -89,7 +96,7 @@ def _encode_key_part(value: str) -> str:
 
 
 def _decode_key_part(value: str) -> str:
-    """Decode a checkpoint key part previously encoded by ``_encode_key_part``."""
+    """Decode a v2 checkpoint key part previously encoded by ``_encode_key_part``."""
     if value.startswith(_B64_ID_PREFIX):
         encoded = value[len(_B64_ID_PREFIX) :]
         return base64.urlsafe_b64decode(encoded.encode("ascii")).decode("utf-8")
@@ -97,14 +104,30 @@ def _decode_key_part(value: str) -> str:
 
 
 def _make_checkpoint_key(thread_id: str, checkpoint_ns: str, checkpoint_id: str) -> str:
-    """Create a checkpoint key for CosmosDB."""
+    """Create a checkpoint key for CosmosDB.
+
+    Keys whose components are already valid in Cosmos DB keep the legacy
+    ``checkpoint$...`` format verbatim so pre-upgrade documents remain
+    addressable without collisions. When any component contains a Cosmos
+    DB-illegal character or the final component ends with a space, the
+    unambiguous ``checkpoint_v2$...`` format is used with per-part encoding.
+    """
+    if (
+        _has_illegal_id_char(thread_id)
+        or _has_illegal_id_char(checkpoint_ns)
+        or _has_illegal_id_char(checkpoint_id)
+        or checkpoint_id.endswith(" ")
+    ):
+        return COSMOSDB_KEY_SEPARATOR.join(
+            [
+                _CHECKPOINT_V2_PREFIX,
+                _encode_key_part(thread_id),
+                _encode_key_part(checkpoint_ns),
+                _encode_key_part(checkpoint_id, is_final=True),
+            ]
+        )
     return COSMOSDB_KEY_SEPARATOR.join(
-        [
-            "checkpoint",
-            _encode_key_part(thread_id),
-            _encode_key_part(checkpoint_ns),
-            _encode_key_part(checkpoint_id),
-        ]
+        ["checkpoint", thread_id, checkpoint_ns, checkpoint_id]
     )
 
 
@@ -116,13 +139,23 @@ def _make_checkpoint_writes_key(
     idx: int | None,
 ) -> str:
     """Create a writes key for CosmosDB."""
-    parts = [
-        "writes",
-        _encode_key_part(thread_id),
-        _encode_key_part(checkpoint_ns),
-        _encode_key_part(checkpoint_id),
-        _encode_key_part(task_id),
-    ]
+    needs_v2 = (
+        _has_illegal_id_char(thread_id)
+        or _has_illegal_id_char(checkpoint_ns)
+        or _has_illegal_id_char(checkpoint_id)
+        or _has_illegal_id_char(task_id)
+        or (idx is None and task_id.endswith(" "))
+    )
+    if needs_v2:
+        parts = [
+            _WRITES_V2_PREFIX,
+            _encode_key_part(thread_id),
+            _encode_key_part(checkpoint_ns),
+            _encode_key_part(checkpoint_id),
+            _encode_key_part(task_id, is_final=idx is None),
+        ]
+    else:
+        parts = ["writes", thread_id, checkpoint_ns, checkpoint_id, task_id]
     if idx is not None:
         parts.append(str(idx))
     return COSMOSDB_KEY_SEPARATOR.join(parts)
@@ -134,13 +167,19 @@ def _parse_checkpoint_key(cosmosdb_key: str) -> dict[str, str]:
     if len(parts) != 4:
         raise ValueError(f"Invalid checkpoint key format: {cosmosdb_key}")
     namespace, thread_id, checkpoint_ns, checkpoint_id = parts
-    if namespace != "checkpoint":
-        raise ValueError("Expected checkpoint key to start with 'checkpoint'")
-    return {
-        "thread_id": _decode_key_part(thread_id),
-        "checkpoint_ns": _decode_key_part(checkpoint_ns),
-        "checkpoint_id": _decode_key_part(checkpoint_id),
-    }
+    if namespace == "checkpoint":
+        return {
+            "thread_id": thread_id,
+            "checkpoint_ns": checkpoint_ns,
+            "checkpoint_id": checkpoint_id,
+        }
+    if namespace == _CHECKPOINT_V2_PREFIX:
+        return {
+            "thread_id": _decode_key_part(thread_id),
+            "checkpoint_ns": _decode_key_part(checkpoint_ns),
+            "checkpoint_id": _decode_key_part(checkpoint_id),
+        }
+    raise ValueError("Expected checkpoint key to start with 'checkpoint'")
 
 
 def _parse_checkpoint_writes_key(cosmosdb_key: str) -> dict[str, str]:
@@ -149,15 +188,23 @@ def _parse_checkpoint_writes_key(cosmosdb_key: str) -> dict[str, str]:
     if len(parts) != 6:
         raise ValueError(f"Invalid writes key format: {cosmosdb_key}")
     namespace, thread_id, checkpoint_ns, checkpoint_id, task_id, idx = parts
-    if namespace != "writes":
-        raise ValueError("Expected writes key to start with 'writes'")
-    return {
-        "thread_id": _decode_key_part(thread_id),
-        "checkpoint_ns": _decode_key_part(checkpoint_ns),
-        "checkpoint_id": _decode_key_part(checkpoint_id),
-        "task_id": _decode_key_part(task_id),
-        "idx": idx,
-    }
+    if namespace == "writes":
+        return {
+            "thread_id": thread_id,
+            "checkpoint_ns": checkpoint_ns,
+            "checkpoint_id": checkpoint_id,
+            "task_id": task_id,
+            "idx": idx,
+        }
+    if namespace == _WRITES_V2_PREFIX:
+        return {
+            "thread_id": _decode_key_part(thread_id),
+            "checkpoint_ns": _decode_key_part(checkpoint_ns),
+            "checkpoint_id": _decode_key_part(checkpoint_id),
+            "task_id": _decode_key_part(task_id),
+            "idx": idx,
+        }
+    raise ValueError("Expected writes key to start with 'writes'")
 
 
 def _load_writes(
