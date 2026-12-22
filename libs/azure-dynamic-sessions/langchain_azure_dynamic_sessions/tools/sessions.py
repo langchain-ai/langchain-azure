@@ -66,7 +66,7 @@ def _sanitize_input(query: str) -> str:
         str: The sanitized query
     """
     # Removes `, whitespace & python from start
-    query = re.sub(r"^(\s|`)*(?i:python)?\s*", "", query)
+    query = re.sub(r"^(\s|`)*(?i:python\b)?\s*", "", query)
     # Removes whitespace & ` from end
     query = re.sub(r"(\s|`)*$", "", query)
     return query
@@ -84,7 +84,7 @@ def _sanitize_bash_input(query: str) -> str:
         str: The sanitized query
     """
     # Removes `, whitespace & bash/sh from start
-    query = re.sub(r"^(\s|`)*(?i:bash|sh)?\s*", "", query)
+    query = re.sub(r"^(\s|`)*(?i:(?:bash|sh)\b)?\s*", "", query)
     # Removes whitespace & ` from end
     query = re.sub(r"(\s|`)*$", "", query)
     return query
