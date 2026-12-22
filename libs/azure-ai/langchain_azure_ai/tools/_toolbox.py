@@ -729,6 +729,12 @@ class AzureAIProjectToolbox(BaseModel):
                     _apply_platform_headers(request)
                     yield request
 
+                async def async_auth_flow(self, request: Any) -> Any:  # type: ignore[override]
+                    token = await asyncio.to_thread(self._get_token)
+                    request.headers["Authorization"] = f"Bearer {token}"
+                    _apply_platform_headers(request)
+                    yield request
+
             auth = _TokenBearerAuth(token_provider)
 
         return auth, extra_headers

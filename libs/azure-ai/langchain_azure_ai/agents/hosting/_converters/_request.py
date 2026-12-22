@@ -8,15 +8,8 @@ from __future__ import annotations
 import json
 import logging
 from copy import deepcopy
-from typing import Any, Iterable, Sequence, TypeGuard
+from typing import TYPE_CHECKING, Any, Iterable, Sequence, TypeGuard
 
-from azure.ai.agentserver.responses.models import (
-    FunctionCallOutputItemParam,
-    ItemFunctionToolCall,
-    ItemMessage,
-    MessageContentInputTextContent,
-    MessageContentOutputTextContent,
-)
 from langchain_core.messages import (
     AIMessage,
     AnyMessage,
@@ -27,6 +20,15 @@ from langchain_core.messages import (
 from langchain_core.messages.tool import ToolCall
 
 from ._hitl import hitl_call_ids
+
+if TYPE_CHECKING:
+    from azure.ai.agentserver.responses.models import (
+        FunctionCallOutputItemParam,
+        ItemFunctionToolCall,
+        ItemMessage,
+        MessageContentInputTextContent,
+        MessageContentOutputTextContent,
+    )
 
 logger = logging.getLogger(__name__)
 

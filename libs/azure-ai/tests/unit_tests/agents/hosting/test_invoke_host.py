@@ -8,9 +8,10 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import os
 import threading
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,7 +29,7 @@ from azure.ai.agentserver.core import (
     set_request_context,
 )
 from azure.ai.agentserver.core.streaming import EventStream, streams
-from azure.ai.agentserver.core.tasks import TaskContext
+from azure.ai.agentserver.core.tasks import TaskCancelled, TaskContext, TaskRun
 from azure.ai.agentserver.invocations import InvocationAgentServerHost
 from azure.ai.agentserver.responses import (
     InMemoryResponseProvider,
@@ -1852,3 +1853,473 @@ def test_previous_invocation_id_mismatch_returns_conflict() -> None:
 
     assert second.status_code == 409, second.text
     assert "previous_invocation_id" in second.json()["error"]
+
+
+def test_task_backed_sse_sanitizes_mid_stream_worker_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    secret = "SECRET-TASK-WORKER-BOOM"
+    server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+
+    async def _failing_stream(*_: Any, **__: Any) -> AsyncIterator[tuple[str, Any]]:
+        yield ("messages", (AIMessageChunk(content="hi "), {}))
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(server.graph, "astream", _failing_stream)
+
+    with _client(server) as client:
+        resp = client.post(
+            "/invocations?agent_session_id=task-sse-err",
+            json={"message": "hello", "stream": True},
+        )
+        invocation_id = resp.headers["x-agent-invocation-id"]
+        polled = client.get(f"/invocations/{invocation_id}")
+
+    assert resp.status_code == 200, resp.text
+    assert secret not in resp.text
+    assert resp.text == (
+        'data: {"token": "hi "}\n\n'
+        'event: error\ndata: {"code": "internal_error", '
+        '"message": "Internal server error."}\n\n'
+    )
+    assert polled.status_code == 200, polled.text
+    assert secret not in polled.text
+    assert polled.json()["status"] == "failed"
+    assert polled.json()["error"] == {
+        "code": "internal_error",
+        "message": "Internal server error.",
+    }
+
+
+_TOKEN_FRAME = b'data: {"token": "hi "}\n\n'
+_INTERNAL_ERROR_FRAME = (
+    b'event: error\ndata: {"code": "internal_error", '
+    b'"message": "Internal server error."}\n\n'
+)
+_CANCELLED_ERROR_FRAME = (
+    b'event: error\ndata: {"code": "cancelled", '
+    b'"message": "Invocation was cancelled."}\n\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_frames"),
+    [
+        ("subscribe_error", [_INTERNAL_ERROR_FRAME]),
+        ("read_error", [_TOKEN_FRAME, _INTERNAL_ERROR_FRAME]),
+        ("premature_eof", [_TOKEN_FRAME, _INTERNAL_ERROR_FRAME]),
+        (
+            "encoding_error",
+            [
+                _TOKEN_FRAME,
+                b'event: output_item\ndata: {"type": "message", "text": "ok"}\n\n',
+                _INTERNAL_ERROR_FRAME,
+            ],
+        ),
+        (
+            "close_after_domain_error",
+            [
+                _TOKEN_FRAME,
+                b'event: error\ndata: {"code": "interrupt_rejected", '
+                b'"message": "Rejected."}\n\n',
+            ],
+        ),
+    ],
+)
+async def test_stream_task_events_guards_reader_failures_and_cleanup(
+    mode: str,
+    expected_frames: list[bytes],
+) -> None:
+    secret = "SECRET-READER-ERR"
+    subscriber_closed = False
+    stream_closed = False
+
+    async def _sub() -> AsyncIterator[dict[str, Any]]:
+        nonlocal subscriber_closed
+        try:
+            yield {"status": "in_progress", "token": "hi "}
+            if mode == "read_error":
+                raise RuntimeError(secret)
+            if mode == "encoding_error":
+                yield {
+                    "status": "completed",
+                    "output": [{"type": "message", "text": "ok"}, {"bad": object()}],
+                }
+            elif mode == "close_after_domain_error":
+                yield {
+                    "status": "failed",
+                    "error": {"code": "interrupt_rejected", "message": "Rejected."},
+                }
+        finally:
+            subscriber_closed = True
+            if mode == "close_after_domain_error":
+                raise RuntimeError(secret)
+
+    def _subscribe() -> AsyncIterator[dict[str, Any]]:
+        if mode == "subscribe_error":
+            raise RuntimeError(secret)
+        return _sub()
+
+    async def _close_stream() -> None:
+        nonlocal stream_closed
+        stream_closed = True
+
+    server = InvocationsHostServer(make_echo_graph())
+    fake_stream = SimpleNamespace(subscribe=_subscribe, close=_close_stream)
+    frames = [
+        frame
+        async for frame in server._stream_task_events(fake_stream)  # type: ignore[arg-type]
+    ]
+
+    assert frames == expected_frames
+    assert secret.encode() not in b"".join(frames)
+    assert stream_closed is False
+    if mode != "subscribe_error":
+        assert subscriber_closed is True
+
+
+async def test_stream_task_events_early_close_closes_only_subscriber() -> None:
+    subscriber_closed = False
+    stream_closed = False
+
+    async def _sub() -> AsyncIterator[dict[str, Any]]:
+        nonlocal subscriber_closed
+        try:
+            yield {"status": "in_progress", "token": "hi "}
+            yield {"status": "completed", "output": []}
+        finally:
+            subscriber_closed = True
+
+    async def _close_stream() -> None:
+        nonlocal stream_closed
+        stream_closed = True
+
+    server = InvocationsHostServer(make_echo_graph())
+    fake_stream = SimpleNamespace(subscribe=_sub, close=_close_stream)
+    sse = server._stream_task_events(fake_stream)  # type: ignore[arg-type]
+
+    assert await anext(sse) == _TOKEN_FRAME
+    await getattr(sse, "aclose")()
+    assert subscriber_closed is True
+    assert stream_closed is False
+
+
+def test_direct_sse_sanitizes_mid_stream_graph_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = InvocationsHostServer(make_echo_graph())
+
+    async def _failing_stream(*_: Any, **__: Any) -> AsyncIterator[Any]:
+        yield (AIMessageChunk(content="hi "), {})
+        raise RuntimeError("SECRET-DIRECT-GRAPH-BOOM")
+
+    monkeypatch.setattr(server.graph, "astream", _failing_stream)
+
+    with _client(server) as client:
+        resp = client.post(
+            "/invocations",
+            json={"message": "hello", "stream": True},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.text == (
+        'data: {"token": "hi "}\n\n'
+        'event: error\ndata: {"error": "Internal server error."}\n\n'
+    )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "spec_version", "keepalive_interval"),
+    [
+        ("graph_cancel", "2.3", 0),
+        ("graph_cancel", "2.3", 15),
+        ("graph_cancel", "2.4", 0),
+        ("graph_cancel", "2.4", 15),
+        ("http_disconnect", "2.3", 0),
+        ("http_disconnect", "2.3", 15),
+    ],
+)
+async def test_direct_sse_cancellation(
+    scenario: str,
+    spec_version: str,
+    keepalive_interval: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SSE_KEEPALIVE_INTERVAL", str(keepalive_interval))
+    secret = "SECRET-DIRECT-GRAPH-CANCEL"
+    server = InvocationsHostServer(make_echo_graph())
+    token_received = asyncio.Event()
+    awaiting_next = asyncio.Event()
+    graph_cancelled = asyncio.Event()
+    graph_closed = asyncio.Event()
+
+    async def _stream(*_: Any, **__: Any) -> AsyncIterator[Any]:
+        try:
+            yield (AIMessageChunk(content="hi "), {})
+            await token_received.wait()
+            if scenario == "graph_cancel":
+                raise asyncio.CancelledError(secret)
+            awaiting_next.set()
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            graph_cancelled.set()
+            raise
+        finally:
+            graph_closed.set()
+
+    monkeypatch.setattr(server.graph, "astream", _stream)
+
+    request_body = json.dumps({"message": "hello", "stream": True}).encode("utf-8")
+    sent_request = False
+    status_code: int | None = None
+    chunks: list[bytes] = []
+    completed_response = False
+
+    async def _receive() -> dict[str, Any]:
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": request_body, "more_body": False}
+        if scenario == "http_disconnect":
+            await awaiting_next.wait()
+            return {"type": "http.disconnect"}
+        await asyncio.Future()
+        return {"type": "http.disconnect"}
+
+    async def _send(message: MutableMapping[str, Any]) -> None:
+        nonlocal status_code, completed_response
+        if message["type"] == "http.response.start":
+            status_code = message["status"]
+            return
+        if message["type"] == "http.response.body":
+            chunk = message.get("body", b"")
+            if chunk:
+                chunks.append(chunk)
+            if chunk == _TOKEN_FRAME:
+                token_received.set()
+            if not message.get("more_body", False):
+                completed_response = True
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": spec_version},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/invocations",
+        "raw_path": b"/invocations",
+        "query_string": b"",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(request_body)).encode("ascii")),
+        ],
+        "client": ("127.0.0.1", 0),
+        "server": ("testserver", 80),
+    }
+
+    async with server.app.router.lifespan_context(server.app):
+        async with asyncio.timeout(5.0):
+            await server.app(scope, _receive, _send)
+            await graph_closed.wait()
+
+    assert status_code == 200
+    assert graph_closed.is_set()
+    body = b"".join(chunks)
+    if scenario == "graph_cancel":
+        assert completed_response is True
+        assert body == (
+            _TOKEN_FRAME
+            + b'event: error\ndata: {"error": "Invocation was cancelled."}\n\n'
+        )
+        assert secret.encode() not in body
+    else:
+        assert graph_cancelled.is_set()
+        assert body == _TOKEN_FRAME
+        assert completed_response is False
+
+
+def test_direct_sse_guards_post_graph_hitl_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = InvocationsHostServer(make_checkpointed_echo_graph())
+
+    class _UnstringableValue:
+        def __str__(self) -> str:
+            raise RuntimeError("SECRET-DIRECT-HITL-TAIL-BOOM")
+
+    async def _stream_with_interrupt(
+        *_: Any, **__: Any
+    ) -> AsyncIterator[tuple[str, Any]]:
+        yield ("messages", (AIMessageChunk(content="hi "), {}))
+        yield (
+            "updates",
+            {"__interrupt__": (Interrupt(value=_UnstringableValue(), id="int-1"),)},
+        )
+
+    monkeypatch.setattr(server.graph, "astream", _stream_with_interrupt)
+
+    with _client(server) as client:
+        resp = client.post(
+            "/invocations?agent_session_id=direct-hitl-tail-err",
+            json={"message": "hello", "stream": True},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.text == (
+        'data: {"token": "hi "}\n\n'
+        'event: error\ndata: {"error": "Internal server error."}\n\n'
+    )
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["file_replay_enospc", "early_worker_setup_error", "worker_cancelled_error"],
+)
+async def test_task_backed_sse_terminates_without_terminal_replay_event(
+    scenario: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    secret = "SECRET-UNPUBLISHED-TERMINAL-BOOM"
+    server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+
+    token_received = asyncio.Event()
+    real_fsync = os.fsync
+    target_stat: os.stat_result | None = None
+    fsync_enospc_count = 0
+    active_run: TaskRun[dict[str, Any]] | None = None
+
+    if scenario == "file_replay_enospc":
+
+        async def _gated_stream(*_: Any, **__: Any) -> AsyncIterator[tuple[str, Any]]:
+            yield ("messages", (AIMessageChunk(content="hi "), {}))
+            await token_received.wait()
+            yield ("values", {"messages": [AIMessage(content="hi ")]})
+
+        def _scoped_fsync(fd: int) -> None:
+            nonlocal fsync_enospc_count
+            if target_stat is not None and os.path.samestat(os.fstat(fd), target_stat):
+                fsync_enospc_count += 1
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real_fsync(fd)
+
+        monkeypatch.setattr(server.graph, "astream", _gated_stream)
+        monkeypatch.setattr(os, "fsync", _scoped_fsync)
+    elif scenario == "worker_cancelled_error":
+
+        async def _cancelled_stream(
+            *_: Any, **__: Any
+        ) -> AsyncIterator[tuple[str, Any]]:
+            yield ("messages", (AIMessageChunk(content="hi "), {}))
+            await token_received.wait()
+            raise asyncio.CancelledError(secret)
+
+        monkeypatch.setattr(server.graph, "astream", _cancelled_stream)
+    else:
+
+        def _boom(*_: Any, **__: Any) -> Any:
+            raise RuntimeError(secret)
+
+        monkeypatch.setattr(server, "build_task_runnable_config", _boom)
+
+    request_body = json.dumps({"message": "hello", "stream": True}).encode("utf-8")
+    sent_request = False
+    status_code: int | None = None
+    invocation_id: str | None = None
+    chunks: list[bytes] = []
+    completed_response = False
+
+    async def _receive() -> dict[str, Any]:
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": request_body, "more_body": False}
+        await asyncio.Future()
+        return {"type": "http.disconnect"}
+
+    async def _send(message: MutableMapping[str, Any]) -> None:
+        nonlocal status_code, invocation_id, target_stat, active_run, completed_response
+        if message["type"] == "http.response.start":
+            status_code = message["status"]
+            headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in message["headers"]
+            }
+            invocation_id = headers["x-agent-invocation-id"]
+            return
+        if message["type"] == "http.response.body":
+            chunk = message.get("body", b"")
+            if chunk:
+                chunks.append(chunk)
+            if (
+                scenario in {"file_replay_enospc", "worker_cancelled_error"}
+                and not token_received.is_set()
+                and chunk == _TOKEN_FRAME
+            ):
+                assert invocation_id is not None
+                if scenario == "file_replay_enospc":
+                    stream_path = tmp_path / "streams" / f"{invocation_id}.jsonl"
+                    assert stream_path.is_file()
+                    target_stat = os.stat(stream_path)
+                else:
+                    active_run = server._active_runs[invocation_id]
+                token_received.set()
+            if not message.get("more_body", False):
+                completed_response = True
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/invocations",
+        "raw_path": b"/invocations",
+        "query_string": f"agent_session_id=task-sse-{scenario}".encode("ascii"),
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(request_body)).encode("ascii")),
+        ],
+        "client": ("127.0.0.1", 0),
+        "server": ("testserver", 80),
+    }
+
+    persisted: dict[str, Any] | None = None
+    try:
+        async with server.app.router.lifespan_context(server.app):
+            async with asyncio.timeout(5.0):
+                await server.app(scope, _receive, _send)
+            assert invocation_id is not None
+            persisted = await server._latest_invocation_event(invocation_id)
+            if scenario == "worker_cancelled_error":
+                assert active_run is not None
+                with pytest.raises(TaskCancelled):
+                    await active_run.result()
+    finally:
+        target_stat = None
+        if invocation_id is not None:
+            await streams.delete(invocation_id)
+
+    assert status_code == 200
+    assert completed_response is True
+    body = b"".join(chunks)
+    if scenario == "file_replay_enospc":
+        assert fsync_enospc_count >= 1
+        assert body == _TOKEN_FRAME + _INTERNAL_ERROR_FRAME
+        assert persisted is not None
+        assert persisted["status"] == "completed"
+    elif scenario == "worker_cancelled_error":
+        assert body == _TOKEN_FRAME + _CANCELLED_ERROR_FRAME
+        assert persisted is not None
+        assert persisted["status"] == "in_progress"
+    else:
+        assert body == _INTERNAL_ERROR_FRAME

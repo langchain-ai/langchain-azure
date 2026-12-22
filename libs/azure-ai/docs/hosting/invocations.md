@@ -209,9 +209,18 @@ data: {}
 
 Pending interrupts produce `event: output_item` before `done`. Its `data` is the
 HITL item itself, without a Responses `response.output_item.done` wrapper.
-On execution failure, the stream ends with `event: error` instead of `done`.
-Direct execution uses `data: {"error": "..."}`; task execution uses an error
-object with `code` and `message`.
+On execution failure or task cancellation, the stream ends with `event: error`
+instead of `done`. Direct execution uses `data: {"error": "..."}` and task
+execution uses an error object with `code` and `message`; direct failures and
+task `code: "internal_error"` / `code: "cancelled"` errors carry static safe
+messages instead of raw exception text. If SSE delivery falls back to
+`event: error` because a terminal stream event could not be delivered, the
+persisted result returned by `GET /invocations/{id}` is not rewritten.
+
+In direct execution, a graph-side cancellation while the HTTP response remains
+connected also ends with a safe `event: error` frame instead of `done`;
+cancellation of the HTTP request itself (such as client disconnect or server
+shutdown) propagates without emitting an error frame.
 
 ## 3. Conversation and state
 
