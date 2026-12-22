@@ -738,8 +738,9 @@ async def test_checkpointed_message_like_text_is_not_emitted_again(
 
 
 async def test_node_cache_hit_after_a_repeated_update_is_emitted() -> None:
-    """On resume, LangGraph first repeats the update of each finished run. A
-    node cache hit of the interrupted run is marked the same way."""
+    """On resume, LangGraph first repeats the update of each finished run, also
+    of one that returned nothing. A node cache hit of the interrupted run is
+    marked the same way."""
     cached = {"__metadata__": {"cached": True}}
     events = await _drive(
         [
@@ -749,11 +750,13 @@ async def test_node_cache_hit_after_a_repeated_update_is_emitted() -> None:
                     "config": {"configurable": {"thread_id": "t"}},
                     "values": {"messages": []},
                     "tasks": [
+                        {"name": "worker", "result": None},
                         {"name": "worker", "result": {"messages": [("ai", "first")]}},
                         {"name": "worker", "interrupts": [{"value": "question"}]},
                     ],
                 },
             ),
+            ("updates", {"worker": None, **cached}),
             ("updates", {"worker": {"messages": [("ai", "first")]}, **cached}),
             ("updates", {"worker": {"messages": [("ai", "second")]}, **cached}),
         ]
@@ -806,6 +809,41 @@ async def test_message_like_text_of_finished_node_is_emitted_after_failure() -> 
         if isinstance(event, dict) and event["type"] == "response.output_text.done"
     ]
     assert done_texts == ["finished", "retried"]
+
+
+async def test_finished_node_output_is_emitted_after_parallel_failure() -> None:
+    """A step in which a node failed ends in a failed response, even if another
+    node was interrupted in it."""
+    events = await _drive(
+        [
+            (
+                "checkpoints",
+                {
+                    "config": {"configurable": {"thread_id": "t"}},
+                    "values": {"messages": []},
+                    "tasks": [
+                        {"name": "finished", "result": {"messages": [("ai", "hi")]}},
+                        {"name": "asking", "interrupts": [{"value": "question"}]},
+                        {"name": "failed", "error": "RuntimeError('failed')"},
+                    ],
+                },
+            ),
+            (
+                "updates",
+                {
+                    "finished": {"messages": [("ai", "hi")]},
+                    "__metadata__": {"cached": True},
+                },
+            ),
+        ]
+    )
+
+    done_texts = [
+        event["text"]
+        for event in events
+        if isinstance(event, dict) and event["type"] == "response.output_text.done"
+    ]
+    assert done_texts == ["hi"]
 
 
 async def test_checkpoint_event_captures_config_and_commits_response() -> None:

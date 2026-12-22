@@ -529,11 +529,12 @@ class StreamConverter:
         """Whether *payload* repeats the update of a finished run.
 
         LangGraph repeats those before it reports node cache hits, which are
-        marked the same way but are new output.
+        marked the same way but are new output. A run that returned nothing
+        isn't counted as finished.
         """
         if _is_cached_update(payload):
-            for node_name in payload:
-                if self.finished_tasks[node_name] > 0:
+            for node_name, update in payload.items():
+                if update is not None and self.finished_tasks[node_name] > 0:
                     self.finished_tasks[node_name] -= 1
                     return True
         return False
@@ -612,13 +613,15 @@ def _extract_finished_tasks(payload: Any) -> Counter[str]:
     """Count each node's runs that finished while a parallel one was interrupted.
 
     LangGraph repeats their updates on resume, but the response that reported
-    the interrupt already has their output. After a crash there is no
-    interrupt, and the output may not have been saved.
+    the interrupt already has their output. After a crash or a failed node
+    there is no such response, and the output may not have been saved.
     """
     if not isinstance(payload, dict):
         return Counter()
     tasks = payload.get("tasks") or ()
-    if not any(task.get("interrupts") for task in tasks):
+    if not any(task.get("interrupts") for task in tasks) or any(
+        task.get("error") for task in tasks
+    ):
         return Counter()
     return Counter(task["name"] for task in tasks if task.get("result") is not None)
 
