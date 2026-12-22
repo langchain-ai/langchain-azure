@@ -68,7 +68,6 @@ llm = AzureChatOpenAI(
     azure_endpoint=os.environ["AZURE_OPENAI_ENDPOINT"],
     api_key=os.environ["AZURE_OPENAI_API_KEY"],
     api_version=os.environ.get("AZURE_OPENAI_API_VERSION", "2024-12-01-preview"),
-    temperature=0,
     max_tokens=100,
 )
 
