@@ -18,9 +18,6 @@ Install the [Microsoft Foundry Skill](https://learn.microsoft.com/azure/foundry/
 Use the Microsoft Foundry Skill to run this Python LangGraph agent on a
 local Foundry Responses host.
 Keep its graph, tools, and model calls. Test /responses and report the result.
-
-Check the checkpointer and store before editing. If there is no checkpointer
-or either backend needs to change, ask me how to proceed.
 ```
 
 ## Why host your LangGraph application on Foundry?
