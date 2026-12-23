@@ -64,7 +64,8 @@ from azure.core.exceptions import HttpResponseError
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import RemoveMessage
 from langchain_core.runnables import RunnableConfig
-from langgraph.checkpoint.base import BaseCheckpointSaver
+from langchain_core.runnables.config import patch_config
+from langgraph.checkpoint.base import BaseCheckpointSaver, get_checkpoint_id
 from langgraph.graph.message import REMOVE_ALL_MESSAGES, add_messages
 
 from langchain_azure_ai.agents.hosting import (
@@ -123,7 +124,7 @@ from ._storage.state_store_factory import (
 if TYPE_CHECKING:
     from azure.ai.agentserver.responses.models import CreateResponse
     from langgraph.graph.state import CompiledStateGraph
-    from langgraph.types import Command, Interrupt
+    from langgraph.types import Command, Interrupt, StateSnapshot
 
 
 @asynccontextmanager
@@ -342,7 +343,31 @@ def _messages_channel_supports_remove(graph: Any) -> bool:
     )
 
 
-def _sanitize_checkpointed_graph_input(snapshot: Any | None, graph_input: Any) -> None:
+async def _get_committed_state_snapshot(
+    graph: CompiledStateGraph,
+    config: RunnableConfig,
+    snapshot: StateSnapshot | None,
+) -> StateSnapshot | None:
+    if (
+        snapshot is None
+        or get_checkpoint_id(config)
+        or not any(task.result is not None for task in snapshot.tasks)
+    ):
+        return snapshot
+
+    # Latest-state reads include completed tasks' pending writes. A fresh
+    # dictionary input discards those writes, so clean the committed messages.
+    checkpoint_id = get_checkpoint_id(snapshot.config)
+    if not checkpoint_id:
+        return None
+    return await _get_state_snapshot(
+        graph, patch_config(config, configurable={"checkpoint_id": checkpoint_id})
+    )
+
+
+def _sanitize_checkpointed_graph_input(
+    snapshot: StateSnapshot | None, graph_input: Any
+) -> None:
     if snapshot is None or not isinstance(graph_input, dict):
         return
     state = getattr(snapshot, "values", None)
@@ -1403,8 +1428,11 @@ class ResponsesHostServer:
                         self._graph_has_checkpointer
                         and self._messages_channel_supports_remove
                     ):
+                        committed_snapshot = await _get_committed_state_snapshot(
+                            self._graph, config, checkpoint_snapshot
+                        )
                         _sanitize_checkpointed_graph_input(
-                            checkpoint_snapshot, graph_input
+                            committed_snapshot, graph_input
                         )
 
             active_interrupts: list["Interrupt"] = []

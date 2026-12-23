@@ -2556,6 +2556,95 @@ async def test_checkpointed_graph_removes_non_adjacent_tool_messages() -> None:
 
 
 @pytest.mark.parametrize(
+    "pending_tool_result", [False, True], ids=["pending-call", "pending-result"]
+)
+async def test_checkpointed_new_turn_discards_parallel_pending_messages(
+    pending_tool_result: bool,
+) -> None:
+    from collections.abc import Sequence
+
+    write_saved = asyncio.Event()
+
+    class ObservedSaver(InMemorySaver):
+        async def aput_writes(
+            self,
+            config: RunnableConfig,
+            writes: Sequence[tuple[str, Any]],
+            task_id: str,
+            task_path: str = "",
+        ) -> None:
+            await super().aput_writes(config, writes, task_id, task_path)
+            if any(channel == "messages" for channel, _ in writes):
+                write_saved.set()
+
+    tool_call = AIMessage(
+        id="tool-call",
+        content="",
+        tool_calls=[{"id": "call_stale", "name": "tool", "args": {}}],
+    )
+    tool_result = ToolMessage(
+        id="tool-result", content="stale", tool_call_id="call_stale"
+    )
+    seen_messages: list[Any] = []
+
+    async def write_message(state: MessagesState) -> dict[str, Any]:
+        return {"messages": [tool_result if pending_tool_result else tool_call]}
+
+    async def fail(state: MessagesState) -> None:
+        await asyncio.wait_for(write_saved.wait(), timeout=5)
+        raise RuntimeError("parallel failure")
+
+    async def reply(state: MessagesState) -> dict[str, Any]:
+        seen_messages.extend(state["messages"])
+        return {"messages": [AIMessage(content="done")]}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("write_message", write_message)
+    builder.add_node("fail", fail)
+    builder.add_node("reply", reply)
+
+    def route(state: MessagesState) -> str | list[str]:
+        if state["messages"][-1].content == "hello":
+            return "reply"
+        return ["write_message", "fail"]
+
+    builder.add_conditional_edges(START, route)
+    builder.add_edge("reply", END)
+    graph = builder.compile(checkpointer=ObservedSaver())
+    server = ResponsesHostServer(graph)
+    request = _request()
+    context = _context(response_id="parallel-failure", conversation_id=None)
+    config = await server.build_runnable_config(request, context)
+    initial_state: MessagesState = {"messages": [HumanMessage(content="earlier")]}
+    if pending_tool_result:
+        initial_state["messages"].append(tool_call)
+    with pytest.raises(RuntimeError, match="parallel failure"):
+        await graph.ainvoke(initial_state, config)
+
+    latest = await graph.aget_state(config)
+    committed = await graph.aget_state(latest.config)
+    pending_id = tool_result.id if pending_tool_result else tool_call.id
+    assert latest.values["messages"][-1].id == pending_id
+    assert all(message.id != pending_id for message in committed.values["messages"])
+
+    events = [
+        event async for event in server.handle_create(request, context, asyncio.Event())
+    ]
+
+    assert [message.content for message in seen_messages] == ["earlier", "hello"]
+    assert any(
+        isinstance(event, dict) and event.get("type") == "response.completed"
+        for event in events
+    )
+    state = await graph.aget_state(config)
+    assert [message.content for message in state.values["messages"]] == [
+        "earlier",
+        "hello",
+        "done",
+    ]
+
+
+@pytest.mark.parametrize(
     "stale_messages",
     [
         [
