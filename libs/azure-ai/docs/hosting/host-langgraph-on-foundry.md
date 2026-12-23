@@ -64,7 +64,7 @@ Your local `.env` must remain outside source control and source uploads. See [Co
 
 ## Choose a Foundry sample
 
-The [Foundry LangGraph samples](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/langgraph) are runnable examples organized by hosting protocol and feature. Start with the [Responses run sample](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/langgraph/responses/10-run) for configuration-driven hosting. Use its graph binding, startup command, and deployment settings as references for your own application. Keep your existing graph, prompts, tools, and model configuration.
+The [Foundry LangGraph samples](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/langgraph) are runnable examples organized by hosting protocol and feature. Use the [Responses run sample](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/langgraph/responses/10-run) as a reference for graph binding and local startup. The sample uses Python 3.14. For source-code deployment, use the [Python launcher in step 3](langgraph-to-foundry/03-prepare-deployment.md#add-a-deployment-launcher).
 
 ## Migration steps
 
