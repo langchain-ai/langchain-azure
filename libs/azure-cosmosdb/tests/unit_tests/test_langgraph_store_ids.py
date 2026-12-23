@@ -73,3 +73,29 @@ class TestCosmosDBStoreDocIds:
         _validate_resource(doc)
         assert doc["prefix"] == "agent-1|filesystem"
         assert doc["key"] == "/memories/notes.md"
+
+    def test_oversized_encoded_id_falls_back_to_bounded_sha256(self) -> None:
+        sync_store = _make_sync_store()
+        async_store = AsyncCosmosDBStore.__new__(AsyncCosmosDBStore)
+        async_store._task = None
+
+        ns = ("n",)
+        key = ("/" + "a" * 63) * 12  # 770-byte raw ID -> 1,032-byte base64 ID
+        doc_id = sync_store._make_doc_id(ns, key)
+        assert doc_id.startswith("sha256~")
+        assert len(doc_id.encode("utf-8")) <= 1023
+        assert ":" not in doc_id
+        _validate_resource({"id": doc_id})
+        assert async_store._make_doc_id(ns, key) == doc_id
+
+        # Deterministic and distinct from a slightly different oversized key
+        other_id = sync_store._make_doc_id(ns, key[:-1] + "b")
+        assert doc_id == sync_store._make_doc_id(ns, key)
+        assert doc_id != other_id
+
+    def test_oversized_safe_raw_id_also_bounded(self) -> None:
+        store = _make_sync_store()
+        doc_id = store._make_doc_id(("n",), "a" * 1100)
+        assert doc_id.startswith("sha256~")
+        assert len(doc_id.encode("utf-8")) <= 1023
+        _validate_resource({"id": doc_id})

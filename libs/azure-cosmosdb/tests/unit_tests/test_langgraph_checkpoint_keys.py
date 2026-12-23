@@ -177,18 +177,15 @@ class TestCheckpointQueryOptimization:
         saver.container = MagicMock()
         return saver
 
-    def test_get_checkpoint_key_uses_top_1_order_by(self) -> None:
+    def test_get_checkpoint_key_selects_latest_by_raw_checkpoint_id(self) -> None:
         saver = self._make_saver()
         saver.container.query_items.return_value = iter(
             [
+                {"id": "checkpoint$t1$$cp1"},
                 {"id": "checkpoint$t1$$cp2"},
             ]
         )
         key = saver._get_checkpoint_key(saver.container, "t1", "", None)
-        query_arg = saver.container.query_items.call_args[1]["query"]
-        assert "TOP 1" in query_arg
-        assert "ORDER BY" in query_arg
-        assert "DESC" in query_arg
         assert key == "checkpoint$t1$$cp2"
 
     def test_get_checkpoint_key_no_cross_partition(self) -> None:
@@ -238,40 +235,14 @@ class TestCheckpointQueryOptimization:
         assert key == "checkpoint$t1$$cp-known"
         saver.container.query_items.assert_not_called()
 
-    def test_list_uses_order_by_desc(self) -> None:
+    def test_list_queries_single_partition(self) -> None:
         saver = self._make_saver()
         saver.container.query_items.return_value = iter([])
         config: dict = {"configurable": {"thread_id": "t1", "checkpoint_ns": ""}}
         list(saver.list(config))
-        query = saver.container.query_items.call_args[1]["query"]
-        normalized = " ".join(query.upper().split())
-        assert "ORDER BY C.ID DESC" in normalized
-
-    def test_list_pushes_before_filter(self) -> None:
-        saver = self._make_saver()
-        saver.container.query_items.return_value = iter([])
-        config: dict = {"configurable": {"thread_id": "t1", "checkpoint_ns": ""}}
-        before: dict = {
-            "configurable": {
-                "thread_id": "t1",
-                "checkpoint_ns": "",
-                "checkpoint_id": "cp-002",
-            }
-        }
-        list(saver.list(config, before=before))
         call_kwargs = saver.container.query_items.call_args[1]
-        query = call_kwargs["query"]
-        params = call_kwargs["parameters"]
-        param_values = [p["value"] for p in params]
-        assert "before_key" in query or any("cp-002" in str(v) for v in param_values)
-
-    def test_list_pushes_limit_as_top(self) -> None:
-        saver = self._make_saver()
-        saver.container.query_items.return_value = iter([])
-        config: dict = {"configurable": {"thread_id": "t1", "checkpoint_ns": ""}}
-        list(saver.list(config, limit=5))
-        query = saver.container.query_items.call_args[1]["query"]
-        assert "TOP" in query.upper()
+        assert call_kwargs["partition_key"] == "checkpoint$t1$$"
+        assert "enable_cross_partition_query" not in call_kwargs
 
     def test_list_negative_limit_raises(self) -> None:
         saver = self._make_saver()
@@ -625,5 +596,243 @@ class TestCosmosSafeCheckpointKeys:
                 ]
             assert len(alisted) == 1
             assert alisted[0].config["configurable"]["thread_id"] == "user "
+
+        asyncio.run(_run_async())
+
+
+class TestBoundedAndOrderedCheckpointKeys:
+    def test_oversized_checkpoint_and_writes_keys_are_bounded_and_roundtrip(
+        self,
+    ) -> None:
+        import asyncio
+
+        from azure.cosmos._base import _validate_resource
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+        from langchain_azure_cosmosdb._langgraph_checkpoint_store import (
+            CosmosDBSaverSync,
+            _CosmosSerializer,
+        )
+        from langchain_azure_cosmosdb.aio._langgraph_checkpoint_store import (
+            CosmosDBSaver,
+        )
+        from tests.unit_tests._delta_common import (
+            FakeAsyncContainer,
+            FakeSyncContainer,
+        )
+
+        thread_id = "/" + "a" * 760
+        checkpoint_ns = ""
+        checkpoint_id = "cp1"
+        task_id = "task/1"
+
+        cp_key = _make_checkpoint_key(thread_id, checkpoint_ns, checkpoint_id)
+        cp_pk = _make_checkpoint_key(thread_id, checkpoint_ns, "")
+        wr_key = _make_checkpoint_writes_key(
+            thread_id, checkpoint_ns, checkpoint_id, task_id, 0
+        )
+        wr_pk = _make_checkpoint_writes_key(
+            thread_id, checkpoint_ns, checkpoint_id, "", None
+        )
+
+        for value in (cp_key, cp_pk, wr_key, wr_pk):
+            assert len(value.encode("utf-8")) <= 1023
+            _validate_resource({"id": value})
+
+        serde = JsonPlusSerializer()
+        cosmos_serde = _CosmosSerializer(serde)
+        cfg: dict[str, Any] = {
+            "configurable": {"thread_id": thread_id, "checkpoint_ns": checkpoint_ns}
+        }
+        checkpoint: dict[str, Any] = {
+            "v": 1,
+            "id": checkpoint_id,
+            "ts": "2026-01-01T00:00:00Z",
+            "channel_values": {"x": 1},
+            "channel_versions": {},
+            "versions_seen": {},
+        }
+
+        # Sync round-trip
+        sync_container = FakeSyncContainer()
+        sync_saver = CosmosDBSaverSync.__new__(CosmosDBSaverSync)
+        sync_saver.serde = serde
+        sync_saver.cosmos_serde = cosmos_serde
+        sync_saver.container = sync_container  # type: ignore[assignment]
+
+        saved_cfg = sync_saver.put(cfg, checkpoint, {"step": 1}, {})  # type: ignore[arg-type]
+        sync_saver.put_writes(saved_cfg, [("ch", "val")], task_id=task_id)
+
+        got = sync_saver.get_tuple(cfg)
+        assert got is not None
+        assert got.config["configurable"]["thread_id"] == thread_id
+        assert got.config["configurable"]["checkpoint_id"] == checkpoint_id
+        assert got.pending_writes == [(task_id, "ch", "val")]
+
+        listed = list(sync_saver.list(cfg))
+        assert [item.config["configurable"]["checkpoint_id"] for item in listed] == [
+            checkpoint_id
+        ]
+        assert listed[0].pending_writes == [(task_id, "ch", "val")]
+
+        # Async round-trip
+        async def _run_async() -> None:
+            async_container = FakeAsyncContainer()
+            async_saver = CosmosDBSaver.__new__(CosmosDBSaver)
+            async_saver.serde = serde
+            async_saver.cosmos_serde = cosmos_serde
+            async_saver.container = async_container  # type: ignore[assignment]
+
+            asaved_cfg = await async_saver.aput(cfg, checkpoint, {"step": 1}, {})  # type: ignore[arg-type]
+            await async_saver.aput_writes(asaved_cfg, [("ch", "val")], task_id=task_id)
+
+            agot = await async_saver.aget_tuple(cfg)
+            assert agot is not None
+            assert agot.config["configurable"]["thread_id"] == thread_id
+            assert agot.config["configurable"]["checkpoint_id"] == checkpoint_id
+            assert agot.pending_writes == [(task_id, "ch", "val")]
+
+            alisted = [item async for item in async_saver.alist(cfg)]
+            assert [
+                item.config["configurable"]["checkpoint_id"] for item in alisted
+            ] == [checkpoint_id]
+            assert alisted[0].pending_writes == [(task_id, "ch", "val")]
+
+        asyncio.run(_run_async())
+
+    def test_raw_checkpoint_id_ordering_and_before_sync_and_async(self) -> None:
+        import asyncio
+
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+        from langchain_azure_cosmosdb._langgraph_checkpoint_store import (
+            CosmosDBSaverSync,
+            _CosmosSerializer,
+        )
+        from langchain_azure_cosmosdb.aio._langgraph_checkpoint_store import (
+            CosmosDBSaver,
+        )
+        from tests.unit_tests._delta_common import (
+            FakeAsyncContainer,
+            FakeSyncContainer,
+        )
+
+        serde = JsonPlusSerializer()
+        cosmos_serde = _CosmosSerializer(serde)
+        cfg: dict[str, Any] = {"configurable": {"thread_id": "t1", "checkpoint_ns": ""}}
+
+        def _make_cp(cp_id: str) -> dict[str, Any]:
+            return {
+                "v": 1,
+                "id": cp_id,
+                "ts": "2026-01-01T00:00:00Z",
+                "channel_values": {},
+                "channel_versions": {},
+                "versions_seen": {},
+            }
+
+        # Mix of:
+        # - legacy doc without checkpoint_id field ("cp0")
+        # - v2 key with trailing space ("cp1 ") whose id starts with "checkpoint_v2$"
+        # - v2 keys whose base64 order reverses raw order
+        #   ("cp1/" -> Y3AxLw== > "cp9/" -> Y3A5Lw==)
+        # - plain legacy-format key ("cp2")
+        # Raw lexicographical order: "cp0" < "cp1 " < "cp1/" < "cp2" < "cp9/"
+        legacy_type, legacy_cp = cosmos_serde.dumps_typed(_make_cp("cp0"))
+        legacy_doc = {
+            "partition_key": "checkpoint$t1$$",
+            "id": "checkpoint$t1$$cp0",
+            "thread_id": "t1",
+            "checkpoint": legacy_cp,
+            "type": legacy_type,
+            "metadata": cosmos_serde.dumps_typed({"step": 0}),
+            "parent_checkpoint_id": "",
+        }
+        expected_desc = ["cp9/", "cp2", "cp1/", "cp1 ", "cp0"]
+
+        # Sync checks
+        sync_container = FakeSyncContainer()
+        sync_container.upsert_item(legacy_doc)
+        sync_saver = CosmosDBSaverSync.__new__(CosmosDBSaverSync)
+        sync_saver.serde = serde
+        sync_saver.cosmos_serde = cosmos_serde
+        sync_saver.container = sync_container  # type: ignore[assignment]
+
+        for step, cp_id in enumerate(("cp1 ", "cp1/", "cp2", "cp9/"), start=1):
+            sync_saver.put(cfg, _make_cp(cp_id), {"step": step}, {})  # type: ignore[arg-type]
+
+        latest = sync_saver.get_tuple(cfg)
+        assert latest is not None
+        assert latest.config["configurable"]["checkpoint_id"] == "cp9/"
+
+        all_ids = [
+            item.config["configurable"]["checkpoint_id"]
+            for item in sync_saver.list(cfg)
+        ]
+        assert all_ids == expected_desc
+
+        limited = [
+            item.config["configurable"]["checkpoint_id"]
+            for item in sync_saver.list(cfg, limit=2)
+        ]
+        assert limited == ["cp9/", "cp2"]
+
+        before_cp2 = [
+            item.config["configurable"]["checkpoint_id"]
+            for item in sync_saver.list(
+                cfg,
+                before={
+                    "configurable": {
+                        "thread_id": "t1",
+                        "checkpoint_ns": "",
+                        "checkpoint_id": "cp2",
+                    }
+                },
+            )
+        ]
+        assert before_cp2 == ["cp1/", "cp1 ", "cp0"]
+
+        # Async checks
+        async def _run_async() -> None:
+            async_container = FakeAsyncContainer()
+            await async_container.upsert_item(legacy_doc)
+            async_saver = CosmosDBSaver.__new__(CosmosDBSaver)
+            async_saver.serde = serde
+            async_saver.cosmos_serde = cosmos_serde
+            async_saver.container = async_container  # type: ignore[assignment]
+
+            for step, cp_id in enumerate(("cp1 ", "cp1/", "cp2", "cp9/"), start=1):
+                await async_saver.aput(cfg, _make_cp(cp_id), {"step": step}, {})  # type: ignore[arg-type]
+
+            alatest = await async_saver.aget_tuple(cfg)
+            assert alatest is not None
+            assert alatest.config["configurable"]["checkpoint_id"] == "cp9/"
+
+            aall_ids = [
+                item.config["configurable"]["checkpoint_id"]
+                async for item in async_saver.alist(cfg)
+            ]
+            assert aall_ids == expected_desc
+
+            alimited = [
+                item.config["configurable"]["checkpoint_id"]
+                async for item in async_saver.alist(cfg, limit=2)
+            ]
+            assert alimited == ["cp9/", "cp2"]
+
+            abefore_cp2 = [
+                item.config["configurable"]["checkpoint_id"]
+                async for item in async_saver.alist(
+                    cfg,
+                    before={
+                        "configurable": {
+                            "thread_id": "t1",
+                            "checkpoint_ns": "",
+                            "checkpoint_id": "cp2",
+                        }
+                    },
+                )
+            ]
+            assert abefore_cp2 == ["cp1/", "cp1 ", "cp0"]
 
         asyncio.run(_run_async())

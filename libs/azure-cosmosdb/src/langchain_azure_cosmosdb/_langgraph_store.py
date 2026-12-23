@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import hashlib
 import logging
 import re
 import threading
@@ -53,6 +54,8 @@ USER_AGENT = "langchain-azure-cosmosdb-lgstore"
 _NS_SEPARATOR = "|"
 _COSMOS_ILLEGAL_ID_CHARS = frozenset("/\\?#\t\r\n")
 _B64_ID_PREFIX = "b64~"
+_SHA256_ID_PREFIX = "sha256~"
+_COSMOS_MAX_ID_BYTES = 1023
 _SAFE_FILTER_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -116,9 +119,18 @@ class BaseCosmosDBStore(Generic[C]):
         """Create a unique, Cosmos DB-safe document ID from namespace and key."""
         prefix = _namespace_to_text(namespace)
         raw_id = f"{prefix}:{key}"
-        if any(ch in _COSMOS_ILLEGAL_ID_CHARS for ch in raw_id) or raw_id.endswith(" "):
-            encoded = base64.urlsafe_b64encode(raw_id.encode("utf-8")).decode("ascii")
-            return f"{_B64_ID_PREFIX}{encoded}"
+        raw_bytes = raw_id.encode("utf-8")
+        if (
+            any(ch in _COSMOS_ILLEGAL_ID_CHARS for ch in raw_id)
+            or raw_id.endswith(" ")
+            or len(raw_bytes) > _COSMOS_MAX_ID_BYTES
+        ):
+            encoded = base64.urlsafe_b64encode(raw_bytes).decode("ascii")
+            b64_id = f"{_B64_ID_PREFIX}{encoded}"
+            if len(b64_id) <= _COSMOS_MAX_ID_BYTES:
+                return b64_id
+            digest = hashlib.sha256(raw_bytes).hexdigest()
+            return f"{_SHA256_ID_PREFIX}{digest}"
         return raw_id
 
     def _build_get_query(

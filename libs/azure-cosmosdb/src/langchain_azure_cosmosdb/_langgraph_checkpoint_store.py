@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import logging
 import os
 from collections.abc import Iterator, Mapping, Sequence
@@ -34,6 +36,9 @@ _COSMOS_ILLEGAL_ID_CHARS = frozenset("/\\?#\t\r\n")
 _B64_ID_PREFIX = "b64~"
 _CHECKPOINT_V2_PREFIX = "checkpoint_v2"
 _WRITES_V2_PREFIX = "writes_v2"
+_CHECKPOINT_HASH_PREFIX = "checkpoint_h1"
+_WRITES_HASH_PREFIX = "writes_h1"
+_COSMOS_MAX_ID_BYTES = 1023
 
 
 def _validate_key_part(value: str, name: str) -> None:
@@ -103,22 +108,34 @@ def _decode_key_part(value: str) -> str:
     return value
 
 
+def _hash_key_components(prefix: str, components: Sequence[Any]) -> str:
+    """Return a bounded, deterministic SHA-256 key for oversized components."""
+    payload = json.dumps(
+        list(components), ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()
+    return f"{prefix}{COSMOSDB_KEY_SEPARATOR}{digest}"
+
+
 def _make_checkpoint_key(thread_id: str, checkpoint_ns: str, checkpoint_id: str) -> str:
     """Create a checkpoint key for CosmosDB.
 
-    Keys whose components are already valid in Cosmos DB keep the legacy
-    ``checkpoint$...`` format verbatim so pre-upgrade documents remain
-    addressable without collisions. When any component contains a Cosmos
-    DB-illegal character or the final component ends with a space, the
-    unambiguous ``checkpoint_v2$...`` format is used with per-part encoding.
+    Keys whose components are already valid in Cosmos DB and within the
+    1,023-byte item ID limit keep the legacy ``checkpoint$...`` format verbatim
+    so pre-upgrade documents remain addressable without collisions. When any
+    component contains a Cosmos DB-illegal character or the final component ends
+    with a space, the unambiguous ``checkpoint_v2$...`` format is used with
+    per-part encoding. If the resulting key would exceed Cosmos DB's 1,023-byte
+    item ID limit, a bounded ``checkpoint_h1$<sha256>`` key is returned instead.
     """
-    if (
+    needs_v2 = (
         _has_illegal_id_char(thread_id)
         or _has_illegal_id_char(checkpoint_ns)
         or _has_illegal_id_char(checkpoint_id)
         or checkpoint_id.endswith(" ")
-    ):
-        return COSMOSDB_KEY_SEPARATOR.join(
+    )
+    if needs_v2:
+        key = COSMOSDB_KEY_SEPARATOR.join(
             [
                 _CHECKPOINT_V2_PREFIX,
                 _encode_key_part(thread_id),
@@ -126,9 +143,15 @@ def _make_checkpoint_key(thread_id: str, checkpoint_ns: str, checkpoint_id: str)
                 _encode_key_part(checkpoint_id, is_final=True),
             ]
         )
-    return COSMOSDB_KEY_SEPARATOR.join(
-        ["checkpoint", thread_id, checkpoint_ns, checkpoint_id]
-    )
+    else:
+        key = COSMOSDB_KEY_SEPARATOR.join(
+            ["checkpoint", thread_id, checkpoint_ns, checkpoint_id]
+        )
+    if len(key.encode("utf-8")) > _COSMOS_MAX_ID_BYTES:
+        return _hash_key_components(
+            _CHECKPOINT_HASH_PREFIX, (thread_id, checkpoint_ns, checkpoint_id)
+        )
+    return key
 
 
 def _make_checkpoint_writes_key(
@@ -158,7 +181,13 @@ def _make_checkpoint_writes_key(
         parts = ["writes", thread_id, checkpoint_ns, checkpoint_id, task_id]
     if idx is not None:
         parts.append(str(idx))
-    return COSMOSDB_KEY_SEPARATOR.join(parts)
+    key = COSMOSDB_KEY_SEPARATOR.join(parts)
+    if len(key.encode("utf-8")) > _COSMOS_MAX_ID_BYTES:
+        return _hash_key_components(
+            _WRITES_HASH_PREFIX,
+            (thread_id, checkpoint_ns, checkpoint_id, task_id, idx),
+        )
+    return key
 
 
 def _parse_checkpoint_key(cosmosdb_key: str) -> dict[str, str]:
@@ -207,6 +236,58 @@ def _parse_checkpoint_writes_key(cosmosdb_key: str) -> dict[str, str]:
     raise ValueError("Expected writes key to start with 'writes'")
 
 
+def _extract_checkpoint_key_parts(
+    doc: Mapping[str, Any], key: str | None = None
+) -> dict[str, str]:
+    """Extract raw checkpoint key components from a document, falling back to key."""
+    thread_id = doc.get("thread_id")
+    checkpoint_ns = doc.get("checkpoint_ns")
+    checkpoint_id = doc.get("checkpoint_id")
+    if (
+        isinstance(thread_id, str)
+        and isinstance(checkpoint_ns, str)
+        and isinstance(checkpoint_id, str)
+    ):
+        return {
+            "thread_id": thread_id,
+            "checkpoint_ns": checkpoint_ns,
+            "checkpoint_id": checkpoint_id,
+        }
+    return _parse_checkpoint_key(key if key is not None else doc["id"])
+
+
+def _extract_checkpoint_id(doc: Mapping[str, Any], key: str | None = None) -> str:
+    """Extract the raw ``checkpoint_id`` from a checkpoint document or its key."""
+    checkpoint_id = doc.get("checkpoint_id")
+    if isinstance(checkpoint_id, str):
+        return checkpoint_id
+    return _parse_checkpoint_key(key if key is not None else doc["id"])["checkpoint_id"]
+
+
+def _extract_writes_key_parts(doc: Mapping[str, Any]) -> dict[str, str]:
+    """Extract raw writes key components from a document, falling back to ``id``."""
+    thread_id = doc.get("thread_id")
+    checkpoint_ns = doc.get("checkpoint_ns")
+    checkpoint_id = doc.get("checkpoint_id")
+    task_id = doc.get("task_id")
+    idx = doc.get("idx")
+    if (
+        isinstance(thread_id, str)
+        and isinstance(checkpoint_ns, str)
+        and isinstance(checkpoint_id, str)
+        and isinstance(task_id, str)
+        and idx is not None
+    ):
+        return {
+            "thread_id": thread_id,
+            "checkpoint_ns": checkpoint_ns,
+            "checkpoint_id": checkpoint_id,
+            "task_id": task_id,
+            "idx": str(idx),
+        }
+    return _parse_checkpoint_writes_key(doc["id"])
+
+
 def _load_writes(
     serde: _CosmosSerializer, task_id_to_data: dict[tuple[str, str], dict]
 ) -> list[tuple[str, str, Any]]:
@@ -230,7 +311,7 @@ def _load_sorted_writes(
     Returns:
         The pending writes ordered by their integer ``idx``.
     """
-    parsed = [(doc, _parse_checkpoint_writes_key(doc["id"])) for doc in write_docs]
+    parsed = [(doc, _extract_writes_key_parts(doc)) for doc in write_docs]
     return _load_writes(
         serde,
         {
@@ -250,7 +331,7 @@ def _parse_checkpoint_data(
     if not data:
         return None
 
-    parsed_key = _parse_checkpoint_key(key)
+    parsed_key = _extract_checkpoint_key_parts(data, key)
     thread_id = parsed_key["thread_id"]
     checkpoint_ns = parsed_key["checkpoint_ns"]
     checkpoint_id = parsed_key["checkpoint_id"]
@@ -309,7 +390,7 @@ def _build_ancestor_writes_query(
             "value": _make_checkpoint_writes_key(
                 thread_id,
                 checkpoint_ns,
-                _parse_checkpoint_key(ancestor["id"])["checkpoint_id"],
+                _extract_checkpoint_id(ancestor),
                 "",
                 None,
             ),
@@ -340,7 +421,7 @@ def _group_pending_writes(
     """
     docs_by_checkpoint: dict[str, list[dict[str, Any]]] = {}
     for doc in write_docs:
-        checkpoint_id = _parse_checkpoint_writes_key(doc["id"])["checkpoint_id"]
+        checkpoint_id = _extract_writes_key_parts(doc)["checkpoint_id"]
         docs_by_checkpoint.setdefault(checkpoint_id, []).append(doc)
 
     return {
@@ -434,7 +515,7 @@ def _reconstruct_delta_channel_history(
     for doc in ancestors:
         if not remaining:
             break
-        checkpoint_id = _parse_checkpoint_key(doc["id"])["checkpoint_id"]
+        checkpoint_id = _extract_checkpoint_id(doc)
         pending_writes = writes_by_checkpoint.get(checkpoint_id, [])
         for write in reversed(pending_writes):
             ch = write[1]
@@ -622,6 +703,8 @@ class CosmosDBSaverSync(BaseCheckpointSaver):
             "partition_key": partition_key,
             "id": key,
             "thread_id": thread_id,
+            "checkpoint_ns": checkpoint_ns,
+            "checkpoint_id": checkpoint_id,
             "checkpoint": serialized_checkpoint,
             "type": type_,
             "metadata": serialized_metadata,
@@ -666,12 +749,13 @@ class CosmosDBSaverSync(BaseCheckpointSaver):
         is_upsert = all(w[0] in WRITES_IDX_MAP for w in writes)
 
         for idx, (channel, value) in enumerate(writes):
+            write_idx = WRITES_IDX_MAP.get(channel, idx)
             key = _make_checkpoint_writes_key(
                 thread_id,
                 checkpoint_ns,
                 checkpoint_id,
                 task_id,
-                WRITES_IDX_MAP.get(channel, idx),
+                write_idx,
             )
             partition_key = _make_checkpoint_writes_key(
                 thread_id, checkpoint_ns, checkpoint_id, "", None
@@ -683,6 +767,10 @@ class CosmosDBSaverSync(BaseCheckpointSaver):
                 "partition_key": partition_key,
                 "id": key,
                 "thread_id": thread_id,
+                "checkpoint_ns": checkpoint_ns,
+                "checkpoint_id": checkpoint_id,
+                "task_id": task_id,
+                "idx": write_idx,
                 "channel": channel,
                 "type": type_,
                 "value": serialized_value,
@@ -725,8 +813,6 @@ class CosmosDBSaverSync(BaseCheckpointSaver):
         if not checkpoint_key:
             return None
 
-        checkpoint_id = _parse_checkpoint_key(checkpoint_key)["checkpoint_id"]
-
         query = (
             "SELECT * FROM c "
             "WHERE c.partition_key=@partition_key AND c.id=@checkpoint_key"
@@ -743,9 +829,17 @@ class CosmosDBSaverSync(BaseCheckpointSaver):
             )
         )
         checkpoint_data = items[0] if items else {}
+        if not checkpoint_data:
+            return None
+
+        resolved_checkpoint_id = (
+            checkpoint_id
+            if checkpoint_id is not None
+            else _extract_checkpoint_id(checkpoint_data, checkpoint_key)
+        )
 
         pending_writes = self._load_pending_writes(
-            thread_id, checkpoint_ns, checkpoint_id
+            thread_id, checkpoint_ns, resolved_checkpoint_id
         )
 
         return _parse_checkpoint_data(
@@ -788,25 +882,15 @@ class CosmosDBSaverSync(BaseCheckpointSaver):
 
         partition_key = _make_checkpoint_key(thread_id, checkpoint_ns, "")
 
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be a positive integer")
+
         query = "SELECT * FROM c WHERE c.partition_key=@partition_key"
         parameters: list[dict[str, Any]] = [
             {"name": "@partition_key", "value": partition_key},
         ]
 
-        if before_id:
-            before_key = _make_checkpoint_key(thread_id, checkpoint_ns, before_id)
-            query += " AND c.id < @before_key"
-            parameters.append({"name": "@before_key", "value": before_key})
-
-        query += " ORDER BY c.id DESC"
-
-        if limit is not None and limit < 1:
-            raise ValueError("limit must be a positive integer")
-
-        if limit is not None and not filter:
-            query = query.replace("SELECT *", f"SELECT TOP {int(limit)} *", 1)
-
-        count = 0
+        candidates: list[tuple[str, dict[str, Any]]] = []
         for data in self.container.query_items(
             query=query,
             parameters=parameters,
@@ -814,10 +898,16 @@ class CosmosDBSaverSync(BaseCheckpointSaver):
         ):
             if not (data and "checkpoint" in data and "metadata" in data):
                 continue
+            checkpoint_id = _extract_checkpoint_id(data)
+            if before_id is not None and not (checkpoint_id < before_id):
+                continue
+            candidates.append((checkpoint_id, data))
 
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+
+        count = 0
+        for checkpoint_id, data in candidates:
             key = data["id"]
-            checkpoint_id = _parse_checkpoint_key(key)["checkpoint_id"]
-
             checkpoint_tuple = _parse_checkpoint_data(self.cosmos_serde, key, data)
             if checkpoint_tuple is None:
                 continue
@@ -877,7 +967,7 @@ class CosmosDBSaverSync(BaseCheckpointSaver):
             )
         )
         docs_by_checkpoint = {
-            _parse_checkpoint_key(doc["id"])["checkpoint_id"]: doc
+            _extract_checkpoint_id(doc): doc
             for doc in checkpoint_docs
             if doc and "checkpoint" in doc
         }
@@ -944,9 +1034,8 @@ class CosmosDBSaverSync(BaseCheckpointSaver):
         partition_key = _make_checkpoint_key(thread_id, checkpoint_ns, "")
 
         query = (
-            "SELECT TOP 1 c.id FROM c "
-            "WHERE c.partition_key=@partition_key "
-            "ORDER BY c.id DESC"
+            "SELECT c.id, c.thread_id, c.checkpoint_ns, c.checkpoint_id FROM c "
+            "WHERE c.partition_key=@partition_key"
         )
         parameters = [{"name": "@partition_key", "value": partition_key}]
         items = list(
@@ -960,7 +1049,8 @@ class CosmosDBSaverSync(BaseCheckpointSaver):
         if not items:
             return None
 
-        return items[0]["id"]
+        latest = max(items, key=_extract_checkpoint_id)
+        return latest["id"]
 
 
 __all__ = ["CosmosDBSaverSync", "_validate_key_part"]
