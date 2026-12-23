@@ -37,6 +37,11 @@ ATTACHMENTS = [
     {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="},
     {"type": "input_image", "file_id": "file-image", "detail": "auto"},
     {"type": "input_file", "file_url": "https://example.com/report.pdf"},
+    {
+        "type": "input_file",
+        "file_url": "https://example.com/report.pdf",
+        "filename": "report.pdf",
+    },
     {"type": "input_file", "file_id": "file-report", "filename": "report.pdf"},
     {
         "type": "input_file",
@@ -152,6 +157,51 @@ def test_attachments_reach_anthropic(
     assert model._get_request_payload(messages)["messages"][0]["content"] == [expected]
 
 
+@pytest.mark.parametrize("role", ["user", "tool"])
+@pytest.mark.parametrize(
+    ("attachment", "media_type"),
+    [
+        (
+            {"type": "input_image", "image_url": "data:image/png;base64,+%2F8%3D"},
+            "image/png",
+        ),
+        (
+            {"type": "input_file", "file_data": "data:application/pdf;base64,+%2F8%3D"},
+            "application/pdf",
+        ),
+    ],
+)
+def test_percent_encoded_base64_reaches_anthropic(
+    attachment: dict[str, Any], media_type: str, role: str
+) -> None:
+    if role == "tool":
+        items = [
+            {
+                "type": "function_call",
+                "call_id": "call-1",
+                "name": "inspect",
+                "arguments": "{}",
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call-1",
+                "output": [attachment],
+            },
+        ]
+    else:
+        items = [{"type": "message", "role": role, "content": [attachment]}]
+    model = ChatAnthropic(model="test", api_key=SecretStr("test"))
+    content = model._get_request_payload(items_to_messages(items))["messages"][-1][
+        "content"
+    ]
+    block = content[0]["content"][0] if role == "tool" else content[0]
+    assert block["source"] == {
+        "type": "base64",
+        "media_type": media_type,
+        "data": "+/8=",
+    }
+
+
 @pytest.mark.parametrize(
     "attachment,expected_mime,expected_base64",
     [
@@ -259,6 +309,35 @@ def test_preserved_input_image_normalizes_empty_detail(detail: Any) -> None:
     ]
 
 
+@pytest.mark.parametrize("role", ["user", "tool"])
+@pytest.mark.parametrize(
+    "file_source",
+    [
+        {"file_data": "data:application/pdf;base64,aGVsbG8="},
+        {"file_url": "https://example.com/report.pdf"},
+        {"file_id": "file-report"},
+    ],
+)
+def test_file_detail_survives_responses_payload(
+    file_source: dict[str, str], role: str
+) -> None:
+    attachment = {
+        "type": "input_file",
+        "detail": "high",
+        "filename": "report.pdf",
+        **file_source,
+    }
+    item = (
+        {"type": "function_call_output", "call_id": "call-1", "output": [attachment]}
+        if role == "tool"
+        else {"type": "message", "role": role, "content": [attachment]}
+    )
+    model = ChatOpenAI(model="test", api_key=SecretStr("test"), use_responses_api=True)
+    payload = model._get_request_payload(items_to_messages([item]))["input"]
+    TypeAdapter(ResponseInputParam).validate_python(payload, strict=True)
+    assert payload[0]["output" if role == "tool" else "content"] == [attachment]
+
+
 def expected_attachment(attachment: dict[str, Any]) -> dict[str, Any]:
     result = deepcopy(attachment)
     if result["type"] == "input_image":
@@ -277,6 +356,10 @@ def expected_message_attachment(attachment: dict[str, Any]) -> dict[str, Any]:
         }
     if attachment["type"] == "input_image":
         return expected_attachment(attachment)
+    if attachment.get("filename") and (
+        attachment.get("file_id") or attachment.get("file_url")
+    ):
+        return expected_attachment(attachment)
     result: dict[str, Any] = {"type": "file"}
     if "filename" in attachment:
         result["extras"] = {"filename": attachment["filename"]}
@@ -286,13 +369,6 @@ def expected_message_attachment(attachment: dict[str, Any]) -> dict[str, Any]:
         result["url"] = attachment["file_url"]
     else:
         result.update(mime_type="application/pdf", base64="aGVsbG8=")
-    return result
-
-
-def expected_model_attachment(attachment: dict[str, Any]) -> dict[str, Any]:
-    result = expected_attachment(attachment)
-    if result["type"] == "input_file" and result.get("file_id"):
-        result.pop("filename", None)
     return result
 
 
@@ -318,7 +394,7 @@ def test_attachments_reach_responses_model_payload(
     TypeAdapter(ResponseInputParam).validate_python([payload], strict=True)
     assert payload["output" if role == "tool" else "content"] == [
         original[0],
-        expected_model_attachment(attachment),
+        expected_attachment(attachment),
         original[2],
     ]
     assert content == original
@@ -356,7 +432,7 @@ def test_attachment_only_input_matches_protocol(attachment: dict[str, Any]) -> N
     payload = model._get_request_payload(messages)["input"]
     TypeAdapter(ResponseInputParam).validate_python(payload, strict=True)
     assert len(payload) == 1
-    assert payload[0]["content"] == [expected_model_attachment(attachment)]
+    assert payload[0]["content"] == [expected_attachment(attachment)]
 
 
 @pytest.mark.parametrize("streaming", [False, True])

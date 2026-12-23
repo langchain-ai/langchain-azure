@@ -131,9 +131,10 @@ parts in the output. Provider capabilities still apply: OpenAI Chat Completions
 does not support file URLs or non-text tool message attachments, and file IDs
 are scoped to the provider that created them. Image `file_id` references remain
 Responses-native because the LangChain OpenAI adapter does not support standard
-image IDs; use an image URL or data URL when hosting a graph with a different
-model protocol. The OpenAI adapter also omits a filename when serializing a file
-ID.
+image IDs. Files with an explicit `detail` and file references that include a
+`filename` also remain Responses-native to preserve those fields. For other
+model protocols, omit file `detail` and use an inline file with a filename or a
+file reference without a filename, subject to model support.
 
 LangGraph message and update streams produce assistant text, tool calls/results,
 and model-provided reasoning summaries, citations, and usage. Custom graph state

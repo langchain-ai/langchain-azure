@@ -12,7 +12,7 @@ import mimetypes
 import re
 from copy import deepcopy
 from typing import Any, Iterable, Sequence, TypeGuard
-from urllib.parse import unquote_to_bytes
+from urllib.parse import unquote, unquote_to_bytes
 
 from azure.ai.agentserver.responses.models import (
     FunctionCallOutputItemParam,
@@ -202,14 +202,20 @@ def _content_to_message_content(content: Any) -> str | list[str | dict[str, Any]
     return str(content) if content is not None else ""
 
 
-def _parse_data_url(value: str) -> tuple[str, bool, str] | None:
+def _parse_data_url(value: str) -> tuple[str, str] | None:
+    """Return the media type and base64 payload of a data URL."""
     match = _DATA_URL_RE.match(value)
     if match is None:
         return None
     meta, payload = match.groups()
     tokens = [token.strip() for token in meta.split(";")]
     is_base64 = len(tokens) >= 2 and tokens[-1].lower() == "base64"
-    return tokens[0].lower(), is_base64, payload
+    data = (
+        unquote(payload)
+        if is_base64
+        else base64.b64encode(unquote_to_bytes(payload)).decode("ascii")
+    )
+    return tokens[0].lower(), data
 
 
 def _normalize_image_data_url(url: Any) -> Any:
@@ -218,11 +224,9 @@ def _normalize_image_data_url(url: Any) -> Any:
     parsed = _parse_data_url(url)
     if parsed is None:
         return url
-    mime_type, is_base64, payload = parsed
+    mime_type, payload = parsed
     if not mime_type:
         return url
-    if not is_base64:
-        payload = base64.b64encode(unquote_to_bytes(payload)).decode("ascii")
     return f"data:{mime_type};base64,{payload}"
 
 
@@ -246,9 +250,16 @@ def _attachment_to_content_block(part: Any) -> Any:
             image_block["prompt_cache_breakpoint"] = part["prompt_cache_breakpoint"]
         return image_block
     if part.get("type") == "input_file":
+        filename = part.get("filename")
+        if part.get("detail") is not None or (
+            filename and (part.get("file_id") or part.get("file_url"))
+        ):
+            # The OpenAI adapter drops file detail and filenames on references
+            # when converting standard file blocks to Responses inputs.
+            return part
         block: dict[str, Any] = {"type": "file"}
         extras: dict[str, Any] = {}
-        if filename := part.get("filename"):
+        if filename:
             extras["filename"] = filename
         if part.get("prompt_cache_breakpoint") is not None:
             extras["prompt_cache_breakpoint"] = part["prompt_cache_breakpoint"]
@@ -261,12 +272,7 @@ def _attachment_to_content_block(part: Any) -> Any:
         elif file_data := part.get("file_data"):
             parsed = _parse_data_url(file_data) if isinstance(file_data, str) else None
             if parsed is not None:
-                mime_type, is_base64, payload = parsed
-                data = (
-                    payload
-                    if is_base64
-                    else base64.b64encode(unquote_to_bytes(payload)).decode("ascii")
-                )
+                mime_type, data = parsed
             else:
                 mime_type = ""
                 data = file_data
