@@ -57,11 +57,11 @@ gotcha below.
 4. **Check the upstream contract** for the base class being implemented, using
    [ecosystem contracts](references/ecosystem-contracts.md) and
    [Azure SDK contracts](references/azure-sdk-contracts.md).
-5. **Check the evidence for behavior changes.** Apply the validation and
-   documentation requirements in the relevant `AGENTS.md`. For bug fixes,
-   check the regression test and any before-and-after results. When a change
-   affects existing persisted data, check coverage for data written by earlier
-   versions and any required migration.
+5. **Check the evidence for behavior changes.** Apply the relevant `AGENTS.md`
+   requirements for the PR description, validation, and documentation. For bug
+   fixes, check the regression test and any before-and-after results. When a
+   change affects existing persisted data, check coverage for data written by
+   earlier versions and any required migration.
 6. **Confirm each finding** before writing it. A finding must satisfy all four:
    the changed code causes it; a realistic supported input or code path reaches
    it; the consequence is concrete; and you can point at the specific lines. If

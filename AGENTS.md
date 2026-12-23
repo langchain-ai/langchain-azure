@@ -7,9 +7,17 @@ The SDKs under `libs/` are maintained independently by different teams.
 - All SDKs must support Python 3.11 through 3.14 (inclusive).
 - Before changing behavior, use the relevant issues, package documentation, and
   tests to identify the expected behavior and the contracts to preserve.
+- For behavior changes, describe what users or callers observe before and after
+  the change in the PR description. Use a short example or table when it helps
+  show the difference. Include representative inputs, outputs, or stored records
+  when needed to explain or reproduce the change. Use synthetic or sanitized data.
 - Keep existing persisted data usable across upgrades, including when changing
-  schemas, identifiers, or serialization. Document and test a migration path
-  when an incompatible change is necessary.
+  schemas, identifiers, or serialization. In the PR description, state whether
+  data written by earlier versions remains usable, whether existing records are
+  rewritten, and whether a migration is required. If mixed-version deployments or
+  rollback are supported, state whether older versions can use data written by
+  the new version. Document and test a migration path when an incompatible change
+  is necessary.
 - In the same PR, update repository documentation, examples, and design documents
   affected by changes to public APIs, defaults, configuration, deployment steps,
   or other user-visible behavior.
