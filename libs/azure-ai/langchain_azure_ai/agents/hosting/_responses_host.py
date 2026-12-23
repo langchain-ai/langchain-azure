@@ -60,6 +60,8 @@ except ImportError as exc:
         "`pip install langchain-azure-ai[hosting]`."
     ) from exc
 
+from azure.core.exceptions import HttpResponseError
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import RemoveMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -90,6 +92,7 @@ from ._converters import (
 )
 from ._converters._hitl import _get_state_snapshot, _pending_interrupts
 from ._converters._request import _filter_incomplete_tool_calls
+from ._error_codes import loaded_exception_type
 from ._responses import (
     CONVERSATION_CHECKPOINT_KEY,
     METADATA_LANGGRAPH_ROOT_RESPONSE_ID,
@@ -157,6 +160,46 @@ ResolvedConversationManagementMode = Literal[
 
 METADATA_STEERABLE_CONVERSATION = "foundry.agent.steerable_conversation"
 _RECOVERY_STREAM_LOCK_WORKAROUND = "_langchain_azure_recovery_stream_lock"
+_TERMINAL_RESPONSE_EVENT_TYPES = frozenset(
+    {"response.completed", "response.failed", "response.incomplete"}
+)
+_SERVER_ERROR_MESSAGE = "An internal error occurred."
+_CONTEXT_OVERFLOW_MESSAGE = "The request exceeds the model's context limit."
+_CONTENT_FILTER_MESSAGE = (
+    "The model provider blocked the request under its content policy."
+)
+_RATE_LIMIT_MESSAGE = "An upstream service rate limit was exceeded."
+
+
+def _map_responses_error(exc: Exception) -> tuple[str, str]:
+    """Return a schema-valid Responses ``(code, message)`` pair for *exc*."""
+    if isinstance(exc, ContextOverflowError):
+        return "invalid_prompt", _CONTEXT_OVERFLOW_MESSAGE
+
+    openai_bad_request = loaded_exception_type("openai", "BadRequestError")
+    if openai_bad_request is not None and isinstance(exc, openai_bad_request):
+        code = getattr(exc, "code", None)
+        if isinstance(code, str):
+            if code == "context_length_exceeded":
+                return "invalid_prompt", _CONTEXT_OVERFLOW_MESSAGE
+            if code == "content_filter":
+                return "invalid_prompt", _CONTENT_FILTER_MESSAGE
+
+    for module_name in ("openai", "anthropic"):
+        rate_limit = loaded_exception_type(module_name, "RateLimitError")
+        if rate_limit is not None and isinstance(exc, rate_limit):
+            return "rate_limit_exceeded", _RATE_LIMIT_MESSAGE
+
+    if isinstance(exc, HttpResponseError) and exc.status_code == 429:
+        return "rate_limit_exceeded", _RATE_LIMIT_MESSAGE
+    return "server_error", _SERVER_ERROR_MESSAGE
+
+
+def _is_terminal_response_event(event: Any) -> bool:
+    event_type = (
+        event.get("type") if isinstance(event, dict) else getattr(event, "type", None)
+    )
+    return isinstance(event_type, str) and event_type in _TERMINAL_RESPONSE_EVENT_TYPES
 
 
 def _stale_recovery_stream_lock_path(exc: RuntimeError) -> Optional[Path]:
@@ -562,8 +605,13 @@ class ResponsesHostServer:
         if self._graph_has_checkpointer:
             self._stream_modes.append("checkpoints")
             self._durability = "sync"
+        else:
+            self._stream_modes.append("values")
         self._steerable_conversations = bool(
             options is not None and options.steerable_conversations
+        )
+        self._resilient_background = bool(
+            options is not None and options.resilient_background
         )
         self._hosting_features = HostingFeature.RESPONSES
         if options is not None and options.resilient_background:
@@ -964,6 +1012,16 @@ class ResponsesHostServer:
             and not (get_conversation_id(request) or context.conversation_id)
         )
 
+    def _is_one_shot(self, request: CreateResponse, context: ResponseContext) -> bool:
+        """Return whether no later turn or recovery reads this chain's checkpoint."""
+        return not (
+            self._steerable_conversations
+            or self._resilient_background
+            or request.get("previous_response_id")
+            or get_conversation_id(request)
+            or context.conversation_id
+        )
+
     def _parent_checkpoint_ref(
         self, request: CreateResponse, context: ResponseContext
     ) -> CheckpointRef | None:
@@ -1202,33 +1260,39 @@ class ResponsesHostServer:
         updates_conversation_chain = not (
             self._is_response_branch(request, context)
             or self._uses_parent_checkpoint(request, context)
+            or self._is_one_shot(request, context)
         )
         yield stream.emit_created()
 
-        # Shutdown and request cancellation are independent. Check shutdown
-        # first so resilient background work is deferred to the next lifetime.
-        if context.shutdown.is_set():
-            await context.exit_for_recovery()
-
-        if cancellation_signal.is_set():
-            yield stream.emit_in_progress()
-            if context.client_cancelled:
-                yield stream.emit_failed(
-                    code="cancelled",
-                    message="Request was cancelled.",
-                )
-            else:
-                yield stream.emit_completed()
-            return
-
-        yield stream.emit_in_progress()
-
-        if not recovering:
-            # Persist handler admission before any provider or graph I/O.
-            yield stream.checkpoint()
-
         usage = UsageAccumulator()
+        terminal_attempted = False
+        failed_error: tuple[str, str] | None = None
         try:
+            # Shutdown and request cancellation are independent. Check shutdown
+            # first so resilient background work is deferred to the next lifetime.
+            if context.shutdown.is_set():
+                await context.exit_for_recovery()
+
+            if cancellation_signal.is_set():
+                yield stream.emit_in_progress()
+                if context.client_cancelled:
+                    terminal_attempted = True
+                    yield stream.emit_failed(
+                        code="cancelled",
+                        message="Request was cancelled.",
+                    )
+                else:
+                    completed_event = stream.emit_completed()
+                    terminal_attempted = True
+                    yield completed_event
+                return
+
+            yield stream.emit_in_progress()
+
+            if not recovering:
+                # Persist handler admission before any provider or graph I/O.
+                yield stream.checkpoint()
+
             checkpoint_ref = (
                 task_storage.recovery_checkpoint_ref if recovering else None
             )
@@ -1296,6 +1360,7 @@ class ResponsesHostServer:
                         request, context, pending
                     )
                     if approval_error is not None:
+                        terminal_attempted = True
                         yield stream.emit_failed(
                             code="interrupt_rejected",
                             message=approval_error,
@@ -1323,7 +1388,9 @@ class ResponsesHostServer:
                                 CONVERSATION_CHECKPOINT_KEY,
                                 ref.to_dict(),
                             )
-                    yield stream.emit_completed()
+                    completed_event = stream.emit_completed()
+                    terminal_attempted = True
+                    yield completed_event
                     return
 
                 if resume_command is not None:
@@ -1369,6 +1436,7 @@ class ResponsesHostServer:
                 await context.exit_for_recovery()
             if cancellation_signal.is_set():
                 if context.client_cancelled:
+                    terminal_attempted = True
                     yield stream.emit_failed(
                         code="cancelled",
                         message="Request was cancelled.",
@@ -1378,7 +1446,9 @@ class ResponsesHostServer:
                     # Steering supersedes this turn without cancelling it.
                     # Preserve its checkpointed partial output and let the
                     # queued turn begin from this response as its parent.
-                    yield stream.emit_completed(usage=usage.response_usage)
+                    completed_event = stream.emit_completed(usage=usage.response_usage)
+                    terminal_attempted = True
+                    yield completed_event
                 return
 
             # The updates stream carries the exact active set for this run;
@@ -1391,10 +1461,14 @@ class ResponsesHostServer:
                 async for event in emit_interrupts(new_pending, stream):
                     yield event
 
-            yield stream.emit_completed(usage=usage.response_usage)
+            completed_event = stream.emit_completed(usage=usage.response_usage)
+            terminal_attempted = True
+            yield completed_event
         except Exception as exc:  # noqa: BLE001
+            if terminal_attempted:
+                raise
             logger.exception("LangGraph response handler failed")
-            code, message = "server_error", "An internal error occurred."
+            code, message = _map_responses_error(exc)
             if (
                 isinstance(exc, _CleanupTimeoutError)
                 and exc.resource == "graph_iterator"
@@ -1404,9 +1478,12 @@ class ResponsesHostServer:
                     await context.exit_for_recovery()
                 if cancellation_signal.is_set() and context.client_cancelled:
                     code, message = "cancelled", "Request was cancelled."
+            failed_error = (code, message)
+
+        if failed_error is not None:
             yield stream.emit_failed(
-                code=code,
-                message=message,
+                code=failed_error[0],
+                message=failed_error[1],
                 usage=usage.response_usage,
             )
 
@@ -1458,35 +1535,59 @@ class ResponsesHostServer:
         cancellation_signal: asyncio.Event,
     ) -> AsyncIterator[Any]:
         features = self._hosting_features
+        terminal_emitted = False
+        handler_exhausted = False
         with closing(_request_selection(context).checkpoint_reads) as checkpoint_reads:
-            async with state_store_client_scope(bind=False) as factory:
-                events = self.handle_create(request, context, cancellation_signal)
+            try:
+                async with state_store_client_scope(bind=False) as factory:
+                    events = self.handle_create(request, context, cancellation_signal)
 
-                async def close() -> None:
-                    close = getattr(events, "aclose", None)
-                    if close is not None:
-                        with (
-                            factory.bind(),
-                            checkpoint_reads.bind(),
-                            _hosting_feature_scope(features),
-                        ):
-                            await _close_resource(close, "handler_iterator", factory)
+                    async def close() -> None:
+                        close = getattr(events, "aclose", None)
+                        if close is not None:
+                            with (
+                                factory.bind(),
+                                checkpoint_reads.bind(),
+                                _hosting_feature_scope(features),
+                            ):
+                                await _close_resource(
+                                    close, "handler_iterator", factory
+                                )
 
-                async with _finish_cleanup(close()):
-                    while True:
-                        # AgentServer can resume this iterator in a different Task.
-                        with (
-                            factory.bind(),
-                            checkpoint_reads.bind(),
-                            _hosting_feature_scope(features),
-                        ):
-                            try:
-                                event = await anext(events)
-                            except StopAsyncIteration:
-                                return
-                            finally:
-                                features = _request_hosting_features.get()
-                        yield event
+                    async with _finish_cleanup(close()):
+                        while True:
+                            # AgentServer can resume this iterator in a different Task.
+                            with (
+                                factory.bind(),
+                                checkpoint_reads.bind(),
+                                _hosting_feature_scope(features),
+                            ):
+                                try:
+                                    event = await anext(events)
+                                except StopAsyncIteration:
+                                    handler_exhausted = True
+                                    return
+                                finally:
+                                    features = _request_hosting_features.get()
+                            if _is_terminal_response_event(event):
+                                terminal_emitted = True
+                            yield event
+            except Exception as exc:  # noqa: BLE001
+                if not (terminal_emitted and handler_exhausted):
+                    raise
+                if isinstance(exc, _CleanupTimeoutError):
+                    logger.error(
+                        "Hosting cleanup failed after terminal response event: "
+                        "resource=%s error_type=%s",
+                        exc.resource,
+                        type(exc).__name__,
+                    )
+                else:
+                    logger.error(
+                        "Hosting cleanup failed after terminal response event: "
+                        "error_type=%s",
+                        type(exc).__name__,
+                    )
 
     # ------------------------------------------------------------------
     # Validation

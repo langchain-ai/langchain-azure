@@ -49,19 +49,19 @@ import hashlib
 import json
 import logging
 from collections.abc import AsyncIterator, Iterable, Sequence
-from typing import Any, Final, TypeGuard
+from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
-from azure.ai.agentserver.responses import ResponseEventStream
-from azure.ai.agentserver.responses.models import (
-    FunctionCallOutputItemParam,
-    ItemFunctionToolCall,
-    MCPApprovalResponse,
-)
-from azure.ai.agentserver.responses.models._generated import (
-    OutputItemMcpApprovalRequest,
-)
 from langchain_core.runnables import Runnable, RunnableConfig
 from langgraph.types import Command, Interrupt
+
+if TYPE_CHECKING:
+    from azure.ai.agentserver.responses import ResponseEventStream
+    from azure.ai.agentserver.responses.models import (
+        FunctionCallOutputItemParam,
+        ItemFunctionToolCall,
+        MCPApprovalResponse,
+    )
+    from langgraph.types import StateSnapshot
 
 logger = logging.getLogger(__name__)
 _HITL_DECISIONS: Final = frozenset({"approve", "edit", "reject", "respond"})
@@ -131,7 +131,7 @@ async def detect_pending_interrupts(
 
 async def _get_state_snapshot(
     graph: Runnable[Any, Any], config: RunnableConfig
-) -> Any | None:
+) -> StateSnapshot | None:
     """Read the current state snapshot, treating unavailable state as empty."""
     get_state = getattr(graph, "aget_state", None)
     if get_state is None:
@@ -145,7 +145,7 @@ async def _get_state_snapshot(
         return None
 
 
-def _pending_interrupts(snapshot: Any | None) -> tuple[Interrupt, ...]:
+def _pending_interrupts(snapshot: StateSnapshot | None) -> tuple[Interrupt, ...]:
     """Derive active interrupts from an already-read state snapshot."""
     if snapshot is None:
         return ()
@@ -789,6 +789,10 @@ async def emit_interrupts(
     Yields:
         Responses API event payload dicts.
     """
+    from azure.ai.agentserver.responses.models._generated import (
+        OutputItemMcpApprovalRequest,
+    )
+
     for interrupt in interrupts:
         if not isinstance(interrupt, Interrupt):
             continue

@@ -55,7 +55,7 @@ The `langchain-azure-ai` package connects LangChain, LangGraph, and Deep Agents 
 This package includes:
 
 * **Calling Microsoft Foundry models:** use the [chat model integrations](https://github.com/langchain-ai/langchain-azure/tree/main/libs/azure-ai/langchain_azure_ai/chat_models) via the [Responses API](#responses-api), [Chat Completions API](#chat-completions-api), or [Anthropic Messages API](#anthropic-messages-api), or use [Decision models](#decision-models) (`langchain_azure_ai.decisions`).
-* **Accessing agents on Microsoft Foundry Agent Service:** use [managed agents](https://github.com/langchain-ai/langchain-azure/tree/main/libs/azure-ai/langchain_azure_ai/agents) as nodes in your graph.
+* **Accessing agents on Microsoft Foundry Agent Service:** use [Foundry prompt agents](https://github.com/langchain-ai/langchain-azure/tree/main/libs/azure-ai/langchain_azure_ai/agents) as nodes in your graph.
 * **Applying Content Safety guardrails via middleware:** check agent, model, and tool inputs and outputs with [Microsoft Foundry Content Safety](https://github.com/langchain-ai/langchain-azure/tree/main/libs/azure-ai/langchain_azure_ai/agents/middleware).
 * **Hosting LangGraph agents on Microsoft Foundry (server):** serve your own [LangGraph agents on Microsoft Foundry](https://github.com/langchain-ai/langchain-azure/tree/main/libs/azure-ai/langchain_azure_ai/agents/hosting) through Responses or Invocations HTTP endpoints.
 * **Storing long-term memory:** capture and retrieve cross-session memories with [Foundry Memory (experimental)](#storing-long-term-memory-with-foundry-memory).
@@ -133,9 +133,9 @@ from langchain_azure_ai.chat_models import AzureAIOpenAIApiChatModel
 
 model = AzureAIOpenAIApiChatModel(
     endpoint="https://{your-resource-name}.services.ai.azure.com/openai/v1",
-    # With DefaultAzureCredential(), explicitly set use_responses_api=False.
     credential="your-api-key",
     model="Mistral-Large-3",  # your model deployment name
+    use_responses_api=False,
 )
 
 model.invoke("Translate 'hi!' from English into Italian.").pretty_print()
@@ -250,7 +250,11 @@ document_vectors = embeddings.embed_documents(
 
 ### Accessing agents on Microsoft Foundry Agent Service
 
-Create a managed Foundry agent and add it as a LangGraph node.
+Create or reference a Microsoft Foundry prompt agent and add it as a LangGraph node.
+`AgentServiceFactory` (including `get_agent_node`) currently supports Foundry prompt
+agents only. To invoke a deployed Foundry hosted agent from Python, use
+`AIProjectClient.get_openai_client(agent_name="<agent-name>")` with
+`azure-ai-projects>=2.3.0`.
 
 For local development, install the package and sign in:
 
@@ -555,6 +559,15 @@ enable_auto_tracing(
 
 For a complete end-to-end example, see [`samples/enable_auto_tracing_appinsights.py`](https://github.com/langchain-ai/langchain-azure/blob/main/samples/enable_auto_tracing_appinsights.py).
 
+`thread_id` correlates conversations via `gen_ai.conversation.id`, but does not
+link separate executions as parent and child spans, and the tracer does not
+implicitly parent detached `asyncio.create_task` work from prior callback state.
+Pass the parent call's runnable config to nested calls to carry LangChain run
+ancestry. For detached work, use an application-owned parent span: call
+OpenTelemetry's `propagate.inject` while that span is current, then pass
+`traceparent` and optional `tracestate` in the worker's runnable metadata. See
+the [async propagation sample](https://github.com/langchain-ai/langchain-azure/blob/main/samples/async_trace_propagation_stress_test.py).
+
 <a id="microsoft-foundry-tools"></a>
 
 ### Using Microsoft Foundry Tools
@@ -603,6 +616,16 @@ agent.invoke(
 
 Pass a standalone backend (such as `FilesystemBackend`) to `get_skills(backend=...)`
 or `aget_skills(backend=...)` to write skill files directly into that backend.
+
+When the `opentelemetry` extra is installed, each loading call
+(`get_tools()`, `get_tools_requiring_approval()`, `get_resources()`,
+`get_skills()` and their async forms) emits a `toolbox.<operation>` span on the
+application's tracer provider. The span records the toolbox name and version,
+the returned item count (`azure.ai.toolbox.item_count`) and the outcome
+(`azure.ai.toolbox.outcome`: `success`, `error`, or `consent_required` when the
+toolbox needs OAuth consent). Failed loads also set `error.type`. Resource
+contents, credentials, consent URLs and error messages are not recorded.
+
 See the [Foundry Toolbox sample](https://github.com/langchain-ai/langchain-azure/blob/main/samples/hosting/langgraph-hosted-agents/responses/04_foundry_toolbox/README.md).
 
 Use tools from Azure AI services as LangChain tools via `AzureAIServicesToolkit`. Available tools include Azure AI Content Understanding, Document Intelligence, Image Analysis, Text Analytics for Health, and more.
@@ -611,6 +634,24 @@ Azure AI Content Understanding is also available as a document loader via `Azure
 
 
 ## Changelog
+
+- **1.4.3**:
+
+  - We fixed `AzureAIOpenTelemetryTracer` to synchronize concurrent agent token usage aggregation and span tracking so parallel sibling model and child-agent completions do not lose or overwrite ancestor token totals. [#1458](https://github.com/langchain-ai/langchain-azure/pull/1458)
+  - We fixed `AzureAIOpenTelemetryTracer` to isolate trace parenting across requests sharing a `thread_id` and keep LangGraph `goto` as route metadata rather than a parent override. Compatibility note: standard hosted-agent requests and calls with normal LangChain run ancestry are unaffected; only custom detached workers that previously relied on implicit tracer callback context should inject W3C trace context (`traceparent` and optional `tracestate`) into worker runnable metadata. [#1443](https://github.com/langchain-ai/langchain-azure/pull/1443)
+  - We fixed `AzureAIOpenTelemetryTracer` to omit raw exception messages from exported span status descriptions when `enable_content_recording=False`, retaining `ERROR` status and `error.type`. [#1442](https://github.com/langchain-ai/langchain-azure/pull/1442)
+  - We fixed `AzureAIOpenTelemetryTracer` to preserve `gen_ai.conversation.id` set by `SpanProcessor.on_start()`, honor explicit `metadata["gen_ai.conversation.id"]` overrides across chain, model, tool, and retriever spans without backfilling child IDs to parents, and propagate explicit suppression (`None` or `""`) to nested spans. [#1421](https://github.com/langchain-ai/langchain-azure/pull/1421) [#1438](https://github.com/langchain-ai/langchain-azure/pull/1438)
+  - We fixed `ResponsesHostServer` and `InvocationsHostServer` to pass explicit conversation metadata instead of falling back to internal `thread_id` or response IDs for `gen_ai.conversation.id`, omitting the attribute when no conversation is present while preserving `SpanProcessor`-stamped values. [#1422](https://github.com/langchain-ai/langchain-azure/pull/1422)
+  - We fixed `InvocationsHostServer` direct streaming to pass `stream_mode="messages"` only to LangGraph graphs so non-LangGraph runnables (such as `RunnableLambda`) stream without raising `TypeError`. [#1462](https://github.com/langchain-ai/langchain-azure/pull/1462) Thanks to [@hyeonsang010716](https://github.com/hyeonsang010716).
+  - We fixed `InvocationsHostServer` streaming to emit token events for whole `AIMessage` outputs as well as `AIMessageChunk`s, so nodes returning full messages or using non-streaming models stream text over SSE. [#1454](https://github.com/langchain-ai/langchain-azure/pull/1454) Thanks to [@hyeonsang010716](https://github.com/hyeonsang010716).
+  - We fixed `InvocationsHostServer` to persist terminal invocation states (`completed`, `failed`, or `cancelled`) over active states regardless of `sequence_number`, preventing recovered tasks without a local replay stream from remaining stuck in `in_progress`. [#1433](https://github.com/langchain-ai/langchain-azure/pull/1433) Thanks to [@hyeonsang010716](https://github.com/hyeonsang010716).
+  - We fixed `ResponsesHostServer` to restore the `CheckpointRef` saved with the completed parent response for `previous_response_id` chains without reading or writing `conversation_chain_store`, avoiding state leakage from failed or sibling turns. [#1426](https://github.com/langchain-ai/langchain-azure/pull/1426) Thanks to [@hyeonsang010716](https://github.com/hyeonsang010716).
+  - We fixed Foundry Memory integrations (`AzureAIMemoryMiddleware`, `AzureAIMemoryRetriever`, `AzureAIMemoryRetrieverTool`, and `AzureAIMemoryChatMessageHistory`) to send memory update and search items with `type="message"` and extract text via `message.text` instead of stringifying content-block lists. [#1461](https://github.com/langchain-ai/langchain-azure/pull/1461) Thanks to [@nabeleon94](https://github.com/nabeleon94).
+  - We fixed `AzureAIOpenAIApiChatModel` and `AzureAIOpenAIApiEmbeddingsModel` to forward `timeout` (`request_timeout`), `max_retries`, `default_headers`, and `default_query` to prebuilt OpenAI clients while preserving `x-ms-useragent` and `api-version`. [#1436](https://github.com/langchain-ai/langchain-azure/pull/1436) Thanks to [@abhishekacharya200](https://github.com/abhishekacharya200).
+  - We fixed `AzureAIAnthropicChatModel` to apply `anthropic_proxy` (`ANTHROPIC_PROXY`) to synchronous and asynchronous Foundry clients, and raised the minimum `httpx` requirement to `>=0.26.0,<1`. [#1432](https://github.com/langchain-ai/langchain-azure/pull/1432) Thanks to [@abhishekacharya200](https://github.com/abhishekacharya200).
+  - We fixed `AzureAITextToSpeechTool` and `AzureAISpeechToTextTool` to pass `token_credential` directly to `SpeechConfig` so Microsoft Entra ID authentication works with an endpoint. [#1437](https://github.com/langchain-ai/langchain-azure/pull/1437) Thanks to [@abhishekacharya200](https://github.com/abhishekacharya200).
+  - We reduced state-store overhead in `ResponsesHostServer` by skipping `conversation_chain_store` writes for one-shot requests without `conversation`, `previous_response_id`, steering, or resilient background execution. [#1444](https://github.com/langchain-ai/langchain-azure/pull/1444) Thanks to [@hyeonsang010716](https://github.com/hyeonsang010716).
+  - We added Python 3.15 package classifier metadata and CI test coverage. [#1425](https://github.com/langchain-ai/langchain-azure/pull/1425)
 
 - **1.4.2**:
 

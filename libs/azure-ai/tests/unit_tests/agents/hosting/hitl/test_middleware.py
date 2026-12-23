@@ -157,6 +157,11 @@ def test_responses_host_resumes_hitl_middleware(
     payload = resumed.json()
     assert payload["status"] == "completed", payload
     assert expected_text in assistant_text(payload)
+    # The first response already emitted the paused tool call.
+    assert [item["type"] for item in payload["output"]] == [
+        "function_call_output",
+        "message",
+    ]
     _assert_result(key, tool_calls, approve)
 
 

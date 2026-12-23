@@ -124,7 +124,23 @@ requires `store=true`; stored background streams support reconnecting with
 `starting_after`. Deleting a response leaves graph checkpoints intact.
 
 The default graph schema requires `messages`. Text, instructions, tool items,
-and Responses-native image/file input are supported with a compatible model.
+and image/file attachments are supported with a compatible model: request image
+URLs and file attachments are converted to LangChain-compatible content blocks
+for downstream models, and tool attachments are converted back to Responses
+parts in the output. Provider capabilities still apply: OpenAI Chat Completions
+does not support file URLs or non-text tool message attachments, and file IDs
+are scoped to the provider that created them. Image `file_id` references remain
+Responses-native because the LangChain OpenAI adapter does not support standard
+image IDs. Files with an explicit `detail` remain Responses-native to preserve
+the rendering option. File URL and ID references preserve their `filename` in
+Responses output and when forwarded to an OpenAI Responses model. For other
+model protocols, omit file `detail` and use a supported attachment source.
+
+With `ChatAnthropic`, inline base64 file attachments require `application/pdf`.
+Plain-text `input_file` attachments (`text/plain`) are unsupported through the
+hosted Responses converter, including in replayed tool results. Send the
+contents as `input_text` for these requests.
+
 LangGraph message and update streams produce assistant text, tool calls/results,
 and model-provided reasoning summaries, citations, and usage. Custom graph state
 and custom stream events have no default mapping. Models and tools are configured on
@@ -148,6 +164,17 @@ A LangGraph checkpointer determines the conversation's state source:
 the host resolves the parent's conversation or root thread. Threads are scoped
 to the platform user when that identity is available. An in-memory saver keeps
 state within one process; a persistent saver is needed across restarts.
+
+> [!NOTE]
+> Local hosts accept arbitrary strings for `conversation` and
+> `conversation.id`. When hosted in Microsoft Foundry, clients must create
+> conversations through the platform (`openai_client.conversations.create()` or
+> `POST {project_endpoint}/agents/{name}/endpoint/protocols/openai/conversations`)
+> and pass the returned `conv_...` ID. Do not pass client-generated strings or
+> UUIDs, and do not send `conversation` and `previous_response_id` together in
+> the same Foundry request. To target a deployed hosted agent, use
+> `project.get_openai_client(agent_name="<name>")` or
+> `{project_endpoint}/agents/{name}/endpoint/protocols/openai/responses?api-version=v1`.
 
 With `conversation` or steering, ordinary checkpointed continuation uses the
 saved conversation-chain checkpoint. With only `previous_response_id`, it uses
@@ -240,7 +267,9 @@ For one pause, routing fields from the emitted SSE events look like this:
 ```
 
 Continue the same conversation with branching disabled. To provide a resume
-value, send a `function_call_output` using the emitted `call_id`:
+value, send a `function_call_output` using the emitted `call_id` (on Foundry,
+`<same-conversation-id>` must be a platform-created `conv_...` ID, or omit
+`conversation` and pass `previous_response_id` instead):
 
 ```json
 {
