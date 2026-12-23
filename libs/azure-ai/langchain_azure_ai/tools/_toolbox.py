@@ -32,6 +32,11 @@ logger = logging.getLogger(__name__)
 _CONSENT_ERROR_CODE: int = -32006
 """MCP error code returned by the Foundry gateway when OAuth consent is required."""
 
+_CONSENT_HOSTS = ("consent.azure-apim.net", "consent.azure-apihub.net")
+_CONSENT_URL_UNAVAILABLE = (
+    "OAuth consent is required, but the toolbox did not provide a trusted consent URL."
+)
+
 _TOKEN_AUDIENCE: str = "https://ai.azure.com/.default"
 """Azure AD token audience used to obtain Bearer tokens for Azure AI services."""
 
@@ -406,34 +411,53 @@ def _consent_url_candidates(message: str) -> Iterator[str]:
         yield url
 
 
-def _iter_consent_urls(exc: BaseException) -> Iterator[str]:
-    """Yield valid HTTPS URLs from structured consent errors and their groups."""
+def _iter_consent_messages(exc: BaseException) -> Iterator[str]:
+    """Yield the messages of structured consent errors, including nested errors."""
     error_data = getattr(exc, "error", None)
     if getattr(error_data, "code", None) == _CONSENT_ERROR_CODE:
         message = getattr(error_data, "message", "")
-        if isinstance(message, str):
-            for url in _consent_url_candidates(message):
-                if re.search(r'[\x00-\x20\x7f\s"<>\\]', url):
-                    continue
-                try:
-                    parsed = urlparse(url)
-                    _ = parsed.port
-                    if (
-                        parsed.scheme == "https"
-                        and parsed.hostname
-                        and parsed.username is None
-                    ):
-                        yield url
-                except ValueError:
-                    continue
+        yield message if isinstance(message, str) else ""
     if isinstance(exc, BaseExceptionGroup):
         for sub in exc.exceptions:
-            yield from _iter_consent_urls(sub)
+            yield from _iter_consent_messages(sub)
+
+
+def _iter_consent_urls(exc: BaseException) -> Iterator[str]:
+    """Yield HTTPS consent URLs on recognized Azure consent hosts."""
+    for message in _iter_consent_messages(exc):
+        for url in _consent_url_candidates(message):
+            if re.search(r'[\x00-\x20\x7f\s"<>\\]', url):
+                continue
+            try:
+                parsed = urlparse(url)
+                _ = parsed.port
+                hostname = parsed.hostname
+            except ValueError:
+                continue
+            if (
+                parsed.scheme == "https"
+                and hostname
+                and parsed.username is None
+                and any(
+                    hostname == domain or hostname.endswith(f".{domain}")
+                    for domain in _CONSENT_HOSTS
+                )
+            ):
+                yield url
 
 
 def _extract_consent_url(exc: BaseException) -> str | None:
-    """Return the first valid HTTPS consent URL, if any."""
+    """Return the first trusted HTTPS consent URL, if any."""
     return next(_iter_consent_urls(exc), None)
+
+
+def _tool_consent_error_message(exc: BaseException) -> str | None:
+    """Return a safe consent message or leave regular tool errors to the caller."""
+    if url := _extract_consent_url(exc):
+        return url
+    if next(_iter_consent_messages(exc), None) is not None:
+        return _CONSENT_URL_UNAVAILABLE
+    return None
 
 
 def _call_with_supported_kwargs(
@@ -484,10 +508,12 @@ class _ToolboxToolErrorWrapper(BaseTool):
                 args,
                 {**kwargs, "config": config, "run_manager": run_manager},
             )
-        except ToolException:
-            raise
         except Exception as exc:
-            raise ToolException(_extract_consent_url(exc) or str(exc)) from exc
+            if consent_message := _tool_consent_error_message(exc):
+                raise ToolException(consent_message) from None
+            if isinstance(exc, ToolException):
+                raise
+            raise ToolException(str(exc)) from exc
 
     async def _arun(
         self,
@@ -503,10 +529,12 @@ class _ToolboxToolErrorWrapper(BaseTool):
                 args,
                 {**kwargs, "config": config, "run_manager": run_manager},
             )
-        except ToolException:
-            raise
         except Exception as exc:
-            raise ToolException(_extract_consent_url(exc) or str(exc)) from exc
+            if consent_message := _tool_consent_error_message(exc):
+                raise ToolException(consent_message) from None
+            if isinstance(exc, ToolException):
+                raise
+            raise ToolException(str(exc)) from exc
 
 
 # ── Toolbox ────────────────────────────────────────────────────────────────────
@@ -816,10 +844,12 @@ class AzureAIProjectToolbox(BaseModel):
 
         Returns:
             List of LangChain ``BaseTool`` instances ready for use with
-            ``create_react_agent`` or any ``ToolNode``.
+            ``create_react_agent`` or any ``ToolNode``. If OAuth consent is required,
+            returns a fallback tool that lists the trusted consent URLs.
 
         Raises:
             ValueError: If ``project_endpoint`` or ``toolbox_name`` is not set.
+            RuntimeError: If OAuth consent is required and no trusted URL is available.
         """
         with self._trace_load("get_tools") as load_span:
             self._validate_required_fields()
@@ -862,7 +892,11 @@ class AzureAIProjectToolbox(BaseModel):
         Provided for consistency with the LangChain async naming convention.
 
         Returns:
-            List of LangChain ``BaseTool`` instances.
+            List of LangChain ``BaseTool`` instances or the OAuth consent fallback tool.
+
+        Raises:
+            ValueError: If ``project_endpoint`` or ``toolbox_name`` is not set.
+            RuntimeError: If OAuth consent is required and no trusted URL is available.
         """
         return await self.get_tools()
 
@@ -1170,6 +1204,8 @@ class AzureAIProjectToolbox(BaseModel):
                     )
 
                 return [oauth_consent_required]
+            if next(_iter_consent_messages(exc), None) is not None:
+                raise RuntimeError(_CONSENT_URL_UNAVAILABLE) from None
             raise
 
         # Ensure tool-call failures become tool messages rather than raising

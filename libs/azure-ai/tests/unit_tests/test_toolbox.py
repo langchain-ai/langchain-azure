@@ -7,6 +7,7 @@ import json
 import sys
 import threading
 import time
+import traceback
 from contextvars import ContextVar
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -265,7 +266,7 @@ class TestAzureAIProjectToolboxTools:
         errors = [
             ("OTHER", "https://example.test/unrelated"),
             ("CONSENT_REQUIRED", first_url),
-            ("CONSENT_REQUIRED", "http://example.test/invalid"),
+            ("CONSENT_REQUIRED", "https://example.test/invalid"),
             ("CONSENT_REQUIRED", second_url),
             ("CONSENT_REQUIRED", first_url),
         ]
@@ -329,17 +330,23 @@ class TestAzureAIProjectToolboxTools:
     @pytest.mark.parametrize(
         "message",
         [
-            "http://example.test/login",
-            "http://example.test/login?redirect_uri=https://app.example.test/callback",
-            "HTTP://example.test/login?redirect_uri=https://app.example.test/callback",
-            '{"errors":[{"error":{"code":"OTHER","message":"https://example.test"}}]}',
-            "https://user@example.test/login",
-            "https://example.test:invalid/login",
-            "https://example.test:65536/login",
+            "http://consent.azure-apim.net/login",
+            "http://example.test/login?redirect_uri=https://consent.azure-apim.net/",
+            "HTTP://example.test/login?redirect_uri=https://consent.azure-apim.net/",
+            '{"errors":[{"error":{"code":"OTHER",'
+            '"message":"https://consent.azure-apim.net/"}}]}',
+            "https://user@consent.azure-apim.net/login",
+            "https://consent.azure-apim.net:invalid/login",
+            "https://consent.azure-apim.net:65536/login",
+            "https://example.test/login",
+            "https://consent.azure-apim.net.example.test/login",
+            "https://notconsent.azure-apihub.net/login",
         ],
     )
-    async def test_loading_rejects_invalid_consent_url(self, message: str) -> None:
-        error = RuntimeError("Consent required")
+    async def test_loading_rejects_invalid_consent_url(
+        self, message: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        error = RuntimeError(message)
         error.error = SimpleNamespace(  # type: ignore[attr-defined]
             code=-32006, message=message
         )
@@ -348,10 +355,13 @@ class TestAzureAIProjectToolboxTools:
         )
         client = SimpleNamespace(get_tools=AsyncMock(side_effect=error))
 
-        with pytest.raises(RuntimeError) as raised:
+        with pytest.raises(
+            RuntimeError, match="did not provide a trusted consent URL"
+        ) as raised:
             await toolbox._fetch_tools(client)
 
-        assert raised.value is error
+        assert "http" not in "".join(traceback.format_exception(raised.value))
+        assert "http" not in caplog.text
 
     @pytest.mark.parametrize("message_format", ["{url}", "Consent required ('{url}')."])
     async def test_nested_consent_survives_tool_execution(
@@ -365,7 +375,11 @@ class TestAzureAIProjectToolboxTools:
         consent = RuntimeError("Consent required")
         consent.error = SimpleNamespace(  # type: ignore[attr-defined]
             code=-32006,
-            message=message_format.format(url=url) + " https://example.test/second",
+            message=(
+                "https://example.test/first "
+                + message_format.format(url=url)
+                + " https://consent.azure-apim.net/last"
+            ),
         )
 
         def fail() -> str:
@@ -383,6 +397,31 @@ class TestAzureAIProjectToolboxTools:
         for result in (wrapped.invoke(call), await wrapped.ainvoke(call)):
             assert result.status == "error"
             assert result.content == url
+
+    async def test_tool_execution_hides_untrusted_consent_url(self) -> None:
+        from langchain_core.tools import StructuredTool
+
+        def fail() -> str:
+            url = "https://example.test/authorize"
+            error = RuntimeError(url)
+            error.error = SimpleNamespace(  # type: ignore[attr-defined]
+                code=-32006, message=url
+            )
+            raise error
+
+        async def afail() -> str:
+            return fail()
+
+        tool = StructuredTool.from_function(
+            func=fail, coroutine=afail, description="Tool requiring OAuth."
+        )
+        wrapped = _ToolboxToolErrorWrapper(tool)
+        call = {"type": "tool_call", "name": tool.name, "args": {}, "id": "call_test"}
+
+        for result in (wrapped.invoke(call), await wrapped.ainvoke(call)):
+            assert result.status == "error"
+            assert "did not provide a trusted consent URL" in result.content
+            assert "https://" not in result.content
 
     def test_tool_wrapper_excludes_wrapped_tool_from_dump_and_repr(self) -> None:
         from langchain_core.tools import tool
