@@ -136,6 +136,11 @@ image IDs. Files with an explicit `detail` and file references that include a
 model protocols, omit file `detail` and use an inline file with a filename or a
 file reference without a filename, subject to model support.
 
+With `ChatAnthropic`, inline base64 file attachments require `application/pdf`.
+Plain-text `input_file` attachments (`text/plain`) are unsupported through the
+hosted Responses converter, including in replayed tool results. Send the
+contents as `input_text` for these requests.
+
 LangGraph message and update streams produce assistant text, tool calls/results,
 and model-provided reasoning summaries, citations, and usage. Custom graph state
 and custom stream events have no default mapping. Models and tools are configured on
