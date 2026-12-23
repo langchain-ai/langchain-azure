@@ -76,7 +76,13 @@ def test_replayed_empty_mime_data_url_round_trips() -> None:
     message = items_to_messages(
         [{"type": "function_call_output", "call_id": "call-1", "output": [attachment]}]
     )[0]
-    assert tool_output(message.content) == [attachment]
+    assert tool_output(message.content) == [
+        {
+            "type": "input_file",
+            "file_data": "data:application/pdf;base64,aGVsbG8=",
+            "filename": "report.pdf",
+        }
+    ]
 
 
 def test_replayed_empty_base64_file_data_round_trips() -> None:

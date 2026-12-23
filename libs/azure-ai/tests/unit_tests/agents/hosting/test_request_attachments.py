@@ -124,11 +124,7 @@ def test_attachments_reach_chat_completions(
             {"type": "document", "source": {"type": "file", "file_id": "file-report"}},
         ),
         (
-            {
-                "type": "input_file",
-                "file_data": "data:application/pdf;base64,aGVsbG8=",
-                "filename": "report.pdf",
-            },
+            {"type": "input_file", "file_data": "aGVsbG8=", "filename": "report.pdf"},
             {
                 "type": "document",
                 "source": {
@@ -277,7 +273,22 @@ def test_explicit_file_mime_reaches_responses_model(mime_type: str) -> None:
 
 
 @pytest.mark.parametrize("file_data", ["aGVsbG8=", "data:;base64,aGVsbG8="])
-@pytest.mark.parametrize("filename", [None, "report.pdf"])
+def test_untyped_pdf_reaches_responses_model_with_inferred_mime(file_data: str) -> None:
+    attachment = {
+        "type": "input_file",
+        "file_data": file_data,
+        "filename": "report.pdf",
+    }
+    item = {"type": "message", "role": "user", "content": [attachment]}
+    model = ChatOpenAI(model="test", api_key=SecretStr("test"), use_responses_api=True)
+    payload = model._get_request_payload(items_to_messages([item]))["input"]
+    assert payload[0]["content"] == [
+        {**attachment, "file_data": "data:application/pdf;base64,aGVsbG8="}
+    ]
+
+
+@pytest.mark.parametrize("file_data", ["aGVsbG8=", "data:;base64,aGVsbG8="])
+@pytest.mark.parametrize("filename", [None, "report.unknownextension", "report.bin"])
 def test_untyped_file_preserves_original_responses_block(
     file_data: str, filename: str | None
 ) -> None:
@@ -473,7 +484,11 @@ def test_http_attachments_survive_second_turn(
     server = ResponsesHostServer(
         graph.compile(checkpointer=InMemorySaver() if checkpointed else None)
     )
-    untyped_attachment = {"type": "input_file", "file_data": "aGVsbG8="}
+    untyped_attachment = {
+        "type": "input_file",
+        "file_data": "aGVsbG8=",
+        "filename": "report.unknownextension",
+    }
     generic_attachment = {
         "type": "input_file",
         "file_data": "data:application/octet-stream;base64,aGVsbG8=",

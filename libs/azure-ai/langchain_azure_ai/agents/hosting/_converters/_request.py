@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import mimetypes
 import re
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Iterable, Sequence, TypeGuard
@@ -270,12 +271,14 @@ def _attachment_to_content_block(part: Any) -> Any:
             block["file_id"] = part["file_id"]
         elif part.get("file_url"):
             block["url"] = part["file_url"]
-        elif isinstance(file_data := part.get("file_data"), str):
-            parsed = _parse_data_url(file_data)
-            if parsed is None or not parsed[0]:
-                # The caller supplies the MIME type for inline attachments.
-                return part
-            mime_type, data = parsed
+        elif isinstance(file_data := part.get("file_data"), str) and file_data:
+            mime_type, data = _parse_data_url(file_data) or ("", file_data)
+            if not mime_type:
+                filename_str = filename if isinstance(filename, str) else ""
+                inferred_mime, _ = mimetypes.guess_type(filename_str)
+                if inferred_mime in (None, "application/octet-stream"):
+                    return part
+                mime_type = inferred_mime
             block.update(mime_type=mime_type, base64=data)
         else:
             return part
