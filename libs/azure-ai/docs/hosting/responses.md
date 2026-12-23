@@ -124,7 +124,23 @@ requires `store=true`; stored background streams support reconnecting with
 `starting_after`. Deleting a response leaves graph checkpoints intact.
 
 The default graph schema requires `messages`. Text, instructions, tool items,
-and Responses-native image/file input are supported with a compatible model.
+and image/file attachments are supported with a compatible model: request image
+URLs and file attachments are converted to LangChain-compatible content blocks
+for downstream models, and tool attachments are converted back to Responses
+parts in the output. Provider capabilities still apply: OpenAI Chat Completions
+does not support file URLs or non-text tool message attachments, and file IDs
+are scoped to the provider that created them. Image `file_id` references remain
+Responses-native because the LangChain OpenAI adapter does not support standard
+image IDs. Files with an explicit `detail` remain Responses-native to preserve
+the rendering option. File URL and ID references preserve their `filename` in
+Responses output and when forwarded to an OpenAI Responses model. For other
+model protocols, omit file `detail` and use a supported attachment source.
+
+With `ChatAnthropic`, inline base64 file attachments require `application/pdf`.
+Plain-text `input_file` attachments (`text/plain`) are unsupported through the
+hosted Responses converter, including in replayed tool results. Send the
+contents as `input_text` for these requests.
+
 LangGraph message and update streams produce assistant text, tool calls/results,
 and model-provided reasoning summaries, citations, and usage. Custom graph state
 and custom stream events have no default mapping. Models and tools are configured on

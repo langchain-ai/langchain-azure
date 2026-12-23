@@ -13,10 +13,12 @@ import pytest
 
 pytest.importorskip("azure.ai.agentserver.responses")
 
+from langchain_anthropic import ChatAnthropic  # noqa: E402
 from langchain_core.messages import AIMessage  # noqa: E402
 from langchain_openai import ChatOpenAI  # noqa: E402
 from langgraph.checkpoint.memory import InMemorySaver  # noqa: E402
 from langgraph.graph import END, START, MessagesState, StateGraph  # noqa: E402
+from openai.types.chat import ChatCompletionMessageParam  # noqa: E402
 from openai.types.responses.response_input_param import ResponseInputParam  # noqa: E402
 from pydantic import SecretStr, TypeAdapter  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
@@ -24,6 +26,9 @@ from starlette.testclient import TestClient  # noqa: E402
 from langchain_azure_ai.agents.hosting import ResponsesHostServer  # noqa: E402
 from langchain_azure_ai.agents.hosting._converters import (  # noqa: E402
     items_to_messages,
+)
+from langchain_azure_ai.agents.hosting._converters._openai import (  # noqa: E402
+    HOSTED_FILE_REFERENCE,
 )
 
 ATTACHMENTS = [
@@ -35,6 +40,11 @@ ATTACHMENTS = [
     {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="},
     {"type": "input_image", "file_id": "file-image", "detail": "auto"},
     {"type": "input_file", "file_url": "https://example.com/report.pdf"},
+    {
+        "type": "input_file",
+        "file_url": "https://example.com/report.pdf",
+        "filename": "report.pdf",
+    },
     {"type": "input_file", "file_id": "file-report", "filename": "report.pdf"},
     {
         "type": "input_file",
@@ -44,10 +54,322 @@ ATTACHMENTS = [
 ]
 
 
+@pytest.mark.parametrize("role", ["user", "tool"])
+@pytest.mark.parametrize(
+    "attachment,expected",
+    [
+        (
+            {"type": "input_image", "image_url": "https://example.com/image.png"},
+            {
+                "type": "image_url",
+                "image_url": {"url": "https://example.com/image.png", "detail": "auto"},
+            },
+        ),
+        (
+            {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,aGVsbG8=",
+                "filename": "report.pdf",
+            },
+            {
+                "type": "file",
+                "file": {
+                    "file_data": "data:application/pdf;base64,aGVsbG8=",
+                    "filename": "report.pdf",
+                },
+            },
+        ),
+        (
+            {"type": "input_file", "file_id": "file-report"},
+            {"type": "file", "file": {"file_id": "file-report"}},
+        ),
+    ],
+)
+def test_attachments_reach_chat_completions(
+    attachment: dict[str, Any], expected: dict[str, Any], role: str
+) -> None:
+    item = (
+        {"type": "function_call_output", "call_id": "call-1", "output": [attachment]}
+        if role == "tool"
+        else {"type": "message", "role": role, "content": [attachment]}
+    )
+    model = ChatOpenAI(model="test", api_key=SecretStr("test"), use_responses_api=False)
+    payload = model._get_request_payload(items_to_messages([item]))
+    if role == "user":
+        TypeAdapter(ChatCompletionMessageParam).validate_python(
+            payload["messages"][0], strict=True
+        )
+    assert payload["messages"][0]["content"] == [expected]
+
+
+@pytest.mark.parametrize(
+    "attachment,expected",
+    [
+        (
+            {"type": "input_image", "image_url": "https://example.com/image.png"},
+            {
+                "type": "image",
+                "source": {"type": "url", "url": "https://example.com/image.png"},
+            },
+        ),
+        (
+            {"type": "input_file", "file_url": "https://example.com/report.pdf"},
+            {
+                "type": "document",
+                "source": {"type": "url", "url": "https://example.com/report.pdf"},
+            },
+        ),
+        (
+            {"type": "input_file", "file_id": "file-report"},
+            {"type": "document", "source": {"type": "file", "file_id": "file-report"}},
+        ),
+        (
+            {"type": "input_file", "file_data": "aGVsbG8=", "filename": "report.pdf"},
+            {
+                "type": "document",
+                "source": {
+                    "type": "base64",
+                    "media_type": "application/pdf",
+                    "data": "aGVsbG8=",
+                },
+            },
+        ),
+        (
+            {
+                "type": "input_image",
+                "image_url": "DATA:image/png;charset=utf-8;BASE64,aGVsbG8=",
+            },
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": "aGVsbG8=",
+                },
+            },
+        ),
+    ],
+)
+def test_attachments_reach_anthropic(
+    attachment: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    messages = items_to_messages(
+        [{"type": "message", "role": "user", "content": [attachment]}]
+    )
+    model = ChatAnthropic(model="test", api_key=SecretStr("test"))
+    assert model._get_request_payload(messages)["messages"][0]["content"] == [expected]
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+@pytest.mark.parametrize(
+    ("attachment", "media_type"),
+    [
+        (
+            {"type": "input_image", "image_url": "data:image/png;base64,+%2F8%3D"},
+            "image/png",
+        ),
+        (
+            {"type": "input_file", "file_data": "data:application/pdf;base64,+%2F8%3D"},
+            "application/pdf",
+        ),
+    ],
+)
+def test_percent_encoded_base64_reaches_anthropic(
+    attachment: dict[str, Any], media_type: str, role: str
+) -> None:
+    if role == "tool":
+        items = [
+            {
+                "type": "function_call",
+                "call_id": "call-1",
+                "name": "inspect",
+                "arguments": "{}",
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call-1",
+                "output": [attachment],
+            },
+        ]
+    else:
+        items = [{"type": "message", "role": role, "content": [attachment]}]
+    model = ChatAnthropic(model="test", api_key=SecretStr("test"))
+    content = model._get_request_payload(items_to_messages(items))["messages"][-1][
+        "content"
+    ]
+    block = content[0]["content"][0] if role == "tool" else content[0]
+    assert block["source"] == {
+        "type": "base64",
+        "media_type": media_type,
+        "data": "+/8=",
+    }
+
+
+@pytest.mark.parametrize(
+    "attachment,expected_mime,expected_base64",
+    [
+        (
+            {
+                "type": "input_file",
+                "file_data": "data:text/plain;charset=utf-8;base64,aGVsbG8=",
+                "filename": "notes.txt",
+            },
+            "text/plain",
+            "aGVsbG8=",
+        ),
+        (
+            {
+                "type": "input_file",
+                "file_data": "data:;base64,aGVsbG8=",
+                "filename": "report.pdf",
+            },
+            "application/pdf",
+            "aGVsbG8=",
+        ),
+        (
+            {"type": "input_file", "file_data": "data:;base64,aGVsbG8="},
+            "application/octet-stream",
+            "aGVsbG8=",
+        ),
+        (
+            {
+                "type": "input_file",
+                "file_data": "DATA:application/pdf;BASE64,aGVsbG8=",
+                "filename": "report.pdf",
+            },
+            "application/pdf",
+            "aGVsbG8=",
+        ),
+        (
+            {
+                "type": "input_file",
+                "file_data": "data:text/plain,hello%20world",
+                "filename": "notes.txt",
+            },
+            "text/plain",
+            "aGVsbG8gd29ybGQ=",
+        ),
+        (
+            {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,",
+                "filename": "empty.pdf",
+            },
+            "application/pdf",
+            "",
+        ),
+    ],
+)
+def test_file_data_url_mime_normalization(
+    attachment: dict[str, Any], expected_mime: str, expected_base64: str
+) -> None:
+    messages = items_to_messages(
+        [{"type": "message", "role": "user", "content": [attachment]}]
+    )
+    assert isinstance(messages[0].content, list)
+    block = messages[0].content[0]
+    assert isinstance(block, dict)
+    assert block["mime_type"] == expected_mime
+    assert block["base64"] == expected_base64
+
+
+@pytest.mark.parametrize(
+    "attachment",
+    [
+        {
+            "type": "input_image",
+            "image_url": "https://example.com/chart.png",
+            "detail": "auto",
+            "prompt_cache_breakpoint": {"mode": "explicit"},
+        },
+        {
+            "type": "input_file",
+            "file_id": "file-report",
+            "prompt_cache_breakpoint": {"mode": "explicit"},
+        },
+    ],
+)
+def test_prompt_cache_breakpoint_survives_responses_payload(
+    attachment: dict[str, Any],
+) -> None:
+    messages = items_to_messages(
+        [{"type": "message", "role": "user", "content": [attachment]}]
+    )
+    model = ChatOpenAI(model="test", api_key=SecretStr("test"), use_responses_api=True)
+    payload = model._get_request_payload(messages)["input"]
+    TypeAdapter(ResponseInputParam).validate_python(payload, strict=True)
+    assert payload[0]["content"] == [attachment]
+
+
+@pytest.mark.parametrize("detail", [None, ""])
+def test_preserved_input_image_normalizes_empty_detail(detail: Any) -> None:
+    item = {"type": "input_image", "file_id": "file-image", "detail": detail}
+    messages = items_to_messages(
+        [{"type": "message", "role": "user", "content": [item]}]
+    )
+    assert messages[0].content == [
+        {"type": "input_image", "file_id": "file-image", "detail": "auto"}
+    ]
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+@pytest.mark.parametrize(
+    "file_source",
+    [
+        {"file_data": "data:application/pdf;base64,aGVsbG8="},
+        {"file_url": "https://example.com/report.pdf"},
+        {"file_id": "file-report"},
+    ],
+)
+def test_file_detail_survives_responses_payload(
+    file_source: dict[str, str], role: str
+) -> None:
+    attachment = {
+        "type": "input_file",
+        "detail": "high",
+        "filename": "report.pdf",
+        **file_source,
+    }
+    item = (
+        {"type": "function_call_output", "call_id": "call-1", "output": [attachment]}
+        if role == "tool"
+        else {"type": "message", "role": role, "content": [attachment]}
+    )
+    model = ChatOpenAI(model="test", api_key=SecretStr("test"), use_responses_api=True)
+    payload = model._get_request_payload(items_to_messages([item]))["input"]
+    TypeAdapter(ResponseInputParam).validate_python(payload, strict=True)
+    assert payload[0]["output" if role == "tool" else "content"] == [attachment]
+
+
 def expected_attachment(attachment: dict[str, Any]) -> dict[str, Any]:
     result = deepcopy(attachment)
     if result["type"] == "input_image":
         result.setdefault("detail", "auto")
+    return result
+
+
+def expected_message_attachment(attachment: dict[str, Any]) -> dict[str, Any]:
+    if attachment.get("image_url"):
+        return {
+            "type": "image_url",
+            "image_url": {
+                "url": attachment["image_url"],
+                "detail": attachment.get("detail", "auto"),
+            },
+        }
+    if attachment["type"] == "input_image":
+        return expected_attachment(attachment)
+    result: dict[str, Any] = {"type": "file"}
+    if "filename" in attachment:
+        result["extras"] = {"filename": attachment["filename"]}
+        if attachment.get("file_id") or attachment.get("file_url"):
+            result["extras"][HOSTED_FILE_REFERENCE] = True
+    if "file_id" in attachment:
+        result["file_id"] = attachment["file_id"]
+    elif "file_url" in attachment:
+        result["url"] = attachment["file_url"]
+    else:
+        result.update(mime_type="application/pdf", base64="aGVsbG8=")
     return result
 
 
@@ -96,7 +418,7 @@ def test_assistant_attachments_preserve_role_and_content_in_graph_input(
     assert len(messages) == 1
     assert isinstance(messages[0], AIMessage)
     expected = [{"type": "text", "text": "prior context"}] if with_text else []
-    assert messages[0].content == [*expected, expected_attachment(attachment)]
+    assert messages[0].content == [*expected, expected_message_attachment(attachment)]
     assert isinstance(messages[0].content, list)
     assert isinstance(messages[0].content[-1], dict)
     messages[0].content[-1]["file_id"] = "changed"
@@ -169,7 +491,7 @@ def test_http_attachments_survive_second_turn(
     assert first["status"] == second["status"] == "completed"
     expected = [
         {"type": "text", "text": "Inspect attachments"},
-        *[expected_attachment(part) for part in ATTACHMENTS],
+        *[expected_message_attachment(part) for part in ATTACHMENTS],
     ]
     assert captured[0][0].content == expected
     assert captured[1][0].content == expected

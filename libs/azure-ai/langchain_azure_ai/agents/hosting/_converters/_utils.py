@@ -69,7 +69,7 @@ def extract_text(content: Any) -> str:
 
 
 def tool_output(content: Any) -> Any:
-    """Preserve Responses-native tool attachments instead of extracting only text.
+    """Convert tool attachments to Responses parts instead of extracting only text.
 
     Args:
         content: Model-visible tool content, excluding application artifacts.
@@ -77,20 +77,109 @@ def tool_output(content: Any) -> Any:
     Returns:
         Text for text-only results, or ordered Responses text/image/file parts.
     """
-    if not isinstance(content, list) or not any(
-        isinstance(part, dict) and part.get("type") in {"input_image", "input_file"}
-        for part in content
-    ):
+    if not isinstance(content, list):
         return extract_text(content)
-    parts = []
+    parts: list[dict[str, Any]] = []
+    has_attachment = False
     for part in deepcopy(content):
-        if isinstance(part, dict) and part.get("type") in {"input_image", "input_file"}:
-            if part["type"] == "input_image":
-                part.setdefault("detail", "auto")
-            parts.append(part)
+        attachment = _tool_attachment(part)
+        if attachment is not None:
+            has_attachment = True
+            parts.append(attachment)
         elif text := extract_text([part]):
             parts.append({"type": "input_text", "text": text})
-    return parts
+    return parts if has_attachment else extract_text(content)
+
+
+def _tool_attachment(part: Any) -> dict[str, Any] | None:
+    if not isinstance(part, dict):
+        return None
+    kind = part.get("type")
+    if kind in {"input_image", "input_file"}:
+        if kind == "input_image":
+            part["detail"] = part.get("detail") or "auto"
+        return part
+    if kind == "image_url":
+        image = part.get("image_url")
+        if isinstance(image, str) and image:
+            image_result: dict[str, Any] = {
+                "type": "input_image",
+                "image_url": image,
+                "detail": part.get("detail") or "auto",
+            }
+        elif isinstance(image, dict) and image.get("url"):
+            image_result = {
+                "type": "input_image",
+                "image_url": image["url"],
+                "detail": image.get("detail") or "auto",
+            }
+        else:
+            return None
+        if part.get("prompt_cache_breakpoint") is not None:
+            image_result["prompt_cache_breakpoint"] = part["prompt_cache_breakpoint"]
+        return image_result
+    if kind == "file" and isinstance(part.get("file"), dict):
+        file_part = part["file"]
+        result: dict[str, Any] = {"type": "input_file"}
+        if file_id := file_part.get("file_id"):
+            result["file_id"] = file_id
+        elif file_url := file_part.get("file_url") or file_part.get("url"):
+            if isinstance(file_url, str) and file_url.lower().startswith("data:"):
+                result["file_data"] = file_url
+            else:
+                result["file_url"] = file_url
+        elif file_data := file_part.get("file_data"):
+            result["file_data"] = file_data
+        else:
+            return None
+        if filename := file_part.get("filename"):
+            result["filename"] = filename
+        breakpoint_value = part.get("prompt_cache_breakpoint")
+        if breakpoint_value is None:
+            breakpoint_value = file_part.get("prompt_cache_breakpoint")
+        if breakpoint_value is not None:
+            result["prompt_cache_breakpoint"] = breakpoint_value
+        return result
+    if kind not in {"image", "file"}:
+        return None
+    raw_extras = part.get("extras")
+    extras = raw_extras if isinstance(raw_extras, dict) else {}
+    raw_metadata = part.get("metadata")
+    metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
+    result = {"type": f"input_{kind}"}
+    file_id = part.get("file_id") or (
+        part.get("id") if part.get("source_type") == "id" else None
+    )
+    raw_data = part.get("base64")
+    if raw_data is None:
+        raw_data = part.get("data")
+    if file_id:
+        result["file_id"] = file_id
+    elif url := part.get("url"):
+        if kind == "image":
+            result["image_url"] = url
+        elif isinstance(url, str) and url.lower().startswith("data:"):
+            result["file_data"] = url
+        else:
+            result["file_url"] = url
+    elif isinstance(raw_data, str) and part.get("mime_type"):
+        result["image_url" if kind == "image" else "file_data"] = (
+            f"data:{part['mime_type']};base64,{raw_data}"
+        )
+    else:
+        return None
+    if kind == "image":
+        result["detail"] = extras.get("detail") or metadata.get("detail") or "auto"
+    elif filename := (
+        part.get("filename") or extras.get("filename") or metadata.get("filename")
+    ):
+        result["filename"] = filename
+    breakpoint_value = part.get("prompt_cache_breakpoint")
+    if breakpoint_value is None:
+        breakpoint_value = extras.get("prompt_cache_breakpoint")
+    if breakpoint_value is not None:
+        result["prompt_cache_breakpoint"] = breakpoint_value
+    return result
 
 
 def extract_reasoning_summary_fragments(content: Any) -> list[str]:
