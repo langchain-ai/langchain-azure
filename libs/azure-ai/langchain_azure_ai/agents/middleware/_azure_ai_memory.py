@@ -137,10 +137,10 @@ def _map_message_to_memory_item(
     if target_role is None:
         return None
 
-    content = (
-        message.content if isinstance(message.content, str) else str(message.content)
+    # Foundry Memory rejects items without ``"type": "message"``.
+    return EasyInputMessageParam(
+        type="message", content=str(message.text), role=target_role
     )
-    return EasyInputMessageParam(content=content, role=target_role)
 
 
 @experimental()

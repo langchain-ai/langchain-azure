@@ -148,7 +148,6 @@ llm = ChatOpenAI(
     base_url=os.environ["AZURE_OPENAI_ENDPOINT"],
     api_key=get_api_key(),
     model=os.environ["AZURE_OPENAI_DEPLOYMENT"],
-    temperature=0.7,
 )
 
 

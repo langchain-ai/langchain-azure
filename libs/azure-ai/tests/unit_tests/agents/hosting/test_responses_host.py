@@ -31,9 +31,14 @@ from azure.ai.agentserver.responses.models import (
     MessageContentInputTextContent,
     ResponseObject,
 )
+from langchain_core.language_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
-from langgraph.types import Command, Interrupt
+from langgraph.cache.memory import InMemoryCache
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import CachePolicy, Command, Interrupt, Send, interrupt
 from starlette.testclient import TestClient
 from starlette.types import Message
 
@@ -1264,6 +1269,272 @@ def test_store_false_continuation_without_checkpointer_preserves_parent(
         assert retained_parent.json()["output"] == parent["output"]
 
 
+def _message_like_graph(*nodes: Any) -> CompiledStateGraph:
+    builder = StateGraph(MessagesState)
+    builder.add_sequence([(f"node_{i}", node) for i, node in enumerate(nodes)])
+    builder.add_edge(START, "node_0")
+    return builder.compile()
+
+
+def _create_response(client: TestClient, **request: Any) -> dict[str, Any]:
+    resp = client.post("/responses", json=request)
+    assert resp.status_code == 200, resp.text
+    if not request["stream"]:
+        return resp.json()
+    kind, payload = _parse_sse(resp.text)[-1]
+    assert kind == "response.completed", resp.text
+    return payload["response"]
+
+
+def _output_items(response: dict[str, Any]) -> list[tuple[str, str]]:
+    return [
+        (
+            item["type"],
+            "".join(part["text"] for part in item["content"])
+            if item["type"] == "message"
+            else item["call_id"],
+        )
+        for item in response["output"]
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_output_text_blocks_in_message_like_values_are_emitted(
+    streaming: bool,
+) -> None:
+    def output_text(text: str) -> list[str | dict[str, Any]]:
+        return [{"type": "output_text", "text": text}]
+
+    def node(state: MessagesState) -> dict[str, Any]:
+        first = AIMessage(content=output_text("first text block"))
+        second = {"role": "assistant", "content": output_text("second text block")}
+        return {"messages": [second, first]}
+
+    with _client(ResponsesHostServer(_message_like_graph(node))) as client:
+        response = _create_response(client, input="hi", stream=streaming)
+
+    assert _output_items(response) == [
+        ("message", "first text block"),
+        ("message", "second text block"),
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_message_like_history_without_checkpointer_is_not_emitted_again(
+    streaming: bool,
+) -> None:
+    """Nodes can return messages of an earlier turn, or of an earlier node, as
+    dicts that keep their ids."""
+
+    def answer(state: MessagesState) -> dict[str, Any]:
+        turn = sum(message.type == "human" for message in state["messages"])
+        call = {"name": "get_weather", "id": f"call_{turn}", "args": {}}
+        history = [message.model_dump() for message in state["messages"]]
+        return {
+            "messages": [
+                *history,
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "content": "sunny", "tool_call_id": call["id"]},
+                {"role": "assistant", "content": f"reply {turn}"},
+            ]
+        }
+
+    def replay(state: MessagesState) -> dict[str, Any]:
+        return {"messages": [message.model_dump() for message in state["messages"]]}
+
+    with _client(ResponsesHostServer(_message_like_graph(answer, replay))) as client:
+        first = _create_response(client, input="hi", stream=streaming)
+        second = _create_response(
+            client,
+            input="again",
+            stream=streaming,
+            previous_response_id=first["id"],
+        )
+
+    for turn, response in enumerate([first, second], start=1):
+        assert _output_items(response) == [
+            ("function_call", f"call_{turn}"),
+            ("function_call_output", f"call_{turn}"),
+            ("message", f"reply {turn}"),
+        ]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_call_id_reused_in_a_later_turn_without_checkpointer_is_emitted(
+    streaming: bool,
+) -> None:
+    """Only the tool items of an earlier message are history."""
+
+    def agent(state: MessagesState) -> dict[str, Any]:
+        turn = sum(message.type == "human" for message in state["messages"])
+        call = {"name": "get_weather", "id": "call_1", "args": {}}
+        return {
+            "messages": [
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "content": "sunny", "tool_call_id": call["id"]},
+                {"role": "assistant", "content": f"reply {turn}"},
+            ]
+        }
+
+    with _client(ResponsesHostServer(_message_like_graph(agent))) as client:
+        first = _create_response(client, input="hi", stream=streaming)
+        second = _create_response(
+            client,
+            input="again",
+            stream=streaming,
+            previous_response_id=first["id"],
+        )
+
+    for turn, response in enumerate([first, second], start=1):
+        assert _output_items(response) == [
+            ("function_call", "call_1"),
+            ("function_call_output", "call_1"),
+            ("message", f"reply {turn}"),
+        ]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_parallel_message_like_reply_matching_streamed_text_is_emitted(
+    streaming: bool,
+) -> None:
+    """Parallel runs of a node can give the same reply, one streamed by a model
+    and one returned as a tuple."""
+    history: list[list[Any]] = []
+    streamed = asyncio.Event()
+
+    def start(state: MessagesState) -> dict[str, Any]:
+        history.append([m.text for m in state["messages"] if m.type == "ai"])
+        return {}
+
+    async def worker(state: dict[str, Any]) -> dict[str, Any]:
+        if state["use_model"]:
+            model = GenericFakeChatModel(messages=iter([AIMessage(content="same")]))
+            reply = await model.ainvoke("hi")
+            streamed.set()
+            # Let the other run finish first.
+            await asyncio.sleep(0.05)
+            return {"messages": [reply]}
+        await streamed.wait()
+        return {"messages": [("assistant", "same")]}
+
+    def fan_out(state: MessagesState) -> list[Send]:
+        return [Send("worker", {"use_model": value}) for value in (True, False)]
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("start", start)
+    builder.add_node("worker", cast(Any, worker))
+    builder.add_edge(START, "start")
+    builder.add_conditional_edges("start", fan_out, ["worker"])
+    with _client(ResponsesHostServer(builder.compile())) as client:
+        first = _create_response(client, input="hi", stream=streaming)
+        _create_response(
+            client,
+            input="again",
+            stream=streaming,
+            previous_response_id=first["id"],
+        )
+
+    assert _output_items(first) == [("message", "same"), ("message", "same")]
+    assert history == [[], ["same", "same"]]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_message_like_reply_is_not_repeated_when_a_parallel_run_resumes(
+    streaming: bool,
+) -> None:
+    """LangGraph sends the update of a finished run again on resume."""
+
+    def worker(state: dict[str, Any]) -> dict[str, Any]:
+        if state["ask"]:
+            return {"messages": [("assistant", interrupt("question"))]}
+        call = {"name": "get_weather", "id": "call_1", "args": {}}
+        return {
+            "messages": [
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "content": "sunny", "tool_call_id": call["id"]},
+                ("assistant", "finished"),
+            ]
+        }
+
+    def fan_out(state: MessagesState) -> list[Send]:
+        return [Send("worker", {"ask": value}) for value in (False, True)]
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("worker", cast(Any, worker))
+    builder.add_conditional_edges(START, fan_out, ["worker"])
+    graph = builder.compile(checkpointer=InMemorySaver())
+    with _client(ResponsesHostServer(graph)) as client:
+        first = _create_response(client, input="hi", stream=streaming)
+        call_id = next(
+            item["call_id"]
+            for item in first["output"]
+            if item["type"] == "function_call" and item["call_id"] != "call_1"
+        )
+        second = _create_response(
+            client,
+            input=[
+                {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": json.dumps({"resume": "answer"}),
+                }
+            ],
+            stream=streaming,
+            previous_response_id=first["id"],
+        )
+
+    assert _output_items({"output": first["output"][:3]}) == [
+        ("function_call", "call_1"),
+        ("function_call_output", "call_1"),
+        ("message", "finished"),
+    ]
+    assert _output_items(second) == [("message", "answer")]
+
+
+def test_message_like_reply_from_node_cache_is_emitted() -> None:
+    """A node cache hit is a new reply, although its update is marked cached."""
+
+    def agent(state: MessagesState) -> dict[str, Any]:
+        return {"messages": [("assistant", "hello")]}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node(
+        "agent", agent, cache_policy=CachePolicy(key_func=lambda *_: "key")
+    )
+    builder.add_edge(START, "agent")
+    graph = builder.compile(checkpointer=InMemorySaver(), cache=InMemoryCache())
+    with _client(ResponsesHostServer(graph)) as client:
+        responses = [
+            _create_response(client, input="hi", stream=False) for _ in range(2)
+        ]
+
+    assert [_output_items(response) for response in responses] == [
+        [("message", "hello")]
+    ] * 2
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_message_like_reply_matching_text_of_routing_step_is_emitted(
+    streaming: bool,
+) -> None:
+    """A routing-only step streams text without writing to the state."""
+    replies = iter(["draft"])
+
+    def agent(state: MessagesState) -> Command:
+        if text := next(replies, None):
+            GenericFakeChatModel(messages=iter([AIMessage(content=text)])).invoke("hi")
+            return Command(goto="agent")
+        return Command(goto=END, update={"messages": [("assistant", "draft")]})
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("agent", agent, destinations=("agent", END))
+    builder.add_edge(START, "agent")
+    with _client(ResponsesHostServer(builder.compile())) as client:
+        response = _create_response(client, input="hi", stream=streaming)
+
+    assert _output_items(response) == [("message", "draft"), ("message", "draft")]
+
+
 @pytest.mark.parametrize("store", [None, True])
 def test_non_streaming_request_returns_completed_response(store: bool | None) -> None:
     server = ResponsesHostServer(make_echo_graph())
@@ -1777,10 +2048,19 @@ async def test_handle_create_checkpoints_admission_before_config_resolution() ->
     await cast(AsyncGenerator[object, None], events).aclose()
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        ResponsesServerOptions(resilient_background=True),
+        ResponsesServerOptions(steerable_conversations=True),
+    ],
+    ids=["resilient", "steering"],
+)
 async def test_handle_create_persists_conversation_checkpoint(
+    options: ResponsesServerOptions,
     foundry_state_stores: dict[str, dict[str, Any]],
 ) -> None:
-    server = ResponsesHostServer(make_checkpointed_echo_graph())
+    server = ResponsesHostServer(make_checkpointed_echo_graph(), options=options)
 
     _ = [
         event
@@ -1799,6 +2079,21 @@ async def test_handle_create_persists_conversation_checkpoint(
         checkpoint["checkpoint_id"],
         str,
     )
+
+
+async def test_one_shot_response_skips_conversation_chain_store(
+    foundry_state_stores: dict[str, dict[str, Any]],
+) -> None:
+    server = ResponsesHostServer(make_checkpointed_echo_graph())
+    context = _context(conversation_id=None, conversation_chain_id="resp-current")
+
+    _ = [
+        event
+        async for event in server.handle_create(_request(), context, asyncio.Event())
+    ]
+
+    # Follow-ups use the checkpoint saved with this response instead.
+    assert foundry_state_stores == {}
 
 
 @pytest.mark.parametrize("checkpointed", [False, True])
@@ -2938,12 +3233,18 @@ def test_previous_response_continues_chain_saved_by_earlier_release(
     server = _make_transcript_server()
     with _client(server) as client:
         first = _post_turn(client, "first")
-        root_store = _state_store_name(first["id"])
-        root_reference = dict(foundry_state_stores[root_store])
-        second = _post_turn(client, "second", first)
+        first_state = server._graph.get_state(
+            {"configurable": {"thread_id": first["id"]}}
+        )
         # Earlier releases saved each turn under its own response ID, so the root
         # entry still names the first turn.
-        foundry_state_stores[root_store] = root_reference
+        _seed_conversation_checkpoint(
+            foundry_state_stores,
+            first["id"],
+            thread_id=first["id"],
+            checkpoint_id=first_state.config["configurable"]["checkpoint_id"],
+        )
+        second = _post_turn(client, "second", first)
         third = _post_turn(client, "third", second)
 
     assert _turn_text(third) == "first|second|third"
@@ -3344,3 +3645,397 @@ async def test_responses_host_tracer_end_to_end_conversation_id() -> None:
         (span.attributes or {}).get(Attrs.CONVERSATION_ID) == "custom-override-conv"
         for span in spans_custom
     )
+
+
+def _httpx_response(status_code: int) -> Any:
+    import httpx
+
+    return httpx.Response(
+        status_code,
+        request=httpx.Request("POST", "https://example.invalid/v1/responses"),
+    )
+
+
+def test_map_responses_error_is_allowlisted_static_and_schema_valid() -> None:
+    import anthropic
+    import openai
+    from azure.core.exceptions import HttpResponseError
+    from langchain_core.exceptions import ContextOverflowError
+    from openai.types.responses import ResponseError
+    from pydantic import BaseModel, ValidationError
+
+    from langchain_azure_ai.agents.hosting._responses_host import _map_responses_error
+    from langchain_azure_ai.agents.hosting._storage.state_store_factory import (
+        _CleanupTimeoutError,
+    )
+
+    secret = "SECRET-RESPONSES-999"
+
+    class _AdapterOverflowError(ContextOverflowError, openai.BadRequestError):
+        pass
+
+    class _SecretModel(BaseModel):
+        count: int
+
+    try:
+        _SecretModel(count=secret)  # type: ignore[arg-type]
+    except ValidationError as exc:
+        validation_err = exc
+    else:
+        raise AssertionError("Expected ValidationError")
+
+    azure_429 = HttpResponseError(message=secret)
+    azure_429.status_code = 429
+    azure_401 = HttpResponseError(message=secret)
+    azure_401.status_code = 401
+
+    cases: list[tuple[Exception, str, str]] = [
+        (
+            ContextOverflowError(secret),
+            "invalid_prompt",
+            "The request exceeds the model's context limit.",
+        ),
+        (
+            _AdapterOverflowError(
+                secret, response=_httpx_response(400), body={"code": "other"}
+            ),
+            "invalid_prompt",
+            "The request exceeds the model's context limit.",
+        ),
+        (
+            openai.BadRequestError(
+                secret,
+                response=_httpx_response(400),
+                body={"code": "context_length_exceeded", "message": secret},
+            ),
+            "invalid_prompt",
+            "The request exceeds the model's context limit.",
+        ),
+        (
+            openai.BadRequestError(
+                secret,
+                response=_httpx_response(400),
+                body={"code": "content_filter", "message": secret},
+            ),
+            "invalid_prompt",
+            "The model provider blocked the request under its content policy.",
+        ),
+        (
+            openai.BadRequestError(
+                secret,
+                response=_httpx_response(400),
+                body={"code": "unsupported_value", "message": secret},
+            ),
+            "server_error",
+            "An internal error occurred.",
+        ),
+        (
+            openai.RateLimitError(
+                secret,
+                response=_httpx_response(429),
+                body={"code": "rate_limit_exceeded", "message": secret},
+            ),
+            "rate_limit_exceeded",
+            "An upstream service rate limit was exceeded.",
+        ),
+        (
+            anthropic.RateLimitError(
+                secret,
+                response=_httpx_response(429),
+                body={"error": {"message": secret}},
+            ),
+            "rate_limit_exceeded",
+            "An upstream service rate limit was exceeded.",
+        ),
+        (
+            azure_429,
+            "rate_limit_exceeded",
+            "An upstream service rate limit was exceeded.",
+        ),
+        (azure_401, "server_error", "An internal error occurred."),
+        (validation_err, "server_error", "An internal error occurred."),
+        (TimeoutError(secret), "server_error", "An internal error occurred."),
+        (
+            _CleanupTimeoutError("graph_iterator"),
+            "server_error",
+            "An internal error occurred.",
+        ),
+        (RuntimeError(secret), "server_error", "An internal error occurred."),
+    ]
+    for case_exc, expected_code, expected_message in cases:
+        code, message = _map_responses_error(case_exc)
+        assert (code, message) == (expected_code, expected_message)
+        assert secret not in message
+        assert "graph_iterator" not in message
+        assert (
+            ResponseError.model_validate({"code": code, "message": message}).code
+            == expected_code
+        )
+
+
+@pytest.mark.parametrize(
+    ("stream", "error_kind", "expected_code", "expected_message"),
+    [
+        (
+            True,
+            "rate_limit",
+            "rate_limit_exceeded",
+            "An upstream service rate limit was exceeded.",
+        ),
+        (
+            False,
+            "context_overflow",
+            "invalid_prompt",
+            "The request exceeds the model's context limit.",
+        ),
+    ],
+    ids=["stream-rate-limit", "sync-context-overflow"],
+)
+def test_http_responses_maps_mid_stream_and_sync_errors_without_leaking(
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    error_kind: str,
+    expected_code: str,
+    expected_message: str,
+) -> None:
+    import openai
+    from langchain_core.exceptions import ContextOverflowError
+    from langchain_core.messages import AIMessageChunk
+    from openai.types.responses import ResponseError
+
+    secret = "SECRET-RESPONSES-PAYLOAD-42"
+    exc_map: dict[str, Exception] = {
+        "rate_limit": openai.RateLimitError(
+            secret,
+            response=_httpx_response(429),
+            body={"code": "rate_limit_exceeded", "message": secret},
+        ),
+        "context_overflow": ContextOverflowError(secret),
+    }
+    server = ResponsesHostServer(make_echo_graph())
+
+    async def failing_stream(*_: Any, **__: Any) -> AsyncGenerator[Any, None]:
+        yield "messages", (AIMessageChunk(content="partial ", id="msg-mid"), {})
+        raise exc_map[error_kind]
+
+    monkeypatch.setattr(server.graph, "astream", failing_stream)
+
+    with _client(server) as client:
+        resp = client.post(
+            "/responses",
+            json={"input": "hi", "stream": stream, "model": "test"},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert secret not in resp.text
+
+    if stream:
+        events = _parse_sse(resp.text)
+        types = [event_type for event_type, _ in events]
+        assert "response.created" in types
+        assert "response.output_text.delta" in types
+        terminals = [
+            payload
+            for event_type, payload in events
+            if event_type
+            in {"response.completed", "response.failed", "response.incomplete"}
+        ]
+        assert len(terminals) == 1
+        assert terminals[0]["type"] == "response.failed"
+        error_payload = terminals[0]["response"]["error"]
+    else:
+        payload = resp.json()
+        assert payload["status"] == "failed"
+        error_payload = payload["error"]
+
+    validated = ResponseError.model_validate(error_payload)
+    assert validated.code == expected_code
+    assert validated.message == expected_message
+
+
+@pytest.mark.parametrize("failing_step", ["emit_in_progress", "checkpoint"])
+async def test_handle_create_guards_post_created_setup_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    failing_step: str,
+) -> None:
+    import openai
+
+    secret = "SECRET-SETUP-ERR"
+    server = ResponsesHostServer(make_echo_graph())
+    original_new_stream = server._new_stream
+
+    def _patched_stream(request: Any, context: Any) -> Any:
+        event_stream = original_new_stream(request, context)
+
+        def _boom(*_: Any, **__: Any) -> Any:
+            raise openai.RateLimitError(
+                secret,
+                response=_httpx_response(429),
+                body={"code": "rate_limit_exceeded", "message": secret},
+            )
+
+        monkeypatch.setattr(event_stream, failing_step, _boom)
+        return event_stream
+
+    monkeypatch.setattr(server, "_new_stream", _patched_stream)
+    events = [
+        event
+        async for event in server._handle_create_async_gen(
+            _request(), _context(), asyncio.Event()
+        )
+    ]
+    assert events[0]["type"] == "response.created"
+    assert events[-1]["type"] == "response.failed"
+    assert events[-1]["response"]["error"] == {
+        "code": "rate_limit_exceeded",
+        "message": "An upstream service rate limit was exceeded.",
+    }
+    assert secret not in json.dumps(events)
+
+
+async def test_handle_create_emits_sanitized_failed_when_emit_completed_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "SECRET-COMPLETE-FAIL"
+    server = ResponsesHostServer(make_echo_graph())
+    original_new_stream = server._new_stream
+
+    def _patched_stream(request: Any, context: Any) -> Any:
+        event_stream = original_new_stream(request, context)
+
+        def _boom(*_: Any, **__: Any) -> Any:
+            raise RuntimeError(secret)
+
+        monkeypatch.setattr(event_stream, "emit_completed", _boom)
+        return event_stream
+
+    monkeypatch.setattr(server, "_new_stream", _patched_stream)
+    events = [
+        event
+        async for event in server._handle_create_async_gen(
+            _request(), _context(), asyncio.Event()
+        )
+    ]
+    terminals = [
+        event
+        for event in events
+        if isinstance(event, dict)
+        and event.get("type") in {"response.completed", "response.failed"}
+    ]
+    assert len(terminals) == 1
+    assert terminals[0]["type"] == "response.failed"
+    assert terminals[0]["response"]["error"] == {
+        "code": "server_error",
+        "message": "An internal error occurred.",
+    }
+    assert all(
+        secret not in json.dumps(event) for event in events if isinstance(event, dict)
+    )
+
+
+async def test_handle_create_does_not_retry_failing_emit_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = ResponsesHostServer(make_echo_graph())
+    original_new_stream = server._new_stream
+    emit_failed_calls = 0
+
+    def _patched_stream(request: Any, context: Any) -> Any:
+        event_stream = original_new_stream(request, context)
+
+        def _boom(*_: Any, **__: Any) -> Any:
+            nonlocal emit_failed_calls
+            emit_failed_calls += 1
+            raise RuntimeError("emit_failed broken")
+
+        monkeypatch.setattr(event_stream, "emit_failed", _boom)
+        return event_stream
+
+    cancel = asyncio.Event()
+    context = _context()
+
+    async def _cancelling_stream(*_: Any, **__: Any) -> AsyncGenerator[Any, None]:
+        context.client_cancelled = True
+        cancel.set()
+        if False:  # pragma: no cover
+            yield None
+
+    monkeypatch.setattr(server, "_new_stream", _patched_stream)
+    monkeypatch.setattr(server.graph, "astream", _cancelling_stream)
+
+    with pytest.raises(RuntimeError, match="emit_failed broken"):
+        _ = [
+            event
+            async for event in server._handle_create_async_gen(
+                _request(), context, cancel
+            )
+        ]
+
+    assert emit_failed_calls == 1
+
+
+@pytest.mark.parametrize("failing_cleanup", ["handler_iterator", "state_store"])
+async def test_handle_create_async_gen_suppresses_post_terminal_cleanup_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    failing_cleanup: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from azure.ai.agentserver.core.storage import FoundryStateStore
+
+    from langchain_azure_ai.agents.hosting._storage import get_state_store
+
+    store_close = AsyncMock(
+        side_effect=(
+            RuntimeError("SECRET-STORE-CLOSE-URL")
+            if failing_cleanup == "state_store"
+            else None
+        )
+    )
+    store = SimpleNamespace(get=AsyncMock(), aclose=store_close)
+    monkeypatch.setattr(
+        FoundryStateStore, "get_or_create", AsyncMock(return_value=store)
+    )
+    server = ResponsesHostServer(make_echo_graph())
+
+    class _TerminalStream:
+        def __init__(self) -> None:
+            self._items = [
+                {"type": "response.created", "response": {"status": "in_progress"}},
+                {"type": "response.completed", "response": {"status": "completed"}},
+            ]
+            self._index = 0
+
+        def __aiter__(self) -> "_TerminalStream":
+            return self
+
+        async def __anext__(self) -> dict[str, Any]:
+            if self._index == 0:
+                async with get_state_store(server, FoundryStateStore, "chain"):
+                    pass
+            if self._index >= len(self._items):
+                raise StopAsyncIteration
+            item = self._items[self._index]
+            self._index += 1
+            return item
+
+        async def aclose(self) -> None:
+            if failing_cleanup == "handler_iterator":
+                raise RuntimeError("SECRET-HANDLER-CLOSE-URL")
+
+    monkeypatch.setattr(server, "handle_create", lambda *_: _TerminalStream())
+
+    events = [
+        event
+        async for event in server._handle_create_async_gen(
+            _request(), _context(), asyncio.Event()
+        )
+    ]
+
+    assert [event["type"] for event in events] == [
+        "response.created",
+        "response.completed",
+    ]
+    assert "cleanup failed" in caplog.text.lower()
+    assert "RuntimeError" in caplog.text
+    assert "SECRET-STORE-CLOSE-URL" not in caplog.text
+    assert "SECRET-HANDLER-CLOSE-URL" not in caplog.text

@@ -85,6 +85,15 @@ parent directory to run the agent host.
 > refer to the [parent README](../../README.md) for more details. Use
 > this README for sample queries you can send to the agent.
 
+> **Note:** The `curl` commands below target the local host
+> (`http://127.0.0.1:8088/responses`), which accepts arbitrary strings such as
+> `"demo-hitl-1"` for `conversation.id`. Against a deployed Microsoft Foundry
+> agent, create a conversation first with
+> `project.get_openai_client(agent_name="<agent-name>").conversations.create()`
+> and use the returned `conv_...` ID, or omit `conversation` and chain turns
+> with `previous_response_id`. See
+> [Invoke the Deployed Agent](../../README.md#invoke-the-deployed-agent).
+
 ### Step 1 — ask the agent a question that requires a tool
 
 ```bash

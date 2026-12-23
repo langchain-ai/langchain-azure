@@ -1,6 +1,6 @@
 [project]
 name = "langchain-azure-ai"
-version = "1.4.2"
+version = "1.4.3"
 description = "An integration package to support Microsoft Foundry (formerly Azure AI) capabilities in LangChain/LangGraph ecosystem."
 license = "MIT"
 license-files = ["LICENSE"]
@@ -194,7 +194,7 @@ test = [
   "pytest-socket>=0.6,<0.9",
   "pytest-watcher>=0.3.4,<0.7.0",
   "python-dotenv~=1.0",
-  "syrupy>=5.0,<7",
+  "syrupy>=5.0,<8",
   "pytest-recording>=0.13.4,<0.15.0",
   "vcrpy>=8.2.1",
 ]
