@@ -264,6 +264,100 @@ def _extract_checkpoint_id(doc: Mapping[str, Any], key: str | None = None) -> st
     return _parse_checkpoint_key(key if key is not None else doc["id"])["checkpoint_id"]
 
 
+def _latest_checkpoint_queries(
+    partition_key: str,
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Build bounded queries that together identify the latest checkpoint.
+
+    Documents written by this version store the raw ``checkpoint_id`` field, while
+    documents written before it do not. Cosmos DB ``ORDER BY`` drops documents
+    that lack the sort property, so ordering on ``c.checkpoint_id`` alone would
+    hide pre-upgrade documents. Instead two ``SELECT TOP 1`` queries are used:
+
+    * documents with a stored ``checkpoint_id``, ordered by that raw value;
+    * legacy documents without it, ordered by ``c.id``. Legacy item IDs are
+      ``checkpoint$<thread>$<ns>$<checkpoint_id>`` and key parts cannot contain
+      ``$``, so ``c.id`` order matches raw ``checkpoint_id`` order for them.
+
+    The caller picks the larger raw ``checkpoint_id`` of the (at most two) rows.
+    """
+    stored = (
+        "SELECT TOP 1 c.id, c.checkpoint_id FROM c "
+        "WHERE c.partition_key=@partition_key AND IS_STRING(c.checkpoint_id) "
+        "ORDER BY c.checkpoint_id DESC"
+    )
+    legacy = (
+        "SELECT TOP 1 c.id FROM c "
+        "WHERE c.partition_key=@partition_key AND NOT IS_STRING(c.checkpoint_id) "
+        "ORDER BY c.id DESC"
+    )
+    return [
+        (stored, [{"name": "@partition_key", "value": partition_key}]),
+        (legacy, [{"name": "@partition_key", "value": partition_key}]),
+    ]
+
+
+def _pick_latest_checkpoint_key(
+    stored_items: Sequence[Mapping[str, Any]],
+    legacy_items: Sequence[Mapping[str, Any]],
+) -> str | None:
+    """Return the item ID of the latest checkpoint among the TOP 1 results."""
+    candidates = [*stored_items[:1], *legacy_items[:1]]
+    if not candidates:
+        return None
+    return max(candidates, key=_extract_checkpoint_id)["id"]
+
+
+def _list_checkpoint_queries(
+    thread_id: str,
+    checkpoint_ns: str,
+    partition_key: str,
+    before_id: str | None,
+    limit: int | None,
+    *,
+    apply_top: bool,
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Build the two ordered ``list`` queries (stored-field and legacy docs).
+
+    Both queries order by the raw ``checkpoint_id`` descending and apply
+    ``before`` on the raw value: directly on ``c.checkpoint_id`` for documents
+    that store it, and via ``c.id < <legacy key of before_id>`` for legacy
+    documents. When ``apply_top`` is true and ``limit`` is set, each query uses
+    ``SELECT TOP {limit}``; merging the two results and taking the first
+    ``limit`` after sorting yields the same page as sorting the whole partition.
+    """
+    top = f"TOP {int(limit)} " if apply_top and limit is not None else ""
+    stored = (
+        f"SELECT {top}* FROM c "
+        "WHERE c.partition_key=@partition_key AND IS_STRING(c.checkpoint_id)"
+    )
+    legacy = (
+        f"SELECT {top}* FROM c "
+        "WHERE c.partition_key=@partition_key AND NOT IS_STRING(c.checkpoint_id)"
+    )
+    stored_params: list[dict[str, Any]] = [
+        {"name": "@partition_key", "value": partition_key}
+    ]
+    legacy_params: list[dict[str, Any]] = [
+        {"name": "@partition_key", "value": partition_key}
+    ]
+    if before_id is not None:
+        stored += " AND c.checkpoint_id < @before_id"
+        stored_params.append({"name": "@before_id", "value": before_id})
+        legacy += " AND c.id < @before_key"
+        legacy_params.append(
+            {
+                "name": "@before_key",
+                "value": COSMOSDB_KEY_SEPARATOR.join(
+                    ["checkpoint", thread_id, checkpoint_ns, before_id]
+                ),
+            }
+        )
+    stored += " ORDER BY c.checkpoint_id DESC"
+    legacy += " ORDER BY c.id DESC"
+    return [(stored, stored_params), (legacy, legacy_params)]
+
+
 def _extract_writes_key_parts(doc: Mapping[str, Any]) -> dict[str, str]:
     """Extract raw writes key components from a document, falling back to ``id``."""
     thread_id = doc.get("thread_id")
@@ -885,23 +979,26 @@ class CosmosDBSaverSync(BaseCheckpointSaver):
         if limit is not None and limit < 1:
             raise ValueError("limit must be a positive integer")
 
-        query = "SELECT * FROM c WHERE c.partition_key=@partition_key"
-        parameters: list[dict[str, Any]] = [
-            {"name": "@partition_key", "value": partition_key},
-        ]
-
         candidates: list[tuple[str, dict[str, Any]]] = []
-        for data in self.container.query_items(
-            query=query,
-            parameters=parameters,
-            partition_key=partition_key,
+        for query, parameters in _list_checkpoint_queries(
+            thread_id,
+            checkpoint_ns,
+            partition_key,
+            before_id,
+            limit,
+            apply_top=not filter,
         ):
-            if not (data and "checkpoint" in data and "metadata" in data):
-                continue
-            checkpoint_id = _extract_checkpoint_id(data)
-            if before_id is not None and not (checkpoint_id < before_id):
-                continue
-            candidates.append((checkpoint_id, data))
+            for data in self.container.query_items(
+                query=query,
+                parameters=parameters,
+                partition_key=partition_key,
+            ):
+                if not (data and "checkpoint" in data and "metadata" in data):
+                    continue
+                checkpoint_id = _extract_checkpoint_id(data)
+                if before_id is not None and not (checkpoint_id < before_id):
+                    continue
+                candidates.append((checkpoint_id, data))
 
         candidates.sort(key=lambda pair: pair[0], reverse=True)
 
@@ -1033,24 +1130,24 @@ class CosmosDBSaverSync(BaseCheckpointSaver):
 
         partition_key = _make_checkpoint_key(thread_id, checkpoint_ns, "")
 
-        query = (
-            "SELECT c.id, c.thread_id, c.checkpoint_ns, c.checkpoint_id FROM c "
-            "WHERE c.partition_key=@partition_key"
+        (stored_query, stored_params), (legacy_query, legacy_params) = (
+            _latest_checkpoint_queries(partition_key)
         )
-        parameters = [{"name": "@partition_key", "value": partition_key}]
-        items = list(
+        stored_items = list(
             container.query_items(
-                query=query,
-                parameters=parameters,
+                query=stored_query,
+                parameters=stored_params,
                 partition_key=partition_key,
             )
         )
-
-        if not items:
-            return None
-
-        latest = max(items, key=_extract_checkpoint_id)
-        return latest["id"]
+        legacy_items = list(
+            container.query_items(
+                query=legacy_query,
+                parameters=legacy_params,
+                partition_key=partition_key,
+            )
+        )
+        return _pick_latest_checkpoint_key(stored_items, legacy_items)
 
 
 __all__ = ["CosmosDBSaverSync", "_validate_key_part"]

@@ -8,6 +8,7 @@ against the ``BaseCheckpointSaver`` default implementation.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from langgraph.checkpoint.base import Checkpoint
@@ -56,7 +57,13 @@ def run_query(
     * ``STARTSWITH(c.partition_key, @prefix)`` -> cross-partition writes scan.
     * ``c.partition_key IN (...)`` -> selected writes partitions.
     * ``... AND c.id=@checkpoint_key`` -> single checkpoint lookup.
-    * ``SELECT TOP 1 c.id ... ORDER BY c.id DESC`` -> latest checkpoint id.
+    * ``SELECT TOP 1 ... ORDER BY c.id DESC`` -> latest legacy checkpoint id.
+    * ``... IS_STRING(c.checkpoint_id) ... ORDER BY c.checkpoint_id DESC`` ->
+      checkpoints that store the raw ``checkpoint_id`` field.
+    * ``... NOT IS_STRING(c.checkpoint_id) ...`` -> legacy checkpoints.
+    * ``c.checkpoint_id < @before_id`` / ``c.id < @before_key`` -> ``before``.
+    * ``SELECT TOP n`` -> row cap.
+    * Explicit projections (no ``*``) return only the selected fields.
     * ``c.partition_key=@partition_key`` -> partition scan.
     """
     params = {p["name"]: p["value"] for p in (parameters or [])}
@@ -83,11 +90,39 @@ def run_query(
     if "@checkpoint_key" in params:
         results = [doc for doc in results if doc.get("id") == params["@checkpoint_key"]]
 
-    if "ORDER BY c.id DESC" in query:
+    # Split checkpoint queries: documents storing the raw checkpoint_id versus
+    # legacy documents without it.
+    if "NOT IS_STRING(c.checkpoint_id)" in query:
+        results = [
+            doc for doc in results if not isinstance(doc.get("checkpoint_id"), str)
+        ]
+    elif "IS_STRING(c.checkpoint_id)" in query:
+        results = [doc for doc in results if isinstance(doc.get("checkpoint_id"), str)]
+
+    if "@before_id" in params:
+        results = [
+            doc for doc in results if doc["checkpoint_id"] < params["@before_id"]
+        ]
+    if "@before_key" in params:
+        results = [doc for doc in results if doc["id"] < params["@before_key"]]
+
+    if "ORDER BY c.checkpoint_id DESC" in query:
+        results = sorted(results, key=lambda doc: doc["checkpoint_id"], reverse=True)
+    elif "ORDER BY c.id DESC" in query:
         results = sorted(results, key=lambda doc: doc["id"], reverse=True)
 
-    if "TOP 1" in query:
-        return [{"id": doc["id"]} for doc in results[:1]]
+    top_match = re.search(r"SELECT TOP (\d+) ", query)
+    if top_match:
+        results = results[: int(top_match.group(1))]
+
+    projection = query.split(" FROM ", 1)[0]
+    if "*" not in projection:
+        fields = [
+            f.split()[-1].removeprefix("c.")
+            for f in projection.split("SELECT", 1)[1].split(",")
+            if f.strip()
+        ]
+        return [{f: doc[f] for f in fields if f in doc} for doc in results]
 
     return results
 

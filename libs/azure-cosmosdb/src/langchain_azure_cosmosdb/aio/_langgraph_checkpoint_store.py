@@ -30,11 +30,14 @@ from langchain_azure_cosmosdb._langgraph_checkpoint_store import (
     _CosmosSerializer,
     _extract_checkpoint_id,
     _group_pending_writes,
+    _latest_checkpoint_queries,
+    _list_checkpoint_queries,
     _load_sorted_writes,
     _make_checkpoint_key,
     _make_checkpoint_writes_key,
     _order_on_path_ancestors,
     _parse_checkpoint_data,
+    _pick_latest_checkpoint_key,
     _reconstruct_delta_channel_history,
     _resolve_target_checkpoint_id,
     _validate_key_part,
@@ -227,23 +230,26 @@ class CosmosDBSaver(BaseCheckpointSaver):
         if limit is not None and limit < 1:
             raise ValueError("limit must be a positive integer")
 
-        query = "SELECT * FROM c WHERE c.partition_key=@partition_key"
-        parameters: list[dict[str, Any]] = [
-            {"name": "@partition_key", "value": partition_key},
-        ]
-
         candidates: list[tuple[str, dict[str, Any]]] = []
-        async for data in self.container.query_items(
-            query=query,
-            parameters=parameters,
-            partition_key=partition_key,
+        for query, parameters in _list_checkpoint_queries(
+            thread_id,
+            checkpoint_ns,
+            partition_key,
+            before_id,
+            limit,
+            apply_top=not filter,
         ):
-            if not (data and "checkpoint" in data and "metadata" in data):
-                continue
-            cp_id = _extract_checkpoint_id(data)
-            if before_id is not None and not (cp_id < before_id):
-                continue
-            candidates.append((cp_id, data))
+            async for data in self.container.query_items(
+                query=query,
+                parameters=parameters,
+                partition_key=partition_key,
+            ):
+                if not (data and "checkpoint" in data and "metadata" in data):
+                    continue
+                cp_id = _extract_checkpoint_id(data)
+                if before_id is not None and not (cp_id < before_id):
+                    continue
+                candidates.append((cp_id, data))
 
         candidates.sort(key=lambda pair: pair[0], reverse=True)
 
@@ -708,18 +714,16 @@ class CosmosDBSaver(BaseCheckpointSaver):
             return _make_checkpoint_key(thread_id, checkpoint_ns, checkpoint_id)
 
         partition_key = _make_checkpoint_key(thread_id, checkpoint_ns, "")
-        query = (
-            "SELECT c.id, c.thread_id, c.checkpoint_ns, c.checkpoint_id FROM c "
-            "WHERE c.partition_key=@partition_key"
+        (stored_query, stored_params), (legacy_query, legacy_params) = (
+            _latest_checkpoint_queries(partition_key)
         )
-        parameters = [{"name": "@partition_key", "value": partition_key}]
-        items = await self._query_items(query, parameters, partition_key)
-
-        if not items:
-            return None
-
-        latest = max(items, key=_extract_checkpoint_id)
-        return latest["id"]
+        stored_items = await self._query_items(
+            stored_query, stored_params, partition_key
+        )
+        legacy_items = await self._query_items(
+            legacy_query, legacy_params, partition_key
+        )
+        return _pick_latest_checkpoint_key(stored_items, legacy_items)
 
 
 __all__ = ["CosmosDBSaver"]

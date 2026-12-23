@@ -1,6 +1,7 @@
 from typing import Any
 
 import pytest
+from langchain_core.runnables import RunnableConfig
 
 from langchain_azure_cosmosdb._langgraph_checkpoint_store import (
     _make_checkpoint_key,
@@ -179,14 +180,22 @@ class TestCheckpointQueryOptimization:
 
     def test_get_checkpoint_key_selects_latest_by_raw_checkpoint_id(self) -> None:
         saver = self._make_saver()
-        saver.container.query_items.return_value = iter(
-            [
-                {"id": "checkpoint$t1$$cp1"},
-                {"id": "checkpoint$t1$$cp2"},
-            ]
-        )
+
+        def _query_items(*, query: str, **kwargs: Any) -> Any:
+            # The latest checkpoint is resolved server-side with SELECT TOP 1:
+            # one query over documents storing the raw checkpoint_id and one
+            # over legacy documents ordered by c.id.
+            assert "SELECT TOP 1" in query
+            if "NOT IS_STRING(c.checkpoint_id)" in query:
+                assert "ORDER BY c.id DESC" in query
+                return iter([{"id": "checkpoint$t1$$cp2"}])
+            assert "ORDER BY c.checkpoint_id DESC" in query
+            return iter([])
+
+        saver.container.query_items.side_effect = _query_items
         key = saver._get_checkpoint_key(saver.container, "t1", "", None)
         assert key == "checkpoint$t1$$cp2"
+        assert saver.container.query_items.call_count == 2
 
     def test_get_checkpoint_key_no_cross_partition(self) -> None:
         saver = self._make_saver()
@@ -541,6 +550,12 @@ class TestCosmosSafeCheckpointKeys:
         sync_saver.container = MagicMock()
 
         def _sync_query(*args: Any, **kwargs: Any) -> Any:
+            # Legacy documents have no stored checkpoint_id, so they only match
+            # the legacy half of the split checkpoint queries.
+            if "IS_STRING(c.checkpoint_id)" in kwargs.get(
+                "query", ""
+            ) and "NOT IS_STRING" not in kwargs.get("query", ""):
+                return iter([])
             if kwargs.get("partition_key") == "checkpoint$user $$":
                 return iter([legacy_doc])
             return iter([])
@@ -566,16 +581,26 @@ class TestCosmosSafeCheckpointKeys:
             async_saver.cosmos_serde = cosmos_serde
             async_saver.container = MagicMock()
 
+            def _is_stored_only(query: str) -> bool:
+                return (
+                    "IS_STRING(c.checkpoint_id)" in query
+                    and "NOT IS_STRING" not in query
+                )
+
             async def _fake_query(
                 query: str,
                 parameters: list[dict[str, Any]],
                 partition_key: str,
             ) -> list[dict[str, Any]]:
+                if _is_stored_only(query):
+                    return []
                 if partition_key == "checkpoint$user $$":
                     return [legacy_doc]
                 return []
 
             async def _fake_async_iter(*args: Any, **kwargs: Any) -> Any:
+                if _is_stored_only(kwargs.get("query", "")):
+                    return
                 if kwargs.get("partition_key") == "checkpoint$user $$":
                     yield legacy_doc
 
@@ -641,7 +666,7 @@ class TestBoundedAndOrderedCheckpointKeys:
 
         serde = JsonPlusSerializer()
         cosmos_serde = _CosmosSerializer(serde)
-        cfg: dict[str, Any] = {
+        cfg: RunnableConfig = {
             "configurable": {"thread_id": thread_id, "checkpoint_ns": checkpoint_ns}
         }
         checkpoint: dict[str, Any] = {
@@ -719,7 +744,7 @@ class TestBoundedAndOrderedCheckpointKeys:
 
         serde = JsonPlusSerializer()
         cosmos_serde = _CosmosSerializer(serde)
-        cfg: dict[str, Any] = {"configurable": {"thread_id": "t1", "checkpoint_ns": ""}}
+        cfg: RunnableConfig = {"configurable": {"thread_id": "t1", "checkpoint_ns": ""}}
 
         def _make_cp(cp_id: str) -> dict[str, Any]:
             return {
@@ -834,5 +859,166 @@ class TestBoundedAndOrderedCheckpointKeys:
                 )
             ]
             assert abefore_cp2 == ["cp1/", "cp1 ", "cp0"]
+
+        asyncio.run(_run_async())
+
+    def test_latest_and_list_queries_are_bounded_sync_and_async(self) -> None:
+        import asyncio
+
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+        from langchain_azure_cosmosdb._langgraph_checkpoint_store import (
+            CosmosDBSaverSync,
+            _CosmosSerializer,
+        )
+        from langchain_azure_cosmosdb.aio._langgraph_checkpoint_store import (
+            CosmosDBSaver,
+        )
+        from tests.unit_tests._delta_common import (
+            FakeAsyncContainer,
+            FakeSyncContainer,
+        )
+
+        serde = JsonPlusSerializer()
+        cosmos_serde = _CosmosSerializer(serde)
+        cfg: RunnableConfig = {"configurable": {"thread_id": "t1", "checkpoint_ns": ""}}
+
+        def _make_cp(cp_id: str) -> dict[str, Any]:
+            return {
+                "v": 1,
+                "id": cp_id,
+                "ts": "2026-01-01T00:00:00Z",
+                "channel_values": {},
+                "channel_versions": {},
+                "versions_seen": {},
+            }
+
+        def _legacy_doc(cp_id: str) -> dict[str, Any]:
+            cp_type, cp_val = cosmos_serde.dumps_typed(_make_cp(cp_id))
+            return {
+                "partition_key": "checkpoint$t1$$",
+                "id": f"checkpoint$t1$${cp_id}",
+                "thread_id": "t1",
+                "checkpoint": cp_val,
+                "type": cp_type,
+                "metadata": cosmos_serde.dumps_typed({"step": 0}),
+                "parent_checkpoint_id": "",
+            }
+
+        def _assert_bounded(queries: list[dict[str, Any]]) -> None:
+            # Pending-writes lookups are scoped to a single checkpoint's writes
+            # partition and are not part of the checkpoint scan.
+            checkpoint_queries = [
+                q["query"]
+                for q in queries
+                if str(q["partition_key"]).startswith("checkpoint")
+                and "@checkpoint_key" not in q["query"]
+            ]
+            assert checkpoint_queries
+            for query in checkpoint_queries:
+                assert "SELECT TOP " in query, query
+                assert "ORDER BY" in query, query
+
+        # The newest checkpoint is a legacy document without checkpoint_id.
+        legacy_newest = _legacy_doc("cp9")
+        legacy_oldest = _legacy_doc("cp0")
+
+        sync_container = FakeSyncContainer()
+        sync_container.upsert_item(legacy_newest)
+        sync_container.upsert_item(legacy_oldest)
+        sync_saver = CosmosDBSaverSync.__new__(CosmosDBSaverSync)
+        sync_saver.serde = serde
+        sync_saver.cosmos_serde = cosmos_serde
+        sync_saver.container = sync_container  # type: ignore[assignment]
+        for step, cp_id in enumerate(("cp1 ", "cp1/", "cp2"), start=1):
+            sync_saver.put(cfg, _make_cp(cp_id), {"step": step}, {})  # type: ignore[arg-type]
+
+        sync_container.queries.clear()
+        latest = sync_saver.get_tuple(cfg)
+        assert latest is not None
+        assert latest.config["configurable"]["checkpoint_id"] == "cp9"
+        _assert_bounded(sync_container.queries)
+
+        sync_container.queries.clear()
+        limited = [
+            item.config["configurable"]["checkpoint_id"]
+            for item in sync_saver.list(cfg, limit=2)
+        ]
+        assert limited == ["cp9", "cp2"]
+        _assert_bounded(sync_container.queries)
+        assert all(
+            len(sync_container.store) > 2 for _ in sync_container.queries
+        )  # sanity: more checkpoints exist than the limit
+
+        before_cp2 = [
+            item.config["configurable"]["checkpoint_id"]
+            for item in sync_saver.list(
+                cfg,
+                before={
+                    "configurable": {
+                        "thread_id": "t1",
+                        "checkpoint_ns": "",
+                        "checkpoint_id": "cp2",
+                    }
+                },
+                limit=2,
+            )
+        ]
+        assert before_cp2 == ["cp1/", "cp1 "]
+
+        # A metadata filter is applied client-side, so no TOP cap is used,
+        # matching the pre-change behaviour, but results stay ordered.
+        filtered = [
+            item.config["configurable"]["checkpoint_id"]
+            for item in sync_saver.list(cfg, filter={"step": 0}, limit=1)
+        ]
+        assert filtered == ["cp9"]
+
+        async def _run_async() -> None:
+            async_container = FakeAsyncContainer()
+            await async_container.upsert_item(legacy_newest)
+            await async_container.upsert_item(legacy_oldest)
+            async_saver = CosmosDBSaver.__new__(CosmosDBSaver)
+            async_saver.serde = serde
+            async_saver.cosmos_serde = cosmos_serde
+            async_saver.container = async_container  # type: ignore[assignment]
+            for step, cp_id in enumerate(("cp1 ", "cp1/", "cp2"), start=1):
+                await async_saver.aput(cfg, _make_cp(cp_id), {"step": step}, {})  # type: ignore[arg-type]
+
+            async_container.queries.clear()
+            alatest = await async_saver.aget_tuple(cfg)
+            assert alatest is not None
+            assert alatest.config["configurable"]["checkpoint_id"] == "cp9"
+            _assert_bounded(async_container.queries)
+
+            async_container.queries.clear()
+            alimited = [
+                item.config["configurable"]["checkpoint_id"]
+                async for item in async_saver.alist(cfg, limit=2)
+            ]
+            assert alimited == ["cp9", "cp2"]
+            _assert_bounded(async_container.queries)
+
+            abefore_cp2 = [
+                item.config["configurable"]["checkpoint_id"]
+                async for item in async_saver.alist(
+                    cfg,
+                    before={
+                        "configurable": {
+                            "thread_id": "t1",
+                            "checkpoint_ns": "",
+                            "checkpoint_id": "cp2",
+                        }
+                    },
+                    limit=2,
+                )
+            ]
+            assert abefore_cp2 == ["cp1/", "cp1 "]
+
+            afiltered = [
+                item.config["configurable"]["checkpoint_id"]
+                async for item in async_saver.alist(cfg, filter={"step": 0}, limit=1)
+            ]
+            assert afiltered == ["cp9"]
 
         asyncio.run(_run_async())
