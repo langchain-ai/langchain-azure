@@ -8,11 +8,9 @@ from __future__ import annotations
 import base64
 import json
 import logging
-import mimetypes
-import posixpath
 import re
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence, TypeGuard
+from typing import TYPE_CHECKING, Any, Iterable, Sequence, TypeGuard
 from urllib.parse import unquote, unquote_to_bytes
 
 from langchain_core.messages import (
@@ -39,7 +37,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _DATA_URL_RE = re.compile(r"^data:([^,]*),(.*)$", re.IGNORECASE | re.DOTALL)
-_OCTET_STREAM_DATA_URL_PREFIX = "data:application/octet-stream"
 
 _ROLE_TO_MESSAGE_CLS: dict[
     str, type[HumanMessage] | type[SystemMessage] | type[AIMessage]
@@ -49,102 +46,6 @@ _ROLE_TO_MESSAGE_CLS: dict[
     "developer": SystemMessage,
     "assistant": AIMessage,
 }
-
-# Deterministic extension-to-MIME map avoids host OS / minimal-container drift.
-_FILE_EXTENSION_MIME_TYPES: dict[str, str] = {
-    ".c": "text/x-c",
-    ".cc": "text/x-c++",
-    ".cjs": "text/javascript",
-    ".cpp": "text/x-c++",
-    ".css": "text/css",
-    ".csv": "text/csv",
-    ".cts": "application/typescript",
-    ".cxx": "text/x-c++",
-    ".doc": "application/msword",
-    ".docx": (
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    ),
-    ".h": "text/x-c",
-    ".hh": "text/x-c++",
-    ".hpp": "text/x-c++",
-    ".htm": "text/html",
-    ".html": "text/html",
-    ".hxx": "text/x-c++",
-    ".java": "text/x-java",
-    ".js": "text/javascript",
-    ".json": "application/json",
-    ".log": "text/plain",
-    ".markdown": "text/markdown",
-    ".md": "text/markdown",
-    ".mjs": "text/javascript",
-    ".mts": "application/typescript",
-    ".odt": "application/vnd.oasis.opendocument.text",
-    ".pdf": "application/pdf",
-    ".ppt": "application/vnd.ms-powerpoint",
-    ".pptx": (
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-    ),
-    ".py": "text/x-python",
-    ".rb": "text/x-ruby",
-    ".rtf": "application/rtf",
-    ".sh": "application/x-sh",
-    ".tex": "text/x-tex",
-    ".ts": "application/typescript",
-    ".tsv": "text/tsv",
-    ".tsx": "application/typescript",
-    ".txt": "text/plain",
-    ".xls": "application/vnd.ms-excel",
-    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    ".xml": "text/xml",
-}
-
-
-class InvalidFileMimeError(ValueError):
-    """An input file's generic MIME type cannot be resolved."""
-
-
-def _infer_file_data_mime(part: Mapping[str, Any]) -> str | None:
-    data = part.get("file_data")
-    if not isinstance(data, str):
-        return None
-    prefix = _OCTET_STREAM_DATA_URL_PREFIX
-    if data[: len(prefix)].lower() != prefix or data[
-        len(prefix) : len(prefix) + 1
-    ] not in {
-        ";",
-        ",",
-    }:
-        return None
-    filename = part.get("filename")
-    ext = (
-        posixpath.splitext(filename.strip().replace("\\", "/"))[1].lower()
-        if isinstance(filename, str)
-        else ""
-    )
-    mime = _FILE_EXTENSION_MIME_TYPES.get(ext)
-    if mime is None:
-        raise InvalidFileMimeError(
-            "Cannot infer a supported MIME type for input_file with "
-            "application/octet-stream; provide a filename with a supported "
-            "extension or a data URL with a supported MIME type."
-        )
-    return mime
-
-
-def validate_input_file_mimes(items: Sequence[Any]) -> None:
-    """Validate generic data URLs in request items before graph execution."""
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        content = (
-            item.get("output")
-            if _is_function_call_output(item)
-            else item.get("content")
-        )
-        if isinstance(content, list):
-            for part in content:
-                if isinstance(part, dict) and part.get("type") == "input_file":
-                    _infer_file_data_mime(part)
 
 
 def _is_function_call(item: Any) -> TypeGuard[ItemFunctionToolCall]:
@@ -351,11 +252,6 @@ def _attachment_to_content_block(part: Any) -> Any:
             image_block["prompt_cache_breakpoint"] = part["prompt_cache_breakpoint"]
         return image_block
     if part.get("type") == "input_file":
-        file_data = part.get("file_data")
-        if isinstance(file_data, str) and (mime := _infer_file_data_mime(part)):
-            part["file_data"] = (
-                f"data:{mime}" + file_data[len(_OCTET_STREAM_DATA_URL_PREFIX) :]
-            )
         if part.get("detail") is not None:
             # The OpenAI adapter drops explicit file rendering detail when
             # converting standard file blocks to Responses inputs.
@@ -374,20 +270,13 @@ def _attachment_to_content_block(part: Any) -> Any:
             block["file_id"] = part["file_id"]
         elif part.get("file_url"):
             block["url"] = part["file_url"]
-        elif file_data := part.get("file_data"):
-            parsed = _parse_data_url(file_data) if isinstance(file_data, str) else None
-            if parsed is not None:
-                mime_type, data = parsed
-            else:
-                mime_type = ""
-                data = file_data
-            filename_str = filename if isinstance(filename, str) else ""
-            resolved_mime = (
-                mime_type
-                or mimetypes.guess_type(filename_str)[0]
-                or "application/octet-stream"
-            )
-            block.update(mime_type=resolved_mime, base64=data)
+        elif isinstance(file_data := part.get("file_data"), str):
+            parsed = _parse_data_url(file_data)
+            if parsed is None or not parsed[0]:
+                # The caller supplies the MIME type for inline attachments.
+                return part
+            mime_type, data = parsed
+            block.update(mime_type=mime_type, base64=data)
         else:
             return part
         return block

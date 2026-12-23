@@ -146,13 +146,10 @@ and model-provided reasoning summaries, citations, and usage. Custom graph state
 and custom stream events have no default mapping. Models and tools are configured on
 the graph; request `model` and `tools` do not reconfigure it.
 
-For an `input_file` data URL using `application/octet-stream`, the host infers
-the MIME type from `filename` before passing the file to the graph. For example,
-the graph receives a `file` content block with `mime_type="application/pdf"`
-for `report.pdf`. If the file supplies rendering `detail`, the host keeps the
-Responses `input_file` format and updates the MIME type in the data URL.
-Use a supported file extension or provide a supported MIME type in `file_data`.
-If inference fails, the host returns HTTP 400 before streaming or graph execution.
+For inline `input_file` attachments, supply a data URL with a MIME type accepted
+by your graph's model. The host uses the supplied MIME type when converting the
+attachment to a LangChain file content block. When the type is omitted, the
+host passes the original `input_file` block to the graph.
 
 ## 3. Conversation and state
 

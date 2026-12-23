@@ -124,7 +124,11 @@ def test_attachments_reach_chat_completions(
             {"type": "document", "source": {"type": "file", "file_id": "file-report"}},
         ),
         (
-            {"type": "input_file", "file_data": "aGVsbG8=", "filename": "report.pdf"},
+            {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,aGVsbG8=",
+                "filename": "report.pdf",
+            },
             {
                 "type": "document",
                 "source": {
@@ -220,20 +224,6 @@ def test_percent_encoded_base64_reaches_anthropic(
         (
             {
                 "type": "input_file",
-                "file_data": "data:;base64,aGVsbG8=",
-                "filename": "report.pdf",
-            },
-            "application/pdf",
-            "aGVsbG8=",
-        ),
-        (
-            {"type": "input_file", "file_data": "data:;base64,aGVsbG8="},
-            "application/octet-stream",
-            "aGVsbG8=",
-        ),
-        (
-            {
-                "type": "input_file",
                 "file_data": "DATA:application/pdf;BASE64,aGVsbG8=",
                 "filename": "report.pdf",
             },
@@ -271,6 +261,35 @@ def test_file_data_url_mime_normalization(
     assert isinstance(block, dict)
     assert block["mime_type"] == expected_mime
     assert block["base64"] == expected_base64
+
+
+@pytest.mark.parametrize("mime_type", ["application/octet-stream", "text/plain"])
+def test_explicit_file_mime_reaches_responses_model(mime_type: str) -> None:
+    attachment = {
+        "type": "input_file",
+        "file_data": f"data:{mime_type};base64,aGVsbG8=",
+        "filename": "report.pdf",
+    }
+    item = {"type": "message", "role": "user", "content": [attachment]}
+    model = ChatOpenAI(model="test", api_key=SecretStr("test"), use_responses_api=True)
+    payload = model._get_request_payload(items_to_messages([item]))["input"]
+    assert payload[0]["content"] == [attachment]
+
+
+@pytest.mark.parametrize("file_data", ["aGVsbG8=", "data:;base64,aGVsbG8="])
+@pytest.mark.parametrize("filename", [None, "report.pdf"])
+def test_untyped_file_preserves_original_responses_block(
+    file_data: str, filename: str | None
+) -> None:
+    attachment = {"type": "input_file", "file_data": file_data}
+    if filename is not None:
+        attachment["filename"] = filename
+    item = {"type": "message", "role": "user", "content": [attachment]}
+    messages = items_to_messages([item])
+    assert messages[0].content == [attachment]
+    model = ChatOpenAI(model="test", api_key=SecretStr("test"), use_responses_api=True)
+    payload = model._get_request_payload(messages)["input"]
+    assert payload[0]["content"] == [attachment]
 
 
 @pytest.mark.parametrize(
@@ -436,151 +455,6 @@ def test_attachment_only_input_matches_protocol(attachment: dict[str, Any]) -> N
     assert payload[0]["content"] == [expected_attachment(attachment)]
 
 
-@pytest.mark.parametrize(
-    ("filename", "mime"),
-    [
-        ("report.pdf", "application/pdf"),
-        ("REPORT.PDF", "application/pdf"),
-        ("notes.txt", "text/plain"),
-        ("table.csv", "text/csv"),
-        ("table.tsv", "text/tsv"),
-        ("notes.rtf", "application/rtf"),
-        ("main.c", "text/x-c"),
-        ("main.h", "text/x-c"),
-        ("main.cpp", "text/x-c++"),
-        ("main.hpp", "text/x-c++"),
-        ("Main.java", "text/x-java"),
-        ("app.rb", "text/x-ruby"),
-        ("main.ts", "application/typescript"),
-        ("component.tsx", "application/typescript"),
-        ("paper.tex", "text/x-tex"),
-        (
-            "report.docx",
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        ),
-        (
-            "sheet.xlsx",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        ),
-        (
-            "slides.pptx",
-            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        ),
-    ],
-)
-def test_octet_stream_file_uses_filename_mime(filename: str, mime: str) -> None:
-    attachment = {
-        "type": "input_file",
-        "file_data": ("data:application/octet-stream;base64,aGVsbG8="),
-        "filename": filename,
-    }
-    original = deepcopy(attachment)
-    messages = items_to_messages(
-        [{"type": "message", "role": "user", "content": [attachment]}]
-    )
-    assert messages[0].content == [
-        {
-            "type": "file",
-            "mime_type": mime,
-            "base64": "aGVsbG8=",
-            "extras": {"filename": filename},
-        }
-    ]
-    assert attachment == original
-
-
-@pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("detail", [None, "high"])
-def test_http_octet_stream_file_reaches_graph_with_inferred_mime(
-    streaming: bool, detail: str | None
-) -> None:
-    captured: list[Any] = []
-
-    def inspect_input(state: MessagesState) -> dict[str, Any]:
-        captured.extend(state["messages"])
-        return {"messages": [AIMessage(content="received")]}
-
-    graph = StateGraph(MessagesState)
-    graph.add_node("inspect", inspect_input)
-    graph.add_edge(START, "inspect")
-    graph.add_edge("inspect", END)
-    server = ResponsesHostServer(graph.compile())
-    attachment = {
-        "type": "input_file",
-        "file_data": "data:application/octet-stream;base64,aGVsbG8=",
-        "filename": "report.pdf",
-    }
-    if detail is not None:
-        attachment["detail"] = detail
-    with TestClient(server.app) as client:
-        response = client.post(
-            "/responses",
-            json={
-                "input": [{"type": "message", "role": "user", "content": [attachment]}],
-                "stream": streaming,
-            },
-        )
-    assert response.status_code == 200
-    expected = (
-        {**attachment, "file_data": "data:application/pdf;base64,aGVsbG8="}
-        if detail is not None
-        else {
-            "type": "file",
-            "mime_type": "application/pdf",
-            "base64": "aGVsbG8=",
-            "extras": {"filename": "report.pdf"},
-        }
-    )
-    assert captured[0].content == [expected]
-
-
-@pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize(
-    "filename",
-    [
-        None,
-        ".pdf",
-        "dir.pdf/README",
-        "file.unknownextension",
-        "image.png",
-        "calendar.ics",
-    ],
-)
-def test_http_rejects_unresolvable_octet_stream(
-    streaming: bool, filename: str | None
-) -> None:
-    called = False
-
-    def inspect_input(state: MessagesState) -> dict[str, Any]:
-        nonlocal called
-        called = True
-        return {"messages": [AIMessage(content="received")]}
-
-    graph = StateGraph(MessagesState)
-    graph.add_node("inspect", inspect_input)
-    graph.add_edge(START, "inspect")
-    graph.add_edge("inspect", END)
-    server = ResponsesHostServer(graph.compile())
-    attachment = {
-        "type": "input_file",
-        "file_data": "data:application/octet-stream;base64,aGVsbG8=",
-    }
-    if filename is not None:
-        attachment["filename"] = filename
-    with TestClient(server.app) as client:
-        response = client.post(
-            "/responses",
-            json={
-                "input": [{"type": "message", "role": "user", "content": [attachment]}],
-                "stream": streaming,
-            },
-        )
-    assert response.status_code == 400
-    assert response.json()["error"]["type"] == "invalid_request_error"
-    assert "MIME" in response.json()["error"]["message"]
-    assert not called
-
-
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("checkpointed", [False, True])
 def test_http_attachments_survive_second_turn(
@@ -599,7 +473,17 @@ def test_http_attachments_survive_second_turn(
     server = ResponsesHostServer(
         graph.compile(checkpointer=InMemorySaver() if checkpointed else None)
     )
-    content = [{"type": "input_text", "text": "Inspect attachments"}, *ATTACHMENTS]
+    untyped_attachment = {"type": "input_file", "file_data": "aGVsbG8="}
+    generic_attachment = {
+        "type": "input_file",
+        "file_data": "data:application/octet-stream;base64,aGVsbG8=",
+    }
+    content = [
+        {"type": "input_text", "text": "Inspect attachments"},
+        *ATTACHMENTS,
+        untyped_attachment,
+        generic_attachment,
+    ]
 
     def completed(response: Any) -> dict[str, Any]:
         assert response.status_code == 200, response.text
@@ -637,6 +521,8 @@ def test_http_attachments_survive_second_turn(
     expected = [
         {"type": "text", "text": "Inspect attachments"},
         *[expected_message_attachment(part) for part in ATTACHMENTS],
+        untyped_attachment,
+        {"type": "file", "mime_type": "application/octet-stream", "base64": "aGVsbG8="},
     ]
     assert captured[0][0].content == expected
     assert captured[1][0].content == expected
