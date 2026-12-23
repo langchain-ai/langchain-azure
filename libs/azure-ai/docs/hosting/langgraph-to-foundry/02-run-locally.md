@@ -43,7 +43,7 @@ The hosting package works with the existing graph, tools, and prompts, handling 
 
 ## Prepare local configuration
 
-Make your application's configuration and credentials available before SDK and graph initialization. Create or update the root `.env` with the values your application reads. The startup command below loads it with uv's `--env-file` option rather than relying on the `env` field in `langgraph.json`.
+Because the runner ignores `env` in `langgraph.json`, set the required variables in the shell that starts the runner or load them in your application. This walkthrough uses uv's `--env-file` option to load the root `.env`.
 
 If you keep the original Deep Research model, configure `ANTHROPIC_API_KEY` in your local `.env`.
 

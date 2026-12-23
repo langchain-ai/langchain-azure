@@ -348,8 +348,9 @@ Deep Agents example, see the [Deep Agents hosting sample](https://github.com/lan
 > To choose between Responses and Invocations, see
 > [Which protocol should I use?](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/hosted-agents#which-protocol-should-i-use).
 
-For local testing, keep the credentials and environment variables your graph
-already uses. If your graph has no Foundry dependencies, you can start the
+For local testing, set the variables your graph needs in the shell that starts
+the runner or load them in your application. The runner ignores `env` in
+`langgraph.json`. If your graph has no Foundry dependencies, you can start the
 local host without a Foundry project or model deployment. See the [local
 runtime prerequisites](https://github.com/langchain-ai/langchain-azure/blob/main/libs/azure-ai/docs/hosting/langgraph-to-foundry/02-run-locally.md#before-you-start)
 for graphs that use Foundry models or other Foundry services.
