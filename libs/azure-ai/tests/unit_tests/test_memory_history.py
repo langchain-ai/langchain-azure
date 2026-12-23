@@ -181,7 +181,9 @@ class TestChatMessageHistory:
         call_kwargs = mock_client.beta.memory_stores.begin_update_memories.call_args[1]
         assert call_kwargs["name"] == "test_store"
         assert call_kwargs["scope"] == "user:test"
-        assert len(call_kwargs["items"]) == 1
+        assert call_kwargs["items"] == [
+            {"type": "message", "role": "user", "content": "Test message"}
+        ]
 
     def test_add_message_swallows_exceptions(self) -> None:
         """Test that exceptions during memory update don't break the chat flow."""

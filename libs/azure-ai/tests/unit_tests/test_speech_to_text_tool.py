@@ -139,9 +139,6 @@ class TestConstruction:
         )
 
         mock_credential = MagicMock(spec=TokenCredential)
-        mock_token = MagicMock()
-        mock_token.token = "bearer-token-value"
-        mock_credential.get_token.return_value = mock_token
 
         with patch(
             "langchain_azure_ai.tools.services.speech_to_text.speechsdk"
@@ -149,7 +146,7 @@ class TestConstruction:
             mock_sdk.SpeechConfig.return_value = MagicMock()
             AzureAISpeechToTextTool(credential=mock_credential, endpoint=_ENDPOINT)
             mock_sdk.SpeechConfig.assert_called_once_with(
-                auth_token="bearer-token-value", endpoint=_ENDPOINT
+                token_credential=mock_credential, endpoint=_ENDPOINT
             )
 
     def test_endpoint_from_env_var(self, monkeypatch: pytest.MonkeyPatch) -> None:

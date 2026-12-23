@@ -1,9 +1,12 @@
 """Unit tests for AzureAIOpenAIApiChatModel."""
 
 import importlib
+from typing import Any
 from unittest.mock import MagicMock, patch
 
+import openai
 import pytest
+from azure.core.credentials import AccessToken, TokenCredential
 from langchain_core.messages import ChatMessage, HumanMessage, SystemMessage
 
 from langchain_azure_ai.chat_models.openai import AzureAIOpenAIApiChatModel
@@ -215,3 +218,109 @@ class TestChatModelsProviderShim:
         module = importlib.import_module("langchain_azure_ai.chat_models")
         with pytest.raises(AttributeError):
             getattr(module, "NonExistentClass")
+
+
+class _FakeTokenCredential(TokenCredential):
+    """Offline TokenCredential that returns a static token."""
+
+    def get_token(self, *scopes: str, **kwargs: Any) -> AccessToken:
+        return AccessToken("fake-token", 9999999999)
+
+
+_SERVICE_ENDPOINT = "https://res.services.ai.azure.com/openai/v1"
+_PROJECT_ENDPOINT = "https://res.services.ai.azure.com/api/projects/proj"
+
+
+def _client_kwargs(case: str) -> dict:
+    if case == "endpoint_key_api_version":
+        return {
+            "endpoint": _SERVICE_ENDPOINT,
+            "credential": "fake-key",
+            "api_version": "2025-01-01",
+        }
+    if case == "endpoint_token_credential":
+        return {"endpoint": _SERVICE_ENDPOINT, "credential": _FakeTokenCredential()}
+    return {"project_endpoint": _PROJECT_ENDPOINT, "credential": _FakeTokenCredential()}
+
+
+class TestPrebuiltClientOptions:
+    """timeout, max_retries and default_headers must reach the prebuilt clients."""
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "endpoint_key_api_version",
+            "endpoint_token_credential",
+            "project_endpoint_token_credential",
+        ],
+    )
+    def test_client_options_are_forwarded(self, case: str) -> None:
+        with patch("langchain_azure_ai._resources.AIProjectClient") as mock_project:
+            mock_project.return_value.get_openai_client.return_value = openai.OpenAI(
+                api_key="unused", base_url=_SERVICE_ENDPOINT
+            )
+            m = AzureAIOpenAIApiChatModel(
+                model="gpt-4o",
+                timeout=7,
+                max_retries=9,
+                default_headers={"X-Test": "1"},
+                **_client_kwargs(case),
+            )
+
+        for client in (m.root_client, m.root_async_client):
+            assert client.timeout == 7
+            assert client.max_retries == 9
+            assert client.default_headers["X-Test"] == "1"
+            assert client.default_headers["x-ms-useragent"] == "langchain-azure-ai"
+
+    def test_max_retries_string_is_coerced(self) -> None:
+        m = AzureAIOpenAIApiChatModel(
+            model="gpt-4o",
+            max_retries="9",  # type: ignore[arg-type]
+            **_client_kwargs("endpoint_key_api_version"),
+        )
+        for client in (m.root_client, m.root_async_client):
+            assert client.max_retries == 9
+
+    @pytest.mark.parametrize(
+        "bad_option",
+        [
+            {"max_retries": [1]},
+            {"max_retries": {"a": 1}},
+            {"default_headers": "bad"},
+            {"default_query": 123},
+        ],
+    )
+    def test_invalid_option_types_raise_validation_error(
+        self, bad_option: dict
+    ) -> None:
+        import pydantic
+
+        with pytest.raises(pydantic.ValidationError):
+            AzureAIOpenAIApiChatModel(
+                model="gpt-4o",
+                **bad_option,
+                **_client_kwargs("endpoint_key_api_version"),
+            )
+
+    def test_explicit_none_timeout_wins_over_request_timeout(self) -> None:
+        m = AzureAIOpenAIApiChatModel(  # type: ignore[call-arg]
+            model="gpt-4o",
+            timeout=None,
+            request_timeout=5,
+            **_client_kwargs("endpoint_key_api_version"),
+        )
+        assert m.request_timeout is None
+        for client in (m.root_client, m.root_async_client):
+            assert client.timeout != 5
+
+    def test_api_version_query_survives_options(self) -> None:
+        m = AzureAIOpenAIApiChatModel(
+            model="gpt-4o",
+            timeout=7,
+            default_query={"foo": "bar"},
+            **_client_kwargs("endpoint_key_api_version"),
+        )
+        for client in (m.root_client, m.root_async_client):
+            assert client._custom_query["api-version"] == "2025-01-01"
+            assert client._custom_query["foo"] == "bar"

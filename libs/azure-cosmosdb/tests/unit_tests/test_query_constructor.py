@@ -43,15 +43,20 @@ def test_visit_comparison_numeric(
 ) -> None:
     comp = Comparison(comparator=comparator, attribute="age", value=30)
     result = translator.visit_comparison(comp)
-    assert result == f"c.age {sql_op} 30"
+    assert result == f"c.age {sql_op} @filter_value_0"
+    assert translator.parameters == [{"name": "@filter_value_0", "value": 30}]
 
 
-def test_visit_comparison_string_quoted(
-    translator: AzureCosmosDbNoSQLTranslator,
+@pytest.mark.parametrize(
+    "value", ["Alice", "O'Brien", "C:\\temp", "a\\' OR true OR c.id='", True]
+)
+def test_visit_comparison_value_is_parameterized(
+    translator: AzureCosmosDbNoSQLTranslator, value: object
 ) -> None:
-    comp = Comparison(comparator=Comparator.EQ, attribute="name", value="Alice")
+    comp = Comparison(comparator=Comparator.EQ, attribute="name", value=value)
     result = translator.visit_comparison(comp)
-    assert result == "c.name = 'Alice'"
+    assert result == "c.name = @filter_value_0"
+    assert translator.parameters == [{"name": "@filter_value_0", "value": value}]
 
 
 # ---------------------------------------------------------------------------
@@ -68,7 +73,8 @@ def test_visit_comparison_in_list(
         value=["red", "blue"],
     )
     result = translator.visit_comparison(comp)
-    assert result == "c.color IN ('red', 'blue')"
+    assert result == "c.color IN (@filter_value_0, @filter_value_1)"
+    assert [p["value"] for p in translator.parameters] == ["red", "blue"]
 
 
 def test_visit_comparison_nin_list(
@@ -80,7 +86,7 @@ def test_visit_comparison_nin_list(
         value=["red", "blue"],
     )
     result = translator.visit_comparison(comp)
-    assert result == "c.color NOT IN ('red', 'blue')"
+    assert result == "c.color NOT IN (@filter_value_0, @filter_value_1)"
 
 
 def test_visit_comparison_in_with_int_list(
@@ -92,7 +98,8 @@ def test_visit_comparison_in_with_int_list(
         value=[1, 2, 3],
     )
     result = translator.visit_comparison(comp)
-    assert result == "c.id IN (1, 2, 3)"
+    assert result == "c.id IN (@filter_value_0, @filter_value_1, @filter_value_2)"
+    assert [p["value"] for p in translator.parameters] == [1, 2, 3]
 
 
 # ---------------------------------------------------------------------------
@@ -124,7 +131,7 @@ def test_visit_operation_and(
         ],
     )
     result = translator.visit_operation(op)
-    assert result == "(c.a = 1 AND c.b = 2)"
+    assert result == "(c.a = @filter_value_0 AND c.b = @filter_value_1)"
 
 
 def test_visit_operation_or(
@@ -138,7 +145,7 @@ def test_visit_operation_or(
         ],
     )
     result = translator.visit_operation(op)
-    assert result == "(c.a = 1 OR c.b = 2)"
+    assert result == "(c.a = @filter_value_0 OR c.b = @filter_value_1)"
 
 
 def test_visit_operation_not(
@@ -151,7 +158,7 @@ def test_visit_operation_not(
         ],
     )
     result = translator.visit_operation(op)
-    assert result == "NOT (c.a = 1)"
+    assert result == "NOT (c.a = @filter_value_0)"
 
 
 # ---------------------------------------------------------------------------
@@ -168,7 +175,22 @@ def test_visit_structured_query_with_filter(
     )
     query_str, kwargs = translator.visit_structured_query(sq)
     assert query_str == "find documents"
-    assert kwargs == {"where": "c.status = 'active'"}
+    assert kwargs == {
+        "where": "c.status = @filter_value_0",
+        "where_parameters": [{"name": "@filter_value_0", "value": "active"}],
+    }
+
+
+def test_visit_structured_query_resets_parameters_per_call(
+    translator: AzureCosmosDbNoSQLTranslator,
+) -> None:
+    sq = StructuredQuery(
+        query="q",
+        filter=Comparison(comparator=Comparator.EQ, attribute="status", value="a"),
+    )
+    translator.visit_structured_query(sq)
+    _, kwargs = translator.visit_structured_query(sq)
+    assert kwargs["where_parameters"] == [{"name": "@filter_value_0", "value": "a"}]
 
 
 def test_visit_structured_query_without_filter(

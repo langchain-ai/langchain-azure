@@ -2,9 +2,11 @@
 AzureAIOpenAIApiChatModel and AzureAIOpenAIApiEmbeddingsModel.
 """
 
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from azure.core.credentials import AccessToken, TokenCredential
 
 from langchain_azure_ai._resources import _configure_openai_credential_values
 from langchain_azure_ai.utils.env import get_project_endpoint
@@ -637,3 +639,58 @@ class TestEmbeddingsModelEnvVars:
                 force_openai_service_endpoint=True,
             )
             assert mock_configure.call_count == 1
+
+
+class _FakeTokenCredential(TokenCredential):
+    """Offline TokenCredential that returns a static token."""
+
+    def get_token(self, *scopes: str, **kwargs: Any) -> AccessToken:
+        return AccessToken("fake-token", 9999999999)
+
+
+class TestEmbeddingsPrebuiltClientOptions:
+    """timeout, max_retries and default_headers must reach the prebuilt clients."""
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {
+                "endpoint": "https://res.services.ai.azure.com/openai/v1",
+                "credential": "fake-key",
+                "api_version": "2025-01-01",
+            },
+            {
+                "endpoint": "https://res.services.ai.azure.com/openai/v1",
+                "credential": _FakeTokenCredential(),
+            },
+            {
+                "project_endpoint": (
+                    "https://res.services.ai.azure.com/api/projects/proj"
+                ),
+                "credential": _FakeTokenCredential(),
+            },
+        ],
+        ids=[
+            "endpoint_key_api_version",
+            "endpoint_token_credential",
+            "project_endpoint_token_credential",
+        ],
+    )
+    def test_client_options_are_forwarded(self, kwargs: dict) -> None:
+        from langchain_azure_ai.embeddings.openai import (
+            AzureAIOpenAIApiEmbeddingsModel,
+        )
+
+        m = AzureAIOpenAIApiEmbeddingsModel(
+            model="text-embedding-3-small",
+            timeout=7,
+            max_retries=9,
+            default_headers={"X-Test": "1"},
+            **kwargs,
+        )
+
+        for client in (m.client._client, m.async_client._client):
+            assert client.timeout == 7
+            assert client.max_retries == 9
+            assert client.default_headers["X-Test"] == "1"
+            assert client.default_headers["x-ms-useragent"] == "langchain-azure-ai"

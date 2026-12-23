@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import re
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, contextmanager
 from inspect import signature
 from types import TracebackType
 from typing import Any, List, Optional, Type, Union
@@ -56,6 +58,9 @@ extension, not a skill under the Agent Skills specification
 
 _DEFAULT_SKILLS_BASE_PATH: str = "/skills/"
 """Default virtual base path under which skill files are placed for deepagents."""
+
+_TRACER_NAME: str = "langchain_azure_ai.tools.toolbox"
+"""OpenTelemetry tracer name used for toolbox loading spans."""
 
 
 _FOUNDRY_CALL_ID_HEADER: str = "x-agent-foundry-call-id"
@@ -138,6 +143,22 @@ def _normalize_scheme(scheme: str) -> str:
     return normalized[:-1] if normalized.endswith("s") else normalized
 
 
+# RFC 3986: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+_URI_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*")
+
+
+def _span_resource_scheme(scheme: Optional[str]) -> Optional[str]:
+    """Return the normalized scheme to record on a loading span, if it is one.
+
+    Only values with valid URI scheme syntax are recorded. Anything else, such
+    as a full resource URI passed by mistake, is left off the span so its path
+    or query string is never exported. Resource filtering is not affected.
+    """
+    if scheme is None or _URI_SCHEME_RE.fullmatch(scheme) is None:
+        return None
+    return _normalize_scheme(scheme)
+
+
 def _resource_name_from_uri(uri: str) -> str:
     """Extract the resource name from an MCP resource URI.
 
@@ -172,8 +193,14 @@ def _run_async(coro: Any) -> Any:
     except RuntimeError:
         return asyncio.run(coro)
 
+    # Copy the caller's context so spans and other context variables (such as
+    # the current OpenTelemetry span and the AgentServer request context that
+    # carries the Foundry call ID) are visible inside the worker thread. The
+    # sync wrappers then behave like their async forms, for example by
+    # forwarding ``x-agent-foundry-call-id`` on outbound toolbox requests.
+    ctx = contextvars.copy_context()
     with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(lambda: asyncio.run(coro)).result()
+        return pool.submit(ctx.run, asyncio.run, coro).result()
 
 
 def _build_toolbox_mcp_url(
@@ -213,6 +240,8 @@ async def _fetch_require_approval_tools(
     endpoint: str,
     auth: Any,
     extra_headers: dict[str, str],
+    *,
+    load_span: Optional[_ToolboxLoadSpan] = None,
 ) -> dict[str, str]:
     """Fetch tool approval configuration from the toolbox MCP endpoint.
 
@@ -232,11 +261,115 @@ async def _fetch_require_approval_tools(
         resp = await hc.post(endpoint, json=payload)
         resp.raise_for_status()
 
+    body = resp.json()
+    if (
+        load_span is not None
+        and isinstance(body, dict)
+        and body.get("error") is not None
+    ):
+        # A JSON-RPC error still yields an empty mapping for the caller, but the
+        # load did not succeed, so the span must not report success.
+        load_span.mark_error(_JSONRPC_ERROR_TYPE)
+
     return {
         t["name"]: t["_meta"]["tool_configuration"]["require_approval"]
-        for t in resp.json().get("result", {}).get("tools", [])
+        for t in body.get("result", {}).get("tools", [])
         if t.get("_meta", {}).get("tool_configuration", {}).get("require_approval")
     }
+
+
+_JSONRPC_ERROR_TYPE = "JSONRPCError"
+"""``error.type`` recorded when a toolbox returns a JSON-RPC error response."""
+
+
+# ── Loading spans ──────────────────────────────────────────────────────────────
+
+
+class _ToolboxLoadSpan:
+    """Collects the result of one toolbox loading operation for its span."""
+
+    def __init__(self, span: Any) -> None:
+        self._span = span
+        self.consent_required = False
+        self.error_type: Optional[str] = None
+
+    def mark_error(self, error_type: str) -> None:
+        """Mark the load as failed without raising, keeping the return value."""
+        self.error_type = error_type
+
+    def set_item_count(self, count: int) -> None:
+        """Record how many items the operation returned."""
+        if self._span is not None:
+            self._span.set_attribute("azure.ai.toolbox.item_count", count)
+
+    def mark_consent_required(self) -> None:
+        """Mark that the toolbox needs OAuth consent before it can be loaded."""
+        self.consent_required = True
+
+
+@contextmanager
+def _trace_toolbox_load(
+    operation: str,
+    toolbox_name: str,
+    toolbox_version: Optional[str],
+    **attributes: Any,
+) -> Iterator[_ToolboxLoadSpan]:
+    """Wrap a toolbox loading operation in an OpenTelemetry span.
+
+    The span uses the application's tracer provider; nothing is configured or
+    exported here. When ``opentelemetry`` is not installed this is a no-op.
+    Only the operation, toolbox identity, item count, outcome and error type
+    are recorded: resource contents, credentials, consent URLs and exception
+    messages are never added to the span.
+
+    ``azure.ai.toolbox.outcome`` is ``"success"``, ``"error"``, or
+    ``"consent_required"`` when the toolbox returned the OAuth consent
+    fallback tool instead of loading.
+    """
+    try:
+        from opentelemetry import trace as otel_trace
+        from opentelemetry.trace import SpanKind, Status, StatusCode
+    except ImportError:
+        otel_trace = None
+
+    if otel_trace is None:
+        yield _ToolboxLoadSpan(None)
+        return
+
+    tracer = otel_trace.get_tracer(_TRACER_NAME)
+    with tracer.start_as_current_span(
+        f"toolbox.{operation}",
+        kind=SpanKind.INTERNAL,
+        record_exception=False,
+        set_status_on_exception=False,
+    ) as span:
+        span.set_attribute("azure.ai.toolbox.operation", operation)
+        span.set_attribute("azure.ai.toolbox.name", toolbox_name)
+        if toolbox_version is not None:
+            span.set_attribute("azure.ai.toolbox.version", toolbox_version)
+        for key, value in attributes.items():
+            if value is not None:
+                span.set_attribute(f"azure.ai.toolbox.{key}", value)
+
+        load_span = _ToolboxLoadSpan(span)
+        try:
+            yield load_span
+        except BaseException as exc:
+            error_type = type(exc).__qualname__
+            span.set_attribute("azure.ai.toolbox.outcome", "error")
+            span.set_attribute("error.type", error_type)
+            span.set_status(Status(StatusCode.ERROR, error_type))
+            raise
+
+        if load_span.error_type is not None:
+            span.set_attribute("azure.ai.toolbox.outcome", "error")
+            span.set_attribute("error.type", load_span.error_type)
+            span.set_status(Status(StatusCode.ERROR, load_span.error_type))
+        elif load_span.consent_required:
+            span.set_attribute("azure.ai.toolbox.outcome", "consent_required")
+            span.set_attribute("azure.ai.toolbox.consent_required", True)
+        else:
+            span.set_attribute("azure.ai.toolbox.outcome", "success")
 
 
 # ── OAuth consent-error helpers ────────────────────────────────────────────────
@@ -627,6 +760,12 @@ class AzureAIProjectToolbox(BaseModel):
                     _apply_platform_headers(request)
                     yield request
 
+                async def async_auth_flow(self, request: Any) -> Any:  # type: ignore[override]
+                    token = await asyncio.to_thread(self._get_token)
+                    request.headers["Authorization"] = f"Bearer {token}"
+                    _apply_platform_headers(request)
+                    yield request
+
             auth = _TokenBearerAuth(token_provider)
 
         return auth, extra_headers
@@ -674,9 +813,13 @@ class AzureAIProjectToolbox(BaseModel):
         Raises:
             ValueError: If ``project_endpoint`` or ``toolbox_name`` is not set.
         """
-        self._validate_required_fields()
-        client = self._build_mcp_client()
-        return await self._fetch_tools(client)
+        with self._trace_load("get_tools") as load_span:
+            self._validate_required_fields()
+            client = self._build_mcp_client()
+            tools = await self._fetch_tools(client, load_span=load_span)
+            if not load_span.consent_required:
+                load_span.set_item_count(len(tools))
+            return tools
 
     async def get_tools_requiring_approval(self) -> List[str]:
         """Return names of toolbox tools that require runtime approval.
@@ -691,14 +834,19 @@ class AzureAIProjectToolbox(BaseModel):
         Raises:
             ValueError: If ``project_endpoint`` or ``toolbox_name`` is not set.
         """
-        self._validate_required_fields()
-        auth, extra_headers = self._build_auth_and_headers()
-        approval_map = await _fetch_require_approval_tools(
-            self.toolbox_endpoint,
-            auth,
-            extra_headers,
-        )
-        return [name for name, val in approval_map.items() if val == "always"]
+        with self._trace_load("get_tools_requiring_approval") as load_span:
+            self._validate_required_fields()
+            auth, extra_headers = self._build_auth_and_headers()
+            approval_map = await _fetch_require_approval_tools(
+                self.toolbox_endpoint,
+                auth,
+                extra_headers,
+                load_span=load_span,
+            )
+            names = [name for name, val in approval_map.items() if val == "always"]
+            if load_span.error_type is None:
+                load_span.set_item_count(len(names))
+            return names
 
     async def aget_tools(self) -> List[BaseTool]:
         """Async alias for ``get_tools()``.
@@ -742,48 +890,54 @@ class AzureAIProjectToolbox(BaseModel):
         Raises:
             ValueError: If ``project_endpoint`` or ``toolbox_name`` is not set.
         """
-        self._validate_required_fields()
+        scheme_filter = _span_resource_scheme(scheme) if uris is None else None
+        with self._trace_load(
+            "get_resources", resource_scheme=scheme_filter
+        ) as load_span:
+            self._validate_required_fields()
 
-        try:
-            from langchain_mcp_adapters.resources import load_mcp_resources
-        except ImportError as ex:
-            raise ImportError(
-                "AzureAIProjectToolbox requires 'langchain-mcp-adapters' and 'httpx'. "
-                "Install them with:\n"
-                "  pip install langchain-mcp-adapters httpx"
-            ) from ex
+            try:
+                from langchain_mcp_adapters.resources import load_mcp_resources
+            except ImportError as ex:
+                raise ImportError(
+                    "AzureAIProjectToolbox requires 'langchain-mcp-adapters' "
+                    "and 'httpx'. "
+                    "Install them with:\n"
+                    "  pip install langchain-mcp-adapters httpx"
+                ) from ex
 
-        client = self._build_mcp_client()
-        async with client.session(_MCP_SERVER_NAME) as session:
-            if uris is not None:
-                uri_list = [uris] if isinstance(uris, str) else list(uris)
-            else:
-                listed = await session.list_resources()
-                uri_list = [str(resource.uri) for resource in listed.resources]
-                if scheme is not None:
-                    target = _normalize_scheme(scheme)
-                    uri_list = [
-                        uri
-                        for uri in uri_list
-                        if _normalize_scheme(urlparse(uri).scheme) == target
-                    ]
+            client = self._build_mcp_client()
+            async with client.session(_MCP_SERVER_NAME) as session:
+                if uris is not None:
+                    uri_list = [uris] if isinstance(uris, str) else list(uris)
+                else:
+                    listed = await session.list_resources()
+                    uri_list = [str(resource.uri) for resource in listed.resources]
+                    if scheme is not None:
+                        target = _normalize_scheme(scheme)
+                        uri_list = [
+                            uri
+                            for uri in uri_list
+                            if _normalize_scheme(urlparse(uri).scheme) == target
+                        ]
 
-            blobs: List[Blob] = await load_mcp_resources(session, uris=uri_list)
+                blobs: List[Blob] = await load_mcp_resources(session, uris=uri_list)
 
-        for blob in blobs:
-            uri = blob.metadata.get("uri") if blob.metadata else None
-            if not uri:
-                continue
-            if blob.metadata is None:
-                blob.metadata = {}
-            blob.metadata.setdefault("source", _resource_name_from_uri(str(uri)))
+            for blob in blobs:
+                uri = blob.metadata.get("uri") if blob.metadata else None
+                if not uri:
+                    continue
+                if blob.metadata is None:
+                    blob.metadata = {}
+                blob.metadata.setdefault("source", _resource_name_from_uri(str(uri)))
 
-        logger.info(
-            "Loaded %d resource(s) from toolbox %s",
-            len(blobs),
-            self.toolbox_endpoint,
-        )
-        return blobs
+            logger.info(
+                "Loaded %d resource(s) from toolbox %s",
+                len(blobs),
+                self.toolbox_endpoint,
+            )
+            load_span.set_item_count(len(blobs))
+            return blobs
 
     def get_resources(
         self,
@@ -887,49 +1041,51 @@ class AzureAIProjectToolbox(BaseModel):
                 if ``project_endpoint`` or ``toolbox_name`` is not set.
             ImportError: If ``deepagents`` is not installed.
         """
-        if not (base_path.startswith("/") and base_path.endswith("/")):
-            raise ValueError(
-                f"base_path must start and end with '/', got {base_path!r}."
+        with self._trace_load("get_skills") as load_span:
+            if not (base_path.startswith("/") and base_path.endswith("/")):
+                raise ValueError(
+                    f"base_path must start and end with '/', got {base_path!r}."
+                )
+
+            try:
+                from deepagents.backends.utils import create_file_data
+            except ImportError as ex:
+                raise ImportError(
+                    "AzureAIProjectToolbox.get_skills() requires 'deepagents'. "
+                    "Install it with:\n  pip install deepagents"
+                ) from ex
+
+            blobs = await self.aget_resources(scheme=_SKILL_SCHEME)
+
+            skill_files: dict[str, Any] = {}
+            uploads: List[tuple[str, bytes]] = []
+            for blob in blobs:
+                name = blob.source
+                if not name:
+                    continue
+                # Skip the toolbox's skills index (``skill://index.json``): it is a
+                # discovery aid, not a skill under the Agent Skills specification.
+                if name == _SKILL_INDEX_NAME:
+                    continue
+                # Foundry surfaces each skill's resource name as its full path
+                # (e.g. ``jokes-teller/SKILL.md``), so place it directly under
+                # ``base_path``.
+                path = f"{base_path}{name.strip('/')}"
+                content = blob.as_string()
+                skill_files[path] = create_file_data(content)
+                uploads.append((path, content.encode("utf-8")))
+
+            if backend is not None:
+                await backend.aupload_files(uploads)
+
+            logger.info(
+                "Prepared %d skill file(s) from toolbox %s under %s",
+                len(skill_files),
+                self.toolbox_endpoint,
+                base_path,
             )
-
-        try:
-            from deepagents.backends.utils import create_file_data
-        except ImportError as ex:
-            raise ImportError(
-                "AzureAIProjectToolbox.get_skills() requires 'deepagents'. "
-                "Install it with:\n  pip install deepagents"
-            ) from ex
-
-        blobs = await self.aget_resources(scheme=_SKILL_SCHEME)
-
-        skill_files: dict[str, Any] = {}
-        uploads: List[tuple[str, bytes]] = []
-        for blob in blobs:
-            name = blob.source
-            if not name:
-                continue
-            # Skip the toolbox's skills index (``skill://index.json``): it is a
-            # discovery aid, not a skill under the Agent Skills specification.
-            if name == _SKILL_INDEX_NAME:
-                continue
-            # Foundry surfaces each skill's resource name as its full path
-            # (e.g. ``jokes-teller/SKILL.md``), so place it directly under
-            # ``base_path``.
-            path = f"{base_path}{name.strip('/')}"
-            content = blob.as_string()
-            skill_files[path] = create_file_data(content)
-            uploads.append((path, content.encode("utf-8")))
-
-        if backend is not None:
-            await backend.aupload_files(uploads)
-
-        logger.info(
-            "Prepared %d skill file(s) from toolbox %s under %s",
-            len(skill_files),
-            self.toolbox_endpoint,
-            base_path,
-        )
-        return skill_files
+            load_span.set_item_count(len(skill_files))
+            return skill_files
 
     def get_skills(
         self,
@@ -961,11 +1117,22 @@ class AzureAIProjectToolbox(BaseModel):
         """
         return _run_async(self.aget_skills(base_path=base_path, backend=backend))
 
-    async def _fetch_tools(self, client: Any) -> List[BaseTool]:
+    def _trace_load(
+        self, operation: str, **attributes: Any
+    ) -> AbstractContextManager[_ToolboxLoadSpan]:
+        """Return a loading span context manager for this toolbox."""
+        return _trace_toolbox_load(
+            operation, self.toolbox_name, self.toolbox_version, **attributes
+        )
+
+    async def _fetch_tools(
+        self, client: Any, *, load_span: Optional[_ToolboxLoadSpan] = None
+    ) -> List[BaseTool]:
         """Post-process tools returned by the MCP client.
 
         Applies handle_tool_error, schema sanitization, and consent-error
-        recovery before returning the final tool list.
+        recovery before returning the final tool list. When ``load_span`` is
+        given, the OAuth consent fallback is marked on it.
         """
         from langchain_core.tools import tool as _tool
 
@@ -974,6 +1141,8 @@ class AzureAIProjectToolbox(BaseModel):
         except BaseException as exc:
             consent_url = _extract_consent_url(exc)
             if consent_url is not None:
+                if load_span is not None:
+                    load_span.mark_consent_required()
                 logger.warning(
                     "OAuth consent required for toolbox at %s. "
                     "Visit the URL below to authorize, then restart the agent:\n\n"
