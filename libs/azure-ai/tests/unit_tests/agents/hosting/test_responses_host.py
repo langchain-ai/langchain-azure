@@ -2524,19 +2524,20 @@ async def test_checkpointed_graph_removes_non_adjacent_tool_messages() -> None:
     request = _request()
     context = _context(response_id="thread-stale-tool-calls", conversation_id=None)
     config = await server.build_runnable_config(request, context)
-    await server.graph.aupdate_state(
-        config,
-        {
-            "messages": [
-                AIMessage(
-                    content="",
-                    tool_calls=[{"id": "call_stale", "name": "tool", "args": {}}],
-                ),
-                HumanMessage(content="interleaved"),
-                ToolMessage(content="stale", tool_call_id="call_stale"),
-            ]
-        },
-    )
+    original_state: MessagesState = {
+        "messages": [
+            AIMessage(
+                id="stale-call",
+                content="",
+                tool_calls=[{"id": "call_stale", "name": "tool", "args": {}}],
+            ),
+            HumanMessage(id="interleaved", content="interleaved"),
+            ToolMessage(id="stale-result", content="stale", tool_call_id="call_stale"),
+        ]
+    }
+    original_config = await server.graph.aupdate_state(config, original_state)
+    original_snapshot = await server.graph.aget_state(original_config)
+    assert original_snapshot.values == original_state
 
     _ = [
         event
@@ -2553,6 +2554,16 @@ async def test_checkpointed_graph_removes_non_adjacent_tool_messages() -> None:
         isinstance(message, AIMessage) and message.tool_calls
         for message in seen_messages
     )
+
+    historical_snapshot = await server.graph.aget_state(original_config)
+    assert historical_snapshot.values == original_state
+
+    latest_snapshot = await server.graph.aget_state(config)
+    assert [message.content for message in latest_snapshot.values["messages"]] == [
+        "interleaved",
+        "hello",
+        "done",
+    ]
 
 
 @pytest.mark.parametrize(
