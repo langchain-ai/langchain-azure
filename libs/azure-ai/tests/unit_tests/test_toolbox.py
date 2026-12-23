@@ -183,6 +183,7 @@ class TestAzureAIProjectToolboxApproval:
             endpoint: str,
             auth: Any,
             extra_headers: dict[str, str],
+            **kwargs: Any,
         ) -> dict[str, str]:
             assert endpoint == toolbox.toolbox_endpoint
             assert auth == "AUTH"
