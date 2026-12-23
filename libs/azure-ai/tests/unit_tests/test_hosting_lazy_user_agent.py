@@ -17,6 +17,17 @@ def _run_fresh_process(source: str, *args: str) -> None:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(PACKAGE_ROOT)
     env.pop("LANGCHAIN_AZURE_AI_USER_AGENT_DISABLED", None)
+    for key in (
+        "APPLICATIONINSIGHTS_CONNECTION_STRING",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    ):
+        env.pop(key, None)
+    env["OTEL_SDK_DISABLED"] = "true"
+    env["APPLICATIONINSIGHTS_STATSBEAT_DISABLED_ALL"] = "true"
+    env["MICROSOFT_OTEL_SDKSTATS_DISABLED"] = "true"
     result = subprocess.run(
         [sys.executable, "-c", textwrap.dedent(source), *args],
         capture_output=True,
@@ -79,6 +90,7 @@ def test_config_driven_echo_startup_does_not_load_model_sdks(
         import asyncio
         import os
         from pathlib import Path
+        import runpy
         import sys
         from unittest.mock import patch
 
@@ -86,14 +98,21 @@ def test_config_driven_echo_startup_does_not_load_model_sdks(
         os.environ["AGENTSERVER_STATE_ROOT"] = str(Path(directory) / "state")
         os.chdir(directory)
         from azure.ai.agentserver.core import AgentServerHost
-        from langchain_azure_ai.agents.hosting import run
 
         # Keep CLI config loading, graph loading and host construction; skip listening.
-        with patch.object(AgentServerHost, "run", autospec=True) as serve:
-            run.main(["--protocol", protocol, "--host", "127.0.0.1", "--port", "18088"])
+        argv = ["run", "--protocol", protocol, "--host", "127.0.0.1", "--port", "18088"]
+        with (
+            patch.object(AgentServerHost, "run", autospec=True) as serve,
+            patch.object(sys, "argv", argv),
+        ):
+            runpy.run_module(
+                "langchain_azure_ai.agents.hosting.run", run_name="__main__"
+            )
         serve.assert_called_once()
         assert "openai" not in sys.modules
         assert "anthropic" not in sys.modules
+        if protocol == "invocations":
+            assert "azure.ai.agentserver.responses" not in sys.modules
 
         from langchain_core.messages import HumanMessage
         from main import graph
@@ -200,6 +219,14 @@ def test_langchain_client_created_later_sends_dynamic_user_agent(
         from langchain_azure_ai._user_agent import BASE_USER_AGENT
 
         provider, mode = sys.argv[1:]
+        http = httpx
+        if provider == "anthropic":
+            from anthropic import DefaultHttpxClient
+
+            if not issubclass(DefaultHttpxClient, httpx.Client):
+                import httpx2
+
+                http = httpx2
         sent_headers = []
 
         def respond(request):
@@ -221,10 +248,10 @@ def test_langchain_client_created_later_sends_dynamic_user_agent(
                     "stop_reason": "end_turn", "stop_sequence": None,
                     "usage": {"input_tokens": 1, "output_tokens": 1},
                 }
-            return httpx.Response(200, json=body, request=request)
+            return http.Response(200, json=body, request=request)
 
-        sync_http = httpx.Client(transport=httpx.MockTransport(respond))
-        async_http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        sync_http = http.Client(transport=http.MockTransport(respond))
+        async_http = http.AsyncClient(transport=http.MockTransport(respond))
         options = dict(
             model="test", api_key="test-key",
             default_headers={"User-Agent": "test-app/1.0", "X-Test": "preserved"},
@@ -276,4 +303,70 @@ def test_langchain_client_created_later_sends_dynamic_user_agent(
         """,
         provider,
         mode,
+    )
+
+
+def test_default_invocations_host_defers_responses_sdk() -> None:
+    _run_fresh_process(
+        """
+        import sys
+        from typing import Optional, get_type_hints
+
+        from langchain_core.messages import AIMessage
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import END, START, MessagesState, StateGraph
+        from langgraph.types import interrupt
+        from starlette.testclient import TestClient
+
+        from langchain_azure_ai.agents.hosting import InvocationsHostServer
+
+        assert "azure.ai.agentserver.responses" not in sys.modules
+
+        def agent(state: MessagesState):
+            answer = interrupt("Continue?")
+            return {"messages": [AIMessage(content=f"Resumed: {answer}")]}
+
+        builder = StateGraph(MessagesState)
+        builder.add_node("agent", agent)
+        builder.add_edge(START, "agent")
+        builder.add_edge("agent", END)
+        graph = builder.compile(checkpointer=InMemorySaver())
+
+        with TestClient(InvocationsHostServer(graph).app) as client:
+            path = "/invocations?agent_session_id=approval"
+            pending = client.post(path, json={"message": "hello"})
+            assert pending.status_code == 200, pending.text
+            call = pending.json()["output"][0]
+            assert call["type"] == "function_call"
+            resumed = client.post(
+                path,
+                json={
+                    "stream": True,
+                    "message": [
+                        {
+                            "type": "function_call_output",
+                            "call_id": call["call_id"],
+                            "output": "yes",
+                        }
+                    ],
+                },
+            )
+            assert resumed.status_code == 200, resumed.text
+            assert "Resumed: yes" in resumed.text
+            assert "event: done" in resumed.text
+            background = client.post(
+                "/invocations",
+                json={"message": "hello", "background": True},
+            )
+            assert background.status_code == 400, background.text
+
+        assert "azure.ai.agentserver.responses" not in sys.modules
+
+        hints = get_type_hints(InvocationsHostServer.__init__)
+        from azure.ai.agentserver.responses import ResponsesServerOptions
+        from langchain_azure_ai.agents.hosting import run
+
+        assert hints["options"] == Optional[ResponsesServerOptions]
+        assert run.ResponsesServerOptions is ResponsesServerOptions
+        """,
     )

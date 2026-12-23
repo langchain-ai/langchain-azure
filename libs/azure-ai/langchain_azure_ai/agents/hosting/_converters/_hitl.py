@@ -51,19 +51,16 @@ import logging
 from collections.abc import AsyncIterator, Iterable, Sequence
 from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
-from azure.ai.agentserver.responses import ResponseEventStream
-from azure.ai.agentserver.responses.models import (
-    FunctionCallOutputItemParam,
-    ItemFunctionToolCall,
-    MCPApprovalResponse,
-)
-from azure.ai.agentserver.responses.models._generated import (
-    OutputItemMcpApprovalRequest,
-)
 from langchain_core.runnables import Runnable, RunnableConfig
 from langgraph.types import Command, Interrupt
 
 if TYPE_CHECKING:
+    from azure.ai.agentserver.responses import ResponseEventStream
+    from azure.ai.agentserver.responses.models import (
+        FunctionCallOutputItemParam,
+        ItemFunctionToolCall,
+        MCPApprovalResponse,
+    )
     from langgraph.types import StateSnapshot
 
 logger = logging.getLogger(__name__)
@@ -786,6 +783,10 @@ async def emit_interrupts(
     Yields:
         Responses API event payload dicts.
     """
+    from azure.ai.agentserver.responses.models._generated import (
+        OutputItemMcpApprovalRequest,
+    )
+
     for interrupt in interrupts:
         if not isinstance(interrupt, Interrupt):
             continue

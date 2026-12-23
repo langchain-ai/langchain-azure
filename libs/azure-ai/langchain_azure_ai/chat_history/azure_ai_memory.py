@@ -51,28 +51,28 @@ def _map_message_to_foundry_item(message: BaseMessage) -> EasyInputMessageParam:
     """
     msg_type = getattr(message, "type", "") or message.__class__.__name__
     msg_type = msg_type.lower()
-    content = (
-        message.content if isinstance(message.content, str) else str(message.content)
-    )
+    # ``text`` joins the text blocks of list content (e.g. reasoning + text)
+    # instead of storing the repr of the block list.
+    content = str(message.text)
 
     if "human" in msg_type:
-        return EasyInputMessageParam(content=content, role="user")
+        return EasyInputMessageParam(type="message", content=content, role="user")
     if "ai" in msg_type:
-        return EasyInputMessageParam(content=content, role="assistant")
+        return EasyInputMessageParam(type="message", content=content, role="assistant")
     if "tool" in msg_type:
         # Tool messages are treated as assistant output
-        return EasyInputMessageParam(content=content, role="assistant")
+        return EasyInputMessageParam(type="message", content=content, role="assistant")
     if "system" in msg_type:
-        return EasyInputMessageParam(content=content, role="system")
+        return EasyInputMessageParam(type="message", content=content, role="system")
     if "developer" in msg_type:
-        return EasyInputMessageParam(content=content, role="developer")
+        return EasyInputMessageParam(type="message", content=content, role="developer")
 
     # Fallback for unknown types
     logger.debug(
         f"Unmapped message type '{msg_type}' from "
         f"{message.__class__.__name__}, defaulting to user role"
     )
-    return EasyInputMessageParam(content=content, role="user")
+    return EasyInputMessageParam(type="message", content=content, role="user")
 
 
 @experimental()

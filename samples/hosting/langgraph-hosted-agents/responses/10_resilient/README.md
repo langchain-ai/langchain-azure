@@ -174,6 +174,15 @@ checkpoint.
 
 ## Protocol reference
 
+> **Note:** The `curl` commands in this section target the local host
+> (`http://127.0.0.1:8088/responses`), which accepts an arbitrary
+> `"conversation": "trip-demo"` string alongside `previous_response_id`.
+> Against a deployed Microsoft Foundry agent, either omit `conversation` and
+> chain turns with `previous_response_id` (as `client/client.py --auth` does)
+> or create a platform `conv_...` ID via `conversations.create()` without
+> combining it with `previous_response_id`. See
+> [Invoke the Deployed Agent](../../README.md#invoke-the-deployed-agent).
+
 ### Create and retrieve a response
 
 Choose the response ID before create and reuse it for all recovery requests:

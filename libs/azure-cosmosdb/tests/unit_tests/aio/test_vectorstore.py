@@ -727,3 +727,82 @@ async def test_async_euclidean_threshold_keeps_low_distance() -> None:
 async def test_async_euclidean_threshold_skips_high_distance() -> None:
     results = await _run_threshold_test("euclidean", 0.9, 0.5)
     assert len(results) == 0
+
+
+# ---- where_parameters are sent as query parameters --------------------------
+
+
+async def test_async_structured_query_filter_sent_as_query_parameters() -> None:
+    from langchain_core.structured_query import (
+        Comparator,
+        Comparison,
+        StructuredQuery,
+    )
+
+    from langchain_azure_cosmosdb._query_constructor import (
+        AzureCosmosDbNoSQLTranslator,
+    )
+
+    store = _make_store()
+    calls: List[Dict[str, Any]] = []
+
+    async def fake_query_items(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        for item in []:
+            yield item
+
+    setattr(store._container, "query_items", fake_query_items)
+    value = "O'Brien"
+    query, kwargs = AzureCosmosDbNoSQLTranslator().visit_structured_query(
+        StructuredQuery(
+            query="q",
+            filter=Comparison(comparator=Comparator.EQ, attribute="title", value=value),
+        )
+    )
+    await store.asimilarity_search(query, **kwargs)
+
+    assert "WHERE c.title = @filter_value_0" in calls[0]["query"]
+    assert value not in calls[0]["query"]
+    assert {"name": "@filter_value_0", "value": value} in calls[0]["parameters"]
+
+
+@pytest.mark.parametrize(
+    "method, last_positional",
+    [
+        ("asimilarity_search", "threshold"),
+        ("asimilarity_search_with_score", "threshold"),
+        ("amax_marginal_relevance_search", "weights"),
+        ("amax_marginal_relevance_search_by_vector", "weights"),
+    ],
+)
+def test_async_where_parameters_is_keyword_only(
+    method: str, last_positional: str
+) -> None:
+    import inspect
+
+    params = inspect.signature(
+        getattr(AsyncAzureCosmosDBNoSqlVectorSearch, method)
+    ).parameters
+    positional = [
+        name
+        for name, p in params.items()
+        if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    ]
+    assert positional[-1] == last_positional
+    assert params["where_parameters"].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def test_async_construct_query_generated_names_never_collide() -> None:
+    store = _make_store()
+    query, params = store._construct_query(
+        k=4,
+        search_type="hybrid",
+        embeddings=[0.1, 0.2, 0.3],
+        projection_mapping={"text": "text", "filter_value_0": "f"},
+        full_text_rank_filter=[{"search_field": "text", "search_text": "a b"}],
+        where="c.t = @filter_value_0",
+        where_parameters=[{"name": "@filter_value_0", "value": "A"}],
+    )
+    names = [p["name"] for p in params]
+    assert len(names) == len(set(names))
+    assert all(name in query for name in names)
