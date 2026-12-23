@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from types import SimpleNamespace
 from typing import Any, Iterator
 
 import pytest
@@ -133,7 +134,10 @@ class TestToolsSpans:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         toolbox = _toolbox()
-        consent_error = RuntimeError(f"Authorize at {_CONSENT_URL}")
+        consent_error = RuntimeError("Consent required")
+        consent_error.error = SimpleNamespace(  # type: ignore[attr-defined]
+            code=-32006, message=_CONSENT_URL
+        )
         monkeypatch.setattr(
             toolbox, "_build_mcp_client", lambda: _ToolsClient(consent_error)
         )
