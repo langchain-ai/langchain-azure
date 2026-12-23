@@ -10,6 +10,26 @@ The examples use Python, uv, the hosted Responses protocol, and source-code depl
 
 Clients that use LangGraph Server APIs, custom HTTP routes, or Studio views need separate adaptation. See the [Responses hosting limitations](langgraph-to-foundry/02-run-locally.md#identify-the-existing-graph-entry-point).
 
+## Use a coding agent
+
+Install the [Microsoft Foundry Skill](https://learn.microsoft.com/azure/foundry/how-to/develop/use-microsoft-foundry-skill) in your coding assistant. Open your agent repository and copy this prompt to prepare and test it locally.
+
+```text
+Use the Microsoft Foundry Skill to prepare this existing Python LangGraph
+agent for Foundry hosting with the Responses API. Keep the existing graph,
+tools, and model calls.
+
+Before editing, inspect the graph's checkpointer and store. If you find no
+checkpointer or need to add or replace either backend, explain the options
+and ask me how to proceed.
+
+Prefer configuration-only hosting. Use the Foundry sample
+langgraph/responses/10-run as a reference for the graph binding and startup
+command. Limit the work to local setup and testing. Start the agent locally,
+send one representative request to /responses, and stop the server.
+Summarize the changes and report whether the request succeeded.
+```
+
 ## Why host your LangGraph application on Foundry?
 
 Microsoft Foundry combines agent hosting with application interfaces, enterprise services, security controls, and diagnostics and evaluation in one platform to help enterprises deliver production-quality AI agents.
@@ -50,26 +70,6 @@ The commands in this guide run on Windows, macOS, and Linux. Blocks labeled `she
 This guide assumes that the Deep Research example from the Deep Agents repository is available at `{local-root}/deep_research`. All application paths in this guide are relative to that directory. The example includes `agent.py`, `research_agent/`, `langgraph.json`, and dependency files. The guide adds Foundry hosting and deployment files alongside them.
 
 Your local `.env` must remain outside source control and source uploads. See [Configure upload exclusions](langgraph-to-foundry/03-prepare-deployment.md#configure-upload-exclusions).
-
-## Use a coding agent
-
-Install the [Microsoft Foundry Skill](https://learn.microsoft.com/azure/foundry/how-to/develop/use-microsoft-foundry-skill) in your coding assistant. Open your agent repository and copy this prompt to prepare and test it locally.
-
-```text
-Use the Microsoft Foundry Skill to prepare this existing Python LangGraph
-agent for Foundry hosting with the Responses API. Keep the existing graph,
-tools, and model calls.
-
-Before editing, inspect the graph's checkpointer and store. If you find no
-checkpointer or need to add or replace either backend, explain the options
-and ask me how to proceed.
-
-Prefer configuration-only hosting. Use the Foundry sample
-langgraph/responses/10-run as a reference for the graph binding and startup
-command. Limit the work to local setup and testing. Start the agent locally,
-send one representative request to /responses, and stop the server.
-Summarize the changes and report whether the request succeeded.
-```
 
 ## Choose a Foundry sample
 
