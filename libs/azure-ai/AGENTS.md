@@ -13,10 +13,8 @@ Apply these instructions to `libs/azure-ai/` in addition to the [repository inst
 
 - Keep feature PRs focused and reviewable; exclude unrelated refactors, cleanup, and pre-existing bug fixes unless the feature requires them.
 - Compare suspected issues against the PR base before reporting them; pre-existing issues are non-blocking unless the feature requires a fix.
-- Record the reviewed head SHA. On re-review, inspect changes since the previous
-  reviewed SHA when available, check CI for the current head, and rerun affected
-  reproductions. Confirm each fix on the current head before marking the finding
-  as addressed.
+- Use the repository's [follow-up review workflow](../../.github/skills/code-review/SKILL.md#follow-up-reviews)
+  to verify fixes on the current PR head.
 - Understand the relevant call flow and change scope before reviewing details. Follow the requested focus, distinguish correctness findings from readability suggestions, and briefly state review coverage and limitations.
 - Prefer consistent behavior across existing and new feature paths. If alignment expands scope, document temporary differences with TODOs for a follow-up PR. Accept deferral of unrelated fixes or alignment when the feature works correctly without regressions.
 - When scope analysis shows a feature is too large for one reviewable PR, plan independently reviewable, working increments, each with its required tests and documentation. Record the plan and a TODO checklist in the relevant design or feature documentation, clearly separating the current PR's scope from deferred work.
