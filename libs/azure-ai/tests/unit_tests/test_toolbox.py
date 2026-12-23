@@ -224,10 +224,13 @@ class TestAzureAIProjectToolboxTools:
                 "azure-apim.net",
                 'tools/list failed: {{"errors":['
                 '{{"error":{{"code":"OTHER","message":"https://example.test"}}}},'
-                '{{"error":{{"code":"CONSENT_REQUIRED","message":"{url}"}}}}]}}',
+                '{{"error":{{"code":"CONSENT_REQUIRED","message":"{url}"}}}}]}}'
+                " (gateway diagnostic)",
             ),
             ("azure-apihub.net", "Consent required ({url})."),
             ("azure-apihub.net", "Consent required '{url}'."),
+            ("azure-apihub.net", "Consent required {{connection}}. Open {url}"),
+            ("azure-apihub.net", "Consent required ('{url}')."),
         ],
     )
     async def test_loading_finds_consent_in_nested_error(
@@ -272,18 +275,21 @@ class TestAzureAIProjectToolboxTools:
         assert raised.value is error
 
     @pytest.mark.parametrize(
-        "url",
+        "message",
         [
             "http://example.test/login",
+            "http://example.test/login?redirect_uri=https://app.example.test/callback",
+            "HTTP://example.test/login?redirect_uri=https://app.example.test/callback",
+            '{"errors":[{"error":{"code":"OTHER","message":"https://example.test"}}]}',
             "https://user@example.test/login",
             "https://example.test:invalid/login",
             "https://example.test:65536/login",
         ],
     )
-    async def test_loading_rejects_invalid_consent_url(self, url: str) -> None:
+    async def test_loading_rejects_invalid_consent_url(self, message: str) -> None:
         error = RuntimeError("Consent required")
         error.error = SimpleNamespace(  # type: ignore[attr-defined]
-            code=-32006, message=url
+            code=-32006, message=message
         )
         toolbox = AzureAIProjectToolbox(
             project_endpoint="https://example.test/api/projects/p", toolbox_name="tb"
@@ -295,7 +301,10 @@ class TestAzureAIProjectToolboxTools:
 
         assert raised.value is error
 
-    async def test_nested_consent_survives_tool_execution(self) -> None:
+    @pytest.mark.parametrize("message_format", ["{url}", "Consent required ('{url}')."])
+    async def test_nested_consent_survives_tool_execution(
+        self, message_format: str
+    ) -> None:
         from langchain_core.tools import StructuredTool
 
         url = (
@@ -303,7 +312,7 @@ class TestAzureAIProjectToolboxTools:
         )
         consent = RuntimeError("Consent required")
         consent.error = SimpleNamespace(  # type: ignore[attr-defined]
-            code=-32006, message=url
+            code=-32006, message=message_format.format(url=url)
         )
 
         def fail() -> str:

@@ -377,15 +377,18 @@ def _trace_toolbox_load(
 
 def _consent_url_candidates(message: str) -> Iterator[str]:
     """Read consent links from a gateway error's JSON payload or plain text."""
-    _, json_start, details = message.partition("{")
-    if json_start:
+    decoder = json.JSONDecoder()
+    end = 0
+    for match in re.finditer(r"\{", message):
+        if match.start() < end:
+            continue  # Skip braces inside an already decoded object.
         try:
-            payload = json.loads(json_start + details)
+            payload, end = decoder.raw_decode(message, match.start())
         except json.JSONDecodeError:
-            return
+            continue
         errors = payload.get("errors") if isinstance(payload, dict) else None
         if not isinstance(errors, list):
-            return
+            continue
         for entry in errors:
             error = entry.get("error") if isinstance(entry, dict) else None
             if isinstance(error, dict) and error.get("code") == "CONSENT_REQUIRED":
@@ -394,9 +397,11 @@ def _consent_url_candidates(message: str) -> Iterator[str]:
                     yield url
         return
 
-    for opening, url in re.findall(r"(['(])?(https://[^\s\"<>]+)", message):
+    for opening, url in re.findall(
+        r"(['(]*)(https?://[^\s\"<>]+)", message, flags=re.IGNORECASE
+    ):
         if opening:
-            closing = ")" if opening == "(" else opening
+            closing = opening[::-1].replace("(", ")")
             url = re.sub(rf"{re.escape(closing)}[.,;:!?]*$", "", url)
         yield url
 
