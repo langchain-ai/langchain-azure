@@ -15,19 +15,12 @@ Clients that use LangGraph Server APIs, custom HTTP routes, or Studio views need
 Install the [Microsoft Foundry Skill](https://learn.microsoft.com/azure/foundry/how-to/develop/use-microsoft-foundry-skill) in your coding assistant. Open your agent repository and copy this prompt to prepare and test it locally.
 
 ```text
-Use the Microsoft Foundry Skill to prepare this existing Python LangGraph
-agent for Foundry hosting with the Responses API. Keep the existing graph,
-tools, and model calls.
+Use the Microsoft Foundry Skill to run this Python LangGraph agent on a
+local Foundry Responses host.
+Keep its graph, tools, and model calls. Test /responses and report the result.
 
-Before editing, inspect the graph's checkpointer and store. If you find no
-checkpointer or need to add or replace either backend, explain the options
-and ask me how to proceed.
-
-Prefer configuration-only hosting. Use the Foundry sample
-langgraph/responses/10-run as a reference for the graph binding and startup
-command. Limit the work to local setup and testing. Start the agent locally,
-send one representative request to /responses, and stop the server.
-Summarize the changes and report whether the request succeeded.
+Check the checkpointer and store before editing. If there is no checkpointer
+or either backend needs to change, ask me how to proceed.
 ```
 
 ## Why host your LangGraph application on Foundry?
