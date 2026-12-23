@@ -12,12 +12,13 @@ Clients that use LangGraph Server APIs, custom HTTP routes, or Studio views need
 
 ## Use a coding agent
 
-Install the [Microsoft Foundry Skill](https://learn.microsoft.com/azure/foundry/how-to/develop/use-microsoft-foundry-skill) in your coding assistant. Open your agent repository and copy this prompt to prepare and test it locally.
+Install the [Microsoft Foundry Skill](https://learn.microsoft.com/azure/foundry/how-to/develop/use-microsoft-foundry-skill) in your coding assistant. Open your agent repository and copy this prompt to test it locally, then deploy it to your Foundry project.
 
 ```text
-Use the Microsoft Foundry Skill to run this Python LangGraph agent on a
-local Foundry Responses host.
-Keep its graph, tools, and model calls. Test /responses and report the result.
+Use the Microsoft Foundry Skill to re-host this Python LangGraph agent on
+Microsoft Foundry over the Responses API. Keep its graph, tools, and model
+calls. Test it locally, then deploy it to my Foundry project and verify that
+the deployed agent responds.
 ```
 
 ## Why host your LangGraph application on Foundry?
