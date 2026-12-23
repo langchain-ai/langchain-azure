@@ -4,7 +4,7 @@ The SDKs under `libs/` are maintained independently by different teams.
 
 - Before working in `libs/<sdk>/`, read and follow `libs/<sdk>/AGENTS.md` and any more specific `AGENTS.md` files along the target path.
 - For changes spanning multiple SDKs, read each affected SDK's instructions and keep its conventions scoped to that SDK.
-- All SDKs must support Python 3.11 through 3.15 (inclusive).
+- All SDKs must support Python 3.11 through 3.14 (inclusive).
 - Before changing behavior, use the relevant issues, package documentation, and
   tests to identify the expected behavior and the contracts to preserve.
 - Keep existing persisted data usable across upgrades, including when changing
