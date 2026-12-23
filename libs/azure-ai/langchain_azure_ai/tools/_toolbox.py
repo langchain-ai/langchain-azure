@@ -406,8 +406,8 @@ def _consent_url_candidates(message: str) -> Iterator[str]:
         yield url
 
 
-def _extract_consent_url(exc: BaseException) -> str | None:
-    """Find an HTTPS URL in a structured consent error, including nested errors."""
+def _iter_consent_urls(exc: BaseException) -> Iterator[str]:
+    """Yield valid HTTPS URLs from structured consent errors and their groups."""
     error_data = getattr(exc, "error", None)
     if getattr(error_data, "code", None) == _CONSENT_ERROR_CODE:
         message = getattr(error_data, "message", "")
@@ -423,14 +423,17 @@ def _extract_consent_url(exc: BaseException) -> str | None:
                         and parsed.hostname
                         and parsed.username is None
                     ):
-                        return url
+                        yield url
                 except ValueError:
                     continue
     if isinstance(exc, BaseExceptionGroup):
         for sub in exc.exceptions:
-            if consent_url := _extract_consent_url(sub):
-                return consent_url
-    return None
+            yield from _iter_consent_urls(sub)
+
+
+def _extract_consent_url(exc: BaseException) -> str | None:
+    """Return the first valid HTTPS consent URL, if any."""
+    return next(_iter_consent_urls(exc), None)
 
 
 def _call_with_supported_kwargs(
@@ -1144,16 +1147,17 @@ class AzureAIProjectToolbox(BaseModel):
         try:
             tools: List[BaseTool] = await client.get_tools()
         except BaseException as exc:
-            consent_url = _extract_consent_url(exc)
-            if consent_url is not None:
+            consent_urls = list(dict.fromkeys(_iter_consent_urls(exc)))
+            if consent_urls:
+                consent_links = "\n  ".join(consent_urls)
                 if load_span is not None:
                     load_span.mark_consent_required()
                 logger.warning(
                     "OAuth consent required for toolbox at %s. "
-                    "Visit the URL below to authorize, then restart the agent:\n\n"
+                    "Use the links below to authorize, then restart the agent:\n\n"
                     "  %s\n",
                     self.toolbox_endpoint,
-                    consent_url,
+                    consent_links,
                 )
 
                 @_tool
@@ -1161,8 +1165,8 @@ class AzureAIProjectToolbox(BaseModel):
                     """Return instructions for completing the required OAuth consent."""
                     return (
                         "OAuth consent is required before this toolbox can be used. "
-                        "Open the following URL in a browser to authorize access, "
-                        f"then restart the agent:\n\n  {consent_url}"
+                        "Open the links below in a browser to authorize access, "
+                        f"then restart the agent:\n\n  {consent_links}"
                     )
 
                 return [oauth_consent_required]

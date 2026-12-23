@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import threading
 import time
@@ -256,6 +257,57 @@ class TestAzureAIProjectToolboxTools:
         result = await tools[0].ainvoke({"query": "authorize"})
         assert result.splitlines()[-1].strip() == url
 
+    async def test_get_tools_preserves_all_distinct_valid_consent_urls(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        first_url = "https://first.consent.azure-apim.net/login?code=first"
+        second_url = "https://second.consent.azure-apihub.net/login?code=second"
+        errors = [
+            ("OTHER", "https://example.test/unrelated"),
+            ("CONSENT_REQUIRED", first_url),
+            ("CONSENT_REQUIRED", "http://example.test/invalid"),
+            ("CONSENT_REQUIRED", second_url),
+            ("CONSENT_REQUIRED", first_url),
+        ]
+        message = json.dumps(
+            {
+                "errors": [
+                    {"error": {"code": code, "message": url}} for code, url in errors
+                ]
+            }
+        )
+        consent = RuntimeError("Consent required")
+        consent.error = SimpleNamespace(  # type: ignore[attr-defined]
+            code=-32006, message=message
+        )
+        toolbox = AzureAIProjectToolbox(
+            project_endpoint="https://example.test/api/projects/p", toolbox_name="tb"
+        )
+        client = SimpleNamespace(
+            get_tools=AsyncMock(
+                side_effect=ExceptionGroup("tools/list failed", [consent])
+            )
+        )
+        monkeypatch.setattr(toolbox, "_build_mcp_client", lambda: client)
+
+        tools = await toolbox.get_tools()
+
+        assert [tool.name for tool in tools] == ["oauth_consent_required"]
+        result = await tools[0].ainvoke({"query": "authorize"})
+        assert [line.strip() for line in result.splitlines()[2:]] == [
+            first_url,
+            second_url,
+        ]
+        warning = next(
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "langchain_azure_ai.tools._toolbox"
+        )
+        assert [line.strip() for line in warning.splitlines()[2:]] == [
+            first_url,
+            second_url,
+        ]
+
     @pytest.mark.parametrize("code", [None, -32007])
     async def test_loading_does_not_infer_consent_from_url(
         self, code: int | None
@@ -312,7 +364,8 @@ class TestAzureAIProjectToolboxTools:
         )
         consent = RuntimeError("Consent required")
         consent.error = SimpleNamespace(  # type: ignore[attr-defined]
-            code=-32006, message=message_format.format(url=url)
+            code=-32006,
+            message=message_format.format(url=url) + " https://example.test/second",
         )
 
         def fail() -> str:
