@@ -131,10 +131,10 @@ parts in the output. Provider capabilities still apply: OpenAI Chat Completions
 does not support file URLs or non-text tool message attachments, and file IDs
 are scoped to the provider that created them. Image `file_id` references remain
 Responses-native because the LangChain OpenAI adapter does not support standard
-image IDs. Files with an explicit `detail` and file references that include a
-`filename` also remain Responses-native to preserve those fields. For other
-model protocols, omit file `detail` and use an inline file with a filename or a
-file reference without a filename, subject to model support.
+image IDs. Files with an explicit `detail` remain Responses-native to preserve
+the rendering option. File URL and ID references preserve their `filename` in
+Responses output and when forwarded to an OpenAI Responses model. For other
+model protocols, omit file `detail` and use a supported attachment source.
 
 With `ChatAnthropic`, inline base64 file attachments require `application/pdf`.
 Plain-text `input_file` attachments (`text/plain`) are unsupported through the

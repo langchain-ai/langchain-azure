@@ -24,6 +24,7 @@ from langchain_core.messages import (
 from langchain_core.messages.tool import ToolCall
 
 from ._hitl import hitl_call_ids
+from ._openai import HOSTED_FILE_REFERENCE
 
 if TYPE_CHECKING:
     from azure.ai.agentserver.responses.models import (
@@ -252,17 +253,16 @@ def _attachment_to_content_block(part: Any) -> Any:
             image_block["prompt_cache_breakpoint"] = part["prompt_cache_breakpoint"]
         return image_block
     if part.get("type") == "input_file":
-        filename = part.get("filename")
-        if part.get("detail") is not None or (
-            filename and (part.get("file_id") or part.get("file_url"))
-        ):
-            # The OpenAI adapter drops file detail and filenames on references
-            # when converting standard file blocks to Responses inputs.
+        if part.get("detail") is not None:
+            # The OpenAI adapter drops explicit file rendering detail when
+            # converting standard file blocks to Responses inputs.
             return part
         block: dict[str, Any] = {"type": "file"}
         extras: dict[str, Any] = {}
-        if filename:
+        if filename := part.get("filename"):
             extras["filename"] = filename
+            if part.get("file_id") or part.get("file_url"):
+                extras[HOSTED_FILE_REFERENCE] = True
         if part.get("prompt_cache_breakpoint") is not None:
             extras["prompt_cache_breakpoint"] = part["prompt_cache_breakpoint"]
         if extras:

@@ -27,6 +27,9 @@ from langchain_azure_ai.agents.hosting import ResponsesHostServer  # noqa: E402
 from langchain_azure_ai.agents.hosting._converters import (  # noqa: E402
     items_to_messages,
 )
+from langchain_azure_ai.agents.hosting._converters._openai import (  # noqa: E402
+    HOSTED_FILE_REFERENCE,
+)
 
 ATTACHMENTS = [
     {
@@ -356,13 +359,11 @@ def expected_message_attachment(attachment: dict[str, Any]) -> dict[str, Any]:
         }
     if attachment["type"] == "input_image":
         return expected_attachment(attachment)
-    if attachment.get("filename") and (
-        attachment.get("file_id") or attachment.get("file_url")
-    ):
-        return expected_attachment(attachment)
     result: dict[str, Any] = {"type": "file"}
     if "filename" in attachment:
         result["extras"] = {"filename": attachment["filename"]}
+        if attachment.get("file_id") or attachment.get("file_url"):
+            result["extras"][HOSTED_FILE_REFERENCE] = True
     if "file_id" in attachment:
         result["file_id"] = attachment["file_id"]
     elif "file_url" in attachment:

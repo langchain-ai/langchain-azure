@@ -13,14 +13,17 @@ import pytest
 
 pytest.importorskip("azure.ai.agentserver.responses")
 
+from anthropic.types import DocumentBlockParam  # noqa: E402
 from azure.ai.agentserver.responses import ResponseEventStream  # noqa: E402
+from langchain_anthropic import ChatAnthropic  # noqa: E402
 from langchain_core.messages import AIMessage, ToolMessage  # noqa: E402
 from langchain_core.tools import InjectedToolCallId, tool  # noqa: E402
+from langchain_openai import ChatOpenAI  # noqa: E402
 from langgraph.graph import END, START, MessagesState, StateGraph  # noqa: E402
 from langgraph.prebuilt import ToolNode  # noqa: E402
 from langgraph.types import Command  # noqa: E402
 from openai.types.responses import ResponseOutputItem  # noqa: E402
-from pydantic import TypeAdapter  # noqa: E402
+from pydantic import SecretStr, TypeAdapter  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 
 from langchain_azure_ai.agents.hosting import ResponsesHostServer  # noqa: E402
@@ -540,3 +543,88 @@ def test_tool_node_standard_attachments_reach_http_client(streaming: bool) -> No
     TypeAdapter(ResponseOutputItem).validate_python(items[0], strict=True)
     assert items[0]["call_id"] == "call-report"
     assert items[0]["output"] == expected
+
+
+def test_named_pdf_tool_attachment_survives_response_replay() -> None:
+    pdf_url = "https://example.com/report.pdf"
+    expected_file = {
+        "type": "input_file",
+        "file_url": pdf_url,
+        "filename": "report.pdf",
+    }
+    anthropic = ChatAnthropic(model="test", api_key=SecretStr("test"))
+    openai = ChatOpenAI(model="test", api_key=SecretStr("test"), use_responses_api=True)
+    anthropic_outputs: list[Any] = []
+    openai_outputs: list[Any] = []
+
+    @tool
+    def report() -> list[dict[str, Any]]:
+        """Return a named PDF by URL."""
+        return [{"type": "file", "url": pdf_url, "extras": {"filename": "report.pdf"}}]
+
+    def next_node(state: MessagesState) -> str:
+        return (
+            "read_result"
+            if any(isinstance(message, ToolMessage) for message in state["messages"])
+            else "plan"
+        )
+
+    def read_result(state: MessagesState) -> dict[str, Any]:
+        messages = state["messages"]
+        anthropic_payload = anthropic._get_request_payload(messages)["messages"]
+        anthropic_outputs.extend(
+            block["content"]
+            for message in anthropic_payload
+            if isinstance(message["content"], list)
+            for block in message["content"]
+            if block["type"] == "tool_result"
+        )
+        openai_outputs.extend(
+            item["output"]
+            for item in openai._get_request_payload(messages)["input"]
+            if item["type"] == "function_call_output"
+        )
+        return {"messages": [AIMessage(content="Read the report")]}
+
+    graph = StateGraph(MessagesState)
+    graph.add_node(
+        "plan",
+        lambda _: {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "report", "id": "call-report", "args": {}}],
+                )
+            ]
+        },
+    )
+    graph.add_node("tools", ToolNode([report]))
+    graph.add_node("read_result", read_result)
+    graph.add_conditional_edges(START, next_node, ["plan", "read_result"])
+    graph.add_edge("plan", "tools")
+    graph.add_edge("tools", "read_result")
+    graph.add_edge("read_result", END)
+
+    with TestClient(ResponsesHostServer(graph.compile()).app) as client:
+        first = client.post("/responses", json={"input": "Get the report"})
+        assert first.status_code == 200
+        first_response = first.json()
+        assert first_response["status"] == "completed"
+        second = client.post(
+            "/responses",
+            json={"input": "Use it", "previous_response_id": first_response["id"]},
+        )
+        assert second.status_code == 200
+        assert second.json()["status"] == "completed"
+
+    outputs = [
+        item["output"]
+        for item in first_response["output"]
+        if item["type"] == "function_call_output"
+    ]
+    assert outputs == [[expected_file]]
+    expected_document = {"type": "document", "source": {"type": "url", "url": pdf_url}}
+    assert anthropic_outputs == [[expected_document], [expected_document]]
+    for (document,) in anthropic_outputs:
+        TypeAdapter(DocumentBlockParam).validate_python(document, strict=True)
+    assert openai_outputs[-1] == [expected_file]
