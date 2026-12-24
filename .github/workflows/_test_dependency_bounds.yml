@@ -1,0 +1,87 @@
+name: test-dependency-bounds
+
+# Runs the unit tests against the lowest and the highest runtime dependency
+# versions allowed by pyproject.toml, instead of the versions pinned in uv.lock.
+# Only runtime dependencies are resolved, so the test group cannot silently
+# raise them; the test group is then installed under those pins as constraints.
+
+on:
+  workflow_call:
+    inputs:
+      uv-version:
+        required: true
+        type: string
+        description: "uv version to install"
+      python-version:
+        required: true
+        type: string
+        description: "Python version to run"
+      working-directory:
+        required: true
+        type: string
+        description: "From which folder this pipeline executes"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    runs-on: ubuntu-latest
+    # Non-blocking until the per-package dependency bounds are fixed (#1314).
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        resolution: [lowest-direct, highest]
+
+    name: "deps ${{ matrix.resolution }} #${{ inputs.python-version }}"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python ${{ inputs.python-version }} + uv ${{ inputs.uv-version }}
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: ${{ inputs.uv-version }}
+          python-version: ${{ inputs.python-version }}
+
+      # Resolve from PyPI as consumers do, ignoring [tool.uv.sources] overrides.
+      - name: Resolve runtime dependencies (${{ matrix.resolution }})
+        shell: bash
+        env:
+          UV_NO_SOURCES: "1"
+        run: |
+          uv pip compile pyproject.toml --all-extras \
+            --resolution ${{ matrix.resolution }} \
+            --python-version ${{ inputs.python-version }} \
+            --output-file "$RUNNER_TEMP/runtime-requirements.txt"
+
+      - name: Install runtime dependencies, package and test group
+        shell: bash
+        env:
+          UV_NO_SOURCES: "1"
+        run: |
+          uv venv
+          uv pip install -r "$RUNNER_TEMP/runtime-requirements.txt"
+          uv pip install --no-deps -e .
+          uv pip install --group test --constraints "$RUNNER_TEMP/runtime-requirements.txt"
+
+      - name: Show environment
+        shell: bash
+        run: |
+          echo "resolution: ${{ matrix.resolution }}"
+          uv --version
+          uv run --no-sync python --version
+          uv pip list
+
+      - name: Check installed environment is consistent
+        shell: bash
+        run: uv pip check
+
+      - name: Run unit tests
+        shell: bash
+        env:
+          UV_NO_SYNC: "1"
+        run: make test

@@ -9,6 +9,9 @@ version numbers, or `samples/`.
 `.github/scripts/check_diff.py`) and fans out to reusable workflows:
 `_lint.yml`, `_test.yml`, `_codespell.yml`, `_compile_integration_test.yml`,
 and `_test_release.yml`. Releases run through `_release.yml`.
+`_test_dependency_bounds.yml` runs unit tests against the `lowest-direct` and
+`highest` runtime dependency resolutions; it is non-blocking (not part of
+`CI Success`) until each package's bounds are fixed.
 
 Two consequences for review:
 

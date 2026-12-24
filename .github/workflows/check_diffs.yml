@@ -82,6 +82,21 @@ jobs:
       working-directory: ${{ matrix.working-directory }}
     secrets: inherit
 
+  # Non-blocking: not listed in ci_success until the per-package bounds are fixed (#1314).
+  test-dependency-bounds:
+    name: cd ${{ matrix.working-directory }}
+    needs: [build]
+    if: ${{ needs.build.outputs.dirs-to-test != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        working-directory: ${{ fromJson(needs.build.outputs.dirs-to-test) }}
+    uses: ./.github/workflows/_test_dependency_bounds.yml
+    with:
+      uv-version: ${{ needs.build.outputs.uv-version }}
+      python-version: ${{ fromJson(needs.build.outputs.python-versions)[0] }}
+      working-directory: ${{ matrix.working-directory }}
+
   docs-samples:
     name: docs/samples ${{ matrix.working-directory }}
     needs: [build]
