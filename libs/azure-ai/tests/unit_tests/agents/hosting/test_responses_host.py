@@ -2536,7 +2536,10 @@ async def test_checkpointed_previous_response_id_does_not_duplicate_history() ->
     assert [message.content for message in result["messages"]] == ["current turn"]
 
 
-async def test_checkpointed_graph_removes_non_adjacent_tool_messages() -> None:
+@pytest.mark.parametrize("has_result", [False, True], ids=["unanswered", "interleaved"])
+async def test_checkpointed_graph_distinguishes_unanswered_and_interleaved_calls(
+    has_result: bool,
+) -> None:
     from langgraph.checkpoint.memory import InMemorySaver
     from langgraph.graph import END, START, MessagesState, StateGraph
 
@@ -2544,6 +2547,8 @@ async def test_checkpointed_graph_removes_non_adjacent_tool_messages() -> None:
 
     async def reply(state: MessagesState) -> dict[str, Any]:
         seen_messages.extend(state["messages"])
+        if any(isinstance(message, ToolMessage) for message in seen_messages):
+            raise ValueError("The model rejected an interleaved tool result")
         return {"messages": [AIMessage(content="done")]}
 
     builder = StateGraph(MessagesState)
@@ -2562,14 +2567,17 @@ async def test_checkpointed_graph_removes_non_adjacent_tool_messages() -> None:
                 tool_calls=[{"id": "call_stale", "name": "tool", "args": {}}],
             ),
             HumanMessage(id="interleaved", content="interleaved"),
-            ToolMessage(id="stale-result", content="stale", tool_call_id="call_stale"),
         ]
     }
+    if has_result:
+        original_state["messages"].append(
+            ToolMessage(id="stale-result", content="stale", tool_call_id="call_stale")
+        )
     original_config = await server.graph.aupdate_state(config, original_state)
     original_snapshot = await server.graph.aget_state(original_config)
     assert original_snapshot.values == original_state
 
-    _ = [
+    events = [
         event
         async for event in server.handle_create(
             request,
@@ -2578,22 +2586,26 @@ async def test_checkpointed_graph_removes_non_adjacent_tool_messages() -> None:
         )
     ]
 
-    assert [message.content for message in seen_messages] == ["interleaved", "hello"]
-    assert not any(isinstance(message, ToolMessage) for message in seen_messages)
-    assert not any(
-        isinstance(message, AIMessage) and message.tool_calls
-        for message in seen_messages
+    terminal = "response.failed" if has_result else "response.completed"
+    assert any(
+        isinstance(event, dict) and event.get("type") == terminal for event in events
     )
 
     historical_snapshot = await server.graph.aget_state(original_config)
     assert historical_snapshot.values == original_state
 
     latest_snapshot = await server.graph.aget_state(config)
-    assert [message.content for message in latest_snapshot.values["messages"]] == [
-        "interleaved",
-        "hello",
-        "done",
-    ]
+    if has_result:
+        assert seen_messages[:-1] == original_state["messages"]
+        assert seen_messages[-1].text == "hello"
+        assert latest_snapshot.values["messages"] == seen_messages
+    else:
+        assert [message.type for message in seen_messages] == ["human", "human"]
+        assert [message.text for message in latest_snapshot.values["messages"]] == [
+            "interleaved",
+            "hello",
+            "done",
+        ]
 
 
 @pytest.mark.parametrize(

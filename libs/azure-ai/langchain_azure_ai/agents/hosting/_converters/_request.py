@@ -303,13 +303,9 @@ def build_messages_input(
     item lists yield an empty messages list — callers should typically have
     at least one user message before invoking the graph.
 
-    Incomplete tool-call sequences are filtered out: any ``AIMessage`` whose
-    ``tool_calls`` are not answered by contiguous ``ToolMessage`` responses,
-    and any orphan or out-of-order ``ToolMessage``, are dropped. This prevents
-    poisoned conversation history — e.g. one containing a
-    ``function_call_output`` from a prior failed request — from producing a
-    message list the chat model would reject ("messages with role 'tool' must
-    be a response to a preceding message with 'tool_calls'").
+    Unanswered tool-call groups and orphaned tool results are dropped. If a
+    complete group has interleaved results, preserve the original sequence
+    so the graph or model can handle the ordering error.
 
     Args:
         items: Resolved input items from the request.
@@ -332,58 +328,45 @@ def build_messages_input(
 
 
 def _filter_incomplete_tool_calls(messages: Sequence[AnyMessage]) -> list[AnyMessage]:
-    """Drop incomplete tool-call sequences from a message list.
-
-    Keeps only contiguous, matched ``AIMessage.tool_calls`` and
-    ``ToolMessage`` groups (or messages that aren't tool-call related).
-    Specifically:
-
-    - An ``AIMessage`` is kept only when each distinct call ID has exactly
-      one response in the immediately following ``ToolMessage`` group.
-    - Any orphan, out-of-order, or duplicate ``ToolMessage`` is dropped.
-
-    This mirrors the defensive filter used by
-    ``azure-ai-agentserver-langgraph``.
-    """
-    result: list[AnyMessage] = []
-    index = 0
-    while index < len(messages):
-        msg = messages[index]
-        if not isinstance(msg, AIMessage) or not getattr(msg, "tool_calls", None):
-            if not isinstance(msg, ToolMessage):
-                result.append(msg)
-            index += 1
+    """Drop incomplete groups and preserve histories with interleaved results."""
+    retained: set[int] = set()
+    groups: dict[int, dict[str, list[tuple[int, int]]]] = {}
+    results_by_call_id: dict[str, list[tuple[int, int]]] = {}
+    preceding_non_tool = -1
+    for index, message in enumerate(messages):
+        if isinstance(message, ToolMessage):
+            matches = results_by_call_id.get(message.tool_call_id)
+            if matches is not None:
+                matches.append((index, preceding_non_tool))
             continue
 
-        call_ids = [_tool_call_id(call) for call in msg.tool_calls]
-        valid_call_ids = [
-            call_id for call_id in call_ids if isinstance(call_id, str) and call_id
-        ]
-        response_end = index + 1
-        while response_end < len(messages) and isinstance(
-            messages[response_end], ToolMessage
-        ):
-            response_end += 1
-        responses = messages[index + 1 : response_end]
-        response_counts: dict[str, int] = {}
-        for response in responses:
-            call_id = getattr(response, "tool_call_id", None)
-            if isinstance(call_id, str) and call_id:
-                response_counts[call_id] = response_counts.get(call_id, 0) + 1
+        preceding_non_tool = index
+        if isinstance(message, AIMessage) and message.tool_calls:
+            results: dict[str, list[tuple[int, int]]] = {
+                call_id: []
+                for call in message.tool_calls
+                if (call_id := _tool_call_id(call)) is not None
+            }
+            # A result belongs to the most recent preceding call with this ID.
+            results_by_call_id.update(results)
+            if len(results) == len(message.tool_calls):
+                groups[index] = results
+        else:
+            retained.add(index)
 
-        if (
-            len(valid_call_ids) == len(call_ids)
-            and len(set(valid_call_ids)) == len(valid_call_ids)
-            and all(response_counts.get(call_id) == 1 for call_id in valid_call_ids)
-        ):
-            result.append(msg)
-            result.extend(
-                response
-                for response in responses
-                if getattr(response, "tool_call_id", None) in valid_call_ids
-            )
-        index = response_end
-    return result
+    for index, results in groups.items():
+        adjacent = [
+            [result_index for result_index, preceding in matches if preceding == index]
+            for matches in results.values()
+        ]
+        if all(len(matches) == 1 for matches in adjacent):
+            retained.add(index)
+            retained.update(matches[0] for matches in adjacent)
+        elif all(len(matches) == 1 for matches in results.values()):
+            # Removing intervening messages would hide the ordering error.
+            return list(messages)
+
+    return [message for index, message in enumerate(messages) if index in retained]
 
 
 def _tool_call_id(tc: Any) -> str | None:

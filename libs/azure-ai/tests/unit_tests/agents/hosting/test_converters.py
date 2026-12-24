@@ -284,27 +284,49 @@ def test_build_messages_input_keeps_balanced_tool_call_pair() -> None:
             AIMessage(content="interleaved"),
             ToolMessage(content="stale", tool_call_id="call_1"),
         ],
-        [
-            ToolMessage(content="out of order", tool_call_id="call_1"),
-            AIMessage(
-                content="",
-                tool_calls=[{"id": "call_1", "name": "tool", "args": {}}],
-            ),
-        ],
     ],
-    ids=["interleaved-human", "interleaved-assistant", "tool-before-call"],
+    ids=["interleaved-human", "interleaved-assistant"],
 )
-def test_filter_incomplete_tool_calls_drops_non_adjacent_pairs(
+def test_filter_incomplete_tool_calls_preserves_interleaved_pairs(
     messages: list[AIMessage | HumanMessage | ToolMessage],
 ) -> None:
-    filtered = _filter_incomplete_tool_calls(messages)
+    assert _filter_incomplete_tool_calls(messages) == messages
 
-    assert not any(isinstance(message, ToolMessage) for message in filtered)
-    assert not any(
-        isinstance(message, AIMessage) and message.tool_calls for message in filtered
+
+def test_filter_incomplete_tool_calls_drops_tool_result_before_call() -> None:
+    assistant = AIMessage(
+        content="", tool_calls=[{"id": "call_1", "name": "tool", "args": {}}]
     )
-    if isinstance(messages[0], AIMessage):
-        assert filtered == [messages[1]]
+    result = ToolMessage(content="out of order", tool_call_id="call_1")
+    assert _filter_incomplete_tool_calls([result, assistant]) == []
+
+
+def test_filter_incomplete_tool_calls_preserves_the_intervening_call() -> None:
+    answered = AIMessage(
+        content="", tool_calls=[{"id": "answered", "name": "tool", "args": {}}]
+    )
+    unanswered = AIMessage(
+        content="", tool_calls=[{"id": "unanswered", "name": "tool", "args": {}}]
+    )
+    result = ToolMessage(content="ok", tool_call_id="answered")
+    messages: list[AIMessage | ToolMessage] = [answered, unanswered, result]
+    assert _filter_incomplete_tool_calls(messages) == messages
+
+
+def test_filter_incomplete_tool_calls_does_not_borrow_results_from_later_calls() -> (
+    None
+):
+    earlier = AIMessage(
+        content="", tool_calls=[{"id": "reused_id", "name": "tool", "args": {}}]
+    )
+    human = HumanMessage(content="try again")
+    later = earlier.model_copy()
+    result = ToolMessage(content="ok", tool_call_id="reused_id")
+    assert _filter_incomplete_tool_calls([earlier, human, later, result]) == [
+        human,
+        later,
+        result,
+    ]
 
 
 def test_filter_incomplete_tool_calls_keeps_contiguous_parallel_responses() -> None:
