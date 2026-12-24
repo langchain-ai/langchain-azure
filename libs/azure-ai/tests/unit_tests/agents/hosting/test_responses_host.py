@@ -24,9 +24,10 @@ pytest.importorskip("azure.ai.agentserver.responses")
 pytest.importorskip("starlette")
 
 from azure.ai.agentserver.core.streaming import streams
-from azure.ai.agentserver.responses import ResponsesAgentServerHost
+from azure.ai.agentserver.responses import ResponseContext, ResponsesAgentServerHost
 from azure.ai.agentserver.responses.models import (
     CreateResponse,
+    FunctionCallOutputItemParam,
     ItemMessage,
     MessageContentInputTextContent,
     ResponseObject,
@@ -2564,6 +2565,97 @@ async def test_checkpointed_graph_removes_non_adjacent_tool_messages() -> None:
         "hello",
         "done",
     ]
+
+
+@pytest.mark.parametrize(
+    "replace_by_id", [False, True], ids=["append", "replace-by-id"]
+)
+def test_checkpointed_tool_call_is_kept_when_next_request_supplies_result(
+    replace_by_id: bool,
+) -> None:
+    call_id = "call_client"
+    placeholder_id = "client-tool-result"
+
+    class ClientToolHost(ResponsesHostServer):
+        async def build_input(
+            self,
+            request: CreateResponse,
+            context: ResponseContext,
+            *,
+            skip_call_ids: frozenset[str] | None = None,
+        ) -> dict[str, Any]:
+            for item in await context.get_input_items():
+                if (
+                    isinstance(item, dict)
+                    and item.get("type") == "function_call_output"
+                ):
+                    result = cast(FunctionCallOutputItemParam, item)
+                    assert isinstance(result["output"], str)
+                    return {
+                        "messages": [
+                            ToolMessage(
+                                id=placeholder_id if replace_by_id else None,
+                                tool_call_id=result["call_id"],
+                                content=result["output"],
+                            )
+                        ]
+                    }
+            return await super().build_input(
+                request, context, skip_call_ids=skip_call_ids
+            )
+
+    seen_messages: list[list[str]] = []
+
+    def model(state: MessagesState) -> MessagesState:
+        messages = state["messages"]
+        seen_messages.append([message.type for message in messages])
+        if len(seen_messages) == 1:
+            output: MessagesState = {
+                "messages": [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {"id": "call_stale", "name": "get_weather", "args": {}}
+                        ],
+                    ),
+                    AIMessage(
+                        content="",
+                        tool_calls=[{"id": call_id, "name": "get_weather", "args": {}}],
+                    ),
+                ]
+            }
+            if replace_by_id:
+                output["messages"].append(
+                    HumanMessage(id=placeholder_id, content="pending")
+                )
+            return output
+        _, assistant, result = messages
+        assert isinstance(assistant, AIMessage)
+        assert isinstance(result, ToolMessage)
+        assert assistant.tool_calls[0]["id"] == result.tool_call_id == call_id
+        assert result.content == "sunny"
+        return {"messages": [AIMessage(content="It is sunny.")]}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("model", model)
+    builder.add_edge(START, "model")
+    builder.add_edge("model", END)
+    server = ClientToolHost(builder.compile(checkpointer=InMemorySaver()))
+    with _client(server) as client:
+        first = _create_response(client, input="Check the weather", stream=False)
+        assert first["status"] == "completed"
+        assert ("function_call", call_id) in _output_items(first)
+        second = _create_response(
+            client,
+            previous_response_id=first["id"],
+            input=[
+                {"type": "function_call_output", "call_id": call_id, "output": "sunny"}
+            ],
+            stream=False,
+        )
+
+    assert seen_messages == [["human"], ["human", "ai", "tool"]]
+    assert second["status"] == "completed", second
 
 
 @pytest.mark.parametrize(

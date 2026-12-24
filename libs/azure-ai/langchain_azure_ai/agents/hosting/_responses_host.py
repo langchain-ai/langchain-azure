@@ -62,7 +62,14 @@ except ImportError as exc:
 
 from azure.core.exceptions import HttpResponseError
 from langchain_core.exceptions import ContextOverflowError
-from langchain_core.messages import RemoveMessage
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    MessageLikeRepresentation,
+    RemoveMessage,
+    ToolMessage,
+    convert_to_messages,
+)
 from langchain_core.runnables import RunnableConfig
 from langchain_core.runnables.config import patch_config
 from langgraph.checkpoint.base import BaseCheckpointSaver, get_checkpoint_id
@@ -380,20 +387,40 @@ def _sanitize_checkpointed_graph_input(
     ):
         return
 
-    filtered_messages = _filter_incomplete_tool_calls(checkpoint_messages)
-    retained = {id(message) for message in filtered_messages}
-    removed_messages = [
-        message for message in checkpoint_messages if id(message) not in retained
-    ]
-    if not removed_messages:
+    saved_messages = convert_to_messages(checkpoint_messages)
+    if not any(
+        isinstance(message, ToolMessage)
+        or (isinstance(message, AIMessage) and message.tool_calls)
+        for message in saved_messages
+    ):
         return
 
-    remove_ids = [
-        message_id
-        for message in removed_messages
-        if isinstance((message_id := getattr(message, "id", None)), str) and message_id
+    # Preview the reducer's updates by ID. It assigns IDs to messages that
+    # lack them, so copy those messages before using them in the preview.
+    saved_preview: list[MessageLikeRepresentation] = [
+        message.model_copy() if message.id is None else message
+        for message in saved_messages
     ]
-    if len(remove_ids) == len(removed_messages):
+    input_preview: list[MessageLikeRepresentation] = [
+        message.model_copy() if message.id is None else message
+        for message in convert_to_messages(current_messages)
+    ]
+    merged = cast(list[AnyMessage], add_messages(saved_preview, input_preview))
+    retained = {id(message) for message in _filter_incomplete_tool_calls(merged)}
+    saved_ids = {
+        id(preview): message.id
+        for message, preview in zip(saved_messages, saved_preview, strict=True)
+    }
+    removed = {
+        id(message): saved_ids[id(message)]
+        for message in merged
+        if id(message) in saved_ids and id(message) not in retained
+    }
+    if not removed:
+        return
+
+    remove_ids = [message_id for message_id in removed.values() if message_id]
+    if len(remove_ids) == len(removed):
         graph_input["messages"] = [
             *(RemoveMessage(id=message_id) for message_id in remove_ids),
             *current_messages,
@@ -401,8 +428,7 @@ def _sanitize_checkpointed_graph_input(
     else:
         graph_input["messages"] = [
             RemoveMessage(id=REMOVE_ALL_MESSAGES),
-            *filtered_messages,
-            *current_messages,
+            *(message for message in merged if id(message) not in removed),
         ]
 
 
