@@ -33,7 +33,7 @@ from azure.ai.agentserver.responses.models import (
     ResponseObject,
 )
 from langchain_core.language_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.cache.memory import InMemoryCache
 from langgraph.checkpoint.memory import InMemorySaver
@@ -2568,11 +2568,32 @@ async def test_checkpointed_graph_removes_non_adjacent_tool_messages() -> None:
 
 
 @pytest.mark.parametrize(
-    "replace_by_id", [False, True], ids=["append", "replace-by-id"]
+    ("formatted", "replace_by_id", "partial_result"),
+    [
+        (False, False, False),
+        (False, True, False),
+        (True, False, False),
+        (False, False, True),
+        (True, False, True),
+    ],
+    ids=["append", "replace-by-id", "formatted", "partial", "formatted-partial"],
 )
-def test_checkpointed_tool_call_is_kept_when_next_request_supplies_result(
-    replace_by_id: bool,
+def test_checkpointed_tool_calls_with_results_from_next_request(
+    formatted: bool, replace_by_id: bool, partial_result: bool
 ) -> None:
+    from typing import Annotated, TypedDict
+
+    from langgraph.graph import add_messages
+
+    OpenAIMessagesState = TypedDict(
+        "OpenAIMessagesState",
+        {
+            "messages": Annotated[
+                list[AnyMessage], add_messages(format="langchain-openai")
+            ]
+        },
+    )
+
     call_id = "call_client"
     placeholder_id = "client-tool-result"
 
@@ -2591,6 +2612,20 @@ def test_checkpointed_tool_call_is_kept_when_next_request_supplies_result(
                 ):
                     result = cast(FunctionCallOutputItemParam, item)
                     assert isinstance(result["output"], str)
+                    if formatted:
+                        return {
+                            "messages": [
+                                HumanMessage(
+                                    content=[
+                                        {
+                                            "type": "tool_result",
+                                            "tool_use_id": result["call_id"],
+                                            "content": result["output"],
+                                        }
+                                    ],
+                                )
+                            ]
+                        }
                     return {
                         "messages": [
                             ToolMessage(
@@ -2606,37 +2641,37 @@ def test_checkpointed_tool_call_is_kept_when_next_request_supplies_result(
 
     seen_messages: list[list[str]] = []
 
-    def model(state: MessagesState) -> MessagesState:
+    def model(state: Any) -> MessagesState:
         messages = state["messages"]
         seen_messages.append([message.type for message in messages])
         if len(seen_messages) == 1:
-            output: MessagesState = {
-                "messages": [
-                    AIMessage(
-                        content="",
-                        tool_calls=[
-                            {"id": "call_stale", "name": "get_weather", "args": {}}
-                        ],
-                    ),
-                    AIMessage(
-                        content="",
-                        tool_calls=[{"id": call_id, "name": "get_weather", "args": {}}],
-                    ),
-                ]
-            }
+            answered = AIMessage(
+                content="",
+                tool_calls=[{"id": call_id, "name": "get_weather", "args": {}}],
+            )
+            stale = AIMessage(
+                content="",
+                tool_calls=[{"id": "call_stale", "name": "get_weather", "args": {}}],
+            )
+            output: MessagesState = {"messages": [stale, answered]}
+            if partial_result:
+                answered.tool_calls.extend(stale.tool_calls)
+                output["messages"] = [answered]
             if replace_by_id:
                 output["messages"].append(
                     HumanMessage(id=placeholder_id, content="pending")
                 )
             return output
-        _, assistant, result = messages
-        assert isinstance(assistant, AIMessage)
-        assert isinstance(result, ToolMessage)
-        assert assistant.tool_calls[0]["id"] == result.tool_call_id == call_id
-        assert result.content == "sunny"
+        assert messages[0].text == "Check the weather"
+        if not partial_result:
+            _, assistant, result = messages
+            assert isinstance(assistant, AIMessage)
+            assert isinstance(result, ToolMessage)
+            assert assistant.tool_calls[0]["id"] == result.tool_call_id == call_id
+            assert result.text == "sunny"
         return {"messages": [AIMessage(content="It is sunny.")]}
 
-    builder = StateGraph(MessagesState)
+    builder = StateGraph(OpenAIMessagesState if formatted else MessagesState)
     builder.add_node("model", model)
     builder.add_edge(START, "model")
     builder.add_edge("model", END)
@@ -2654,7 +2689,8 @@ def test_checkpointed_tool_call_is_kept_when_next_request_supplies_result(
             stream=False,
         )
 
-    assert seen_messages == [["human"], ["human", "ai", "tool"]]
+    expected = ["human"] if partial_result else ["human", "ai", "tool"]
+    assert seen_messages == [["human"], expected]
     assert second["status"] == "completed", second
 
 

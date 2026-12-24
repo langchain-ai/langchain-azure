@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager, closing
 from functools import partial, wraps
 from pathlib import Path
@@ -333,21 +333,25 @@ def _message_count(
 
 
 _ADD_MESSAGES_PARTIAL_FUNC = getattr(cast(Any, add_messages)(), "func", None)
+_MessagesReducer = Callable[
+    [list[MessageLikeRepresentation], list[MessageLikeRepresentation]], list[AnyMessage]
+]
 
 
-def _messages_channel_supports_remove(graph: Any) -> bool:
-    """Return True when the graph's ``messages`` channel uses ``add_messages``."""
+def _get_messages_reducer(graph: CompiledStateGraph) -> _MessagesReducer | None:
+    """Return the supported reducer with its options intact."""
     channels = getattr(graph, "channels", None)
     if not isinstance(channels, dict):
-        return False
+        return None
     channel = channels.get("messages")
     operator = getattr(channel, "operator", None)
-    if isinstance(operator, partial):
-        operator = operator.func
-    return operator is add_messages or (
+    implementation = operator.func if isinstance(operator, partial) else operator
+    if implementation is add_messages or (
         _ADD_MESSAGES_PARTIAL_FUNC is not None
-        and operator is _ADD_MESSAGES_PARTIAL_FUNC
-    )
+        and implementation is _ADD_MESSAGES_PARTIAL_FUNC
+    ):
+        return cast(_MessagesReducer, operator)
+    return None
 
 
 async def _get_committed_state_snapshot(
@@ -373,7 +377,7 @@ async def _get_committed_state_snapshot(
 
 
 def _sanitize_checkpointed_graph_input(
-    snapshot: StateSnapshot | None, graph_input: Any
+    snapshot: StateSnapshot | None, graph_input: Any, reducer: _MessagesReducer
 ) -> None:
     if snapshot is None or not isinstance(graph_input, dict):
         return
@@ -405,31 +409,27 @@ def _sanitize_checkpointed_graph_input(
         message.model_copy() if message.id is None else message
         for message in convert_to_messages(current_messages)
     ]
-    merged = cast(list[AnyMessage], add_messages(saved_preview, input_preview))
-    retained = {id(message) for message in _filter_incomplete_tool_calls(merged)}
-    saved_ids = {
-        id(preview): message.id
-        for message, preview in zip(saved_messages, saved_preview, strict=True)
-    }
-    removed = {
-        id(message): saved_ids[id(message)]
-        for message in merged
-        if id(message) in saved_ids and id(message) not in retained
-    }
-    if not removed:
+    merged = reducer(saved_preview, input_preview)
+    filtered = _filter_incomplete_tool_calls(merged)
+    if len(filtered) == len(merged):
         return
 
-    remove_ids = [message_id for message_id in removed.values() if message_id]
-    if len(remove_ids) == len(removed):
-        graph_input["messages"] = [
-            *(RemoveMessage(id=message_id) for message_id in remove_ids),
-            *current_messages,
-        ]
-    else:
-        graph_input["messages"] = [
-            RemoveMessage(id=REMOVE_ALL_MESSAGES),
-            *(message for message in merged if id(message) not in removed),
-        ]
+    if reducer is add_messages:
+        saved_ids = {
+            id(message): message.id for message in saved_messages if message.id
+        }
+        retained = {id(message) for message in filtered}
+        removed = [id(message) for message in merged if id(message) not in retained]
+        if all(message in saved_ids for message in removed):
+            graph_input["messages"] = [
+                *(RemoveMessage(id=saved_ids[message]) for message in removed),
+                *current_messages,
+            ]
+            return
+
+    # REMOVE_ALL_MESSAGES skips reducer formatting, so use the filtered output
+    # of the preview, including any tool results converted by the reducer.
+    graph_input["messages"] = [RemoveMessage(id=REMOVE_ALL_MESSAGES), *filtered]
 
 
 def _response_field(response: Any, name: str) -> str | None:
@@ -624,9 +624,7 @@ class ResponsesHostServer:
             graph = graph.copy({"checkpointer": _RequestCheckpointSaver(saver)})
         self._graph = graph
         self._graph_has_checkpointer = _uses_langgraph_checkpointer(graph)
-        self._messages_channel_supports_remove = _messages_channel_supports_remove(
-            graph
-        )
+        self._messages_reducer = _get_messages_reducer(graph)
         self._enable_response_branching = enable_response_branching
         if enable_response_branching and (
             not self._graph_has_checkpointer
@@ -1452,13 +1450,13 @@ class ResponsesHostServer:
                     )
                     if (
                         self._graph_has_checkpointer
-                        and self._messages_channel_supports_remove
+                        and self._messages_reducer is not None
                     ):
                         committed_snapshot = await _get_committed_state_snapshot(
                             self._graph, config, checkpoint_snapshot
                         )
                         _sanitize_checkpointed_graph_input(
-                            committed_snapshot, graph_input
+                            committed_snapshot, graph_input, self._messages_reducer
                         )
 
             active_interrupts: list["Interrupt"] = []
