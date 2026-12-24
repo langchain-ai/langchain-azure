@@ -2547,9 +2547,16 @@ async def test_non_checkpointed_previous_response_id_includes_history_once() -> 
         (("call",), ()),
         (("result",), ()),
         (("call", "interleaved", "result"), ("call", "interleaved", "result")),
+        (("parallel", "interleaved", "result"), ("interleaved",)),
         (("call", "result"), ("call", "result")),
     ],
-    ids=["unanswered-call", "orphan-result", "interleaved", "adjacent-pair"],
+    ids=[
+        "unanswered-call",
+        "orphan-result",
+        "interleaved",
+        "partial-parallel",
+        "adjacent-pair",
+    ],
 )
 async def test_tool_call_history_received_by_graph_on_continue(
     checkpointed: bool,
@@ -2557,26 +2564,32 @@ async def test_tool_call_history_received_by_graph_on_continue(
     history_replay_order: tuple[str, ...],
 ) -> None:
     call_id = "call_weather"
-    stored_items = {
-        "call": {
-            "type": "function_call",
-            "call_id": call_id,
-            "name": "get_weather",
-            "arguments": '{"city":"Seattle"}',
-        },
-        "result": {
-            "type": "function_call_output",
-            "call_id": call_id,
-            "output": "Sunny",
-        },
-        "interleaved": _message_item("interleaved"),
+    parallel_call_id = "call_forecast"
+    call_item = {
+        "type": "function_call",
+        "call_id": call_id,
+        "name": "get_weather",
+        "arguments": '{"city":"Seattle"}',
     }
-    received: list[tuple[str, str | None]] = []
+    stored_items = {
+        "call": (call_item,),
+        "parallel": (
+            call_item,
+            {**call_item, "call_id": parallel_call_id, "name": "get_forecast"},
+        ),
+        "result": (
+            {"type": "function_call_output", "call_id": call_id, "output": "Sunny"},
+        ),
+        "interleaved": (_message_item("interleaved"),),
+    }
+    received: list[tuple[str, str | tuple[str | None, ...]]] = []
 
     async def reply(state: MessagesState) -> MessagesState:
         for message in state["messages"]:
             if isinstance(message, AIMessage) and message.tool_calls:
-                received.extend(("call", call["id"]) for call in message.tool_calls)
+                received.append(
+                    ("call", tuple(call["id"] for call in message.tool_calls))
+                )
             elif isinstance(message, ToolMessage):
                 received.append(("result", message.tool_call_id))
             else:
@@ -2594,7 +2607,7 @@ async def test_tool_call_history_received_by_graph_on_continue(
         conversation_id=None,
         history=[
             _message_item("earlier"),
-            *(stored_items[item] for item in history_order),
+            *(record for item in history_order for record in stored_items[item]),
         ],
     )
     if checkpointed:
@@ -2603,6 +2616,17 @@ async def test_tool_call_history_received_by_graph_on_continue(
                 content="",
                 tool_calls=[
                     {"id": call_id, "name": "get_weather", "args": {"city": "Seattle"}}
+                ],
+            ),
+            "parallel": AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": call_id, "name": "get_weather", "args": {"city": "Seattle"}},
+                    {
+                        "id": parallel_call_id,
+                        "name": "get_forecast",
+                        "args": {"city": "Seattle"},
+                    },
                 ],
             ),
             "result": ToolMessage(content="Sunny", tool_call_id=call_id),
@@ -2625,7 +2649,8 @@ async def test_tool_call_history_received_by_graph_on_continue(
 
     expected_order = history_order if checkpointed else history_replay_order
     expected_messages = {
-        "call": ("call", call_id),
+        "call": ("call", (call_id,)),
+        "parallel": ("call", (call_id, parallel_call_id)),
         "result": ("result", call_id),
         "interleaved": ("human", "interleaved"),
     }
