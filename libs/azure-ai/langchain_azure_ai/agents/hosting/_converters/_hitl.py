@@ -114,8 +114,13 @@ async def detect_pending_interrupts(
 ) -> tuple[Interrupt, ...]:
     """Return the interrupts pending on the checkpointed state, if any.
 
-    ``StateSnapshot.interrupts`` accumulates answered interrupts, so derive
-    the active set from tasks that have not produced node output.
+    ``StateSnapshot.interrupts`` accumulates every interrupt recorded on the
+    checkpoint and is *not* pruned as they are answered, so after a partial
+    resume of parallel interrupts it may still report the ones already
+    satisfied. Deriving the list from ``StateSnapshot.tasks`` and skipping
+    tasks that produced node output keeps the initial lookup aligned with
+    what is outstanding in the common case. After a graph invocation,
+    :func:`track_pending_interrupts` provides the authoritative active set.
 
     Args:
         graph: The runnable to inspect. Runnables without an ``aget_state``
@@ -126,27 +131,16 @@ async def detect_pending_interrupts(
         A tuple of :class:`Interrupt` objects (empty when none pending or
         when the graph has no checkpointer attached).
     """
-    return _pending_interrupts(await _get_state_snapshot(graph, config))
-
-
-async def _get_state_snapshot(
-    graph: Runnable[Any, Any], config: RunnableConfig
-) -> StateSnapshot | None:
-    """Read the current state snapshot, treating unavailable state as empty."""
     get_state = getattr(graph, "aget_state", None)
     if get_state is None:
-        return None
+        return ()
     try:
-        return await get_state(config)
+        snapshot: "StateSnapshot | None" = await get_state(config)
     except Exception:  # noqa: BLE001
         # No checkpointer / unknown thread / provider error — treat as
         # "nothing pending" and let the regular path run.
         logger.debug("aget_state failed; assuming no pending interrupts", exc_info=True)
-        return None
-
-
-def _pending_interrupts(snapshot: StateSnapshot | None) -> tuple[Interrupt, ...]:
-    """Derive active interrupts from an already-read state snapshot."""
+        return ()
     if snapshot is None:
         return ()
     tasks = tuple(getattr(snapshot, "tasks", None) or ())

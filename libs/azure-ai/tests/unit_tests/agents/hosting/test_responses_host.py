@@ -33,7 +33,13 @@ from azure.ai.agentserver.responses.models import (
     ResponseObject,
 )
 from langchain_core.language_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    HumanMessage,
+    RemoveMessage,
+    ToolMessage,
+)
 from langchain_core.runnables import RunnableConfig
 from langgraph.cache.memory import InMemoryCache
 from langgraph.checkpoint.memory import InMemorySaver
@@ -2692,6 +2698,113 @@ def test_checkpointed_tool_calls_with_results_from_next_request(
     expected = ["human"] if partial_result else ["human", "ai", "tool"]
     assert seen_messages == [["human"], expected]
     assert second["status"] == "completed", second
+
+
+@pytest.mark.parametrize("update", ["delete", "answer", "answer-with-formatter"])
+async def test_checkpointed_cleanup_preserves_a_concurrent_update(update: str) -> None:
+    from typing import Annotated, TypedDict
+
+    from langgraph.checkpoint.base import get_checkpoint_id
+    from langgraph.graph import add_messages
+
+    formatted = update == "answer-with-formatter"
+    OpenAIState = TypedDict(
+        "OpenAIState",
+        {
+            "messages": Annotated[
+                list[AnyMessage], add_messages(format="langchain-openai")
+            ]
+        },
+    )
+    input_started = asyncio.Event()
+    write_completed = asyncio.Event()
+    seen: list[tuple[str, str]] = []
+
+    class PausingHost(ResponsesHostServer):
+        async def build_input(
+            self,
+            request: CreateResponse,
+            context: ResponseContext,
+            *,
+            skip_call_ids: frozenset[str] | None = None,
+        ) -> dict[str, Any]:
+            input_started.set()
+            await asyncio.wait_for(write_completed.wait(), timeout=5)
+            return await super().build_input(
+                request, context, skip_call_ids=skip_call_ids
+            )
+
+    def reply(state: Any) -> MessagesState:
+        for message in state["messages"]:
+            text = message.text
+            if isinstance(message, AIMessage) and message.tool_calls:
+                text = message.tool_calls[0]["id"]
+            if isinstance(message, ToolMessage):
+                text = message.tool_call_id
+            seen.append((message.type, text))
+        return {"messages": [AIMessage(content="done")]}
+
+    builder = StateGraph(OpenAIState if formatted else MessagesState)
+    builder.add_node("reply", reply)
+    builder.add_edge(START, "reply")
+    builder.add_edge("reply", END)
+    graph = builder.compile(checkpointer=InMemorySaver())
+    server = PausingHost(graph)
+    request = _request()
+    context = _context(
+        response_id=f"concurrent-checkpoint-{update}", conversation_id=None
+    )
+    config = await server.build_runnable_config(request, context)
+    assert get_checkpoint_id(config) is None
+    await graph.aupdate_state(
+        config,
+        {
+            "messages": [
+                HumanMessage(id="earlier", content="earlier"),
+                AIMessage(
+                    id="saved-call",
+                    content="",
+                    tool_calls=[
+                        {"id": "call_weather", "name": "get_weather", "args": {}}
+                    ],
+                ),
+            ]
+        },
+    )
+
+    async def write_to_checkpoint() -> None:
+        await asyncio.wait_for(input_started.wait(), timeout=5)
+        change: RemoveMessage | ToolMessage
+        if update == "delete":
+            change = RemoveMessage(id="saved-call")
+        else:
+            change = ToolMessage(tool_call_id="call_weather", content="sunny")
+        await graph.aupdate_state(
+            config, {"messages": [change, HumanMessage(content="concurrent message")]}
+        )
+        write_completed.set()
+
+    async def run_turn() -> list[Any]:
+        return [
+            event
+            async for event in server.handle_create(request, context, asyncio.Event())
+        ]
+
+    events, _ = await asyncio.gather(run_turn(), write_to_checkpoint())
+    assert any(
+        isinstance(event, dict) and event.get("type") == "response.completed"
+        for event in events
+    )
+    expected = [("human", "earlier")]
+    if update != "delete":
+        expected += [("ai", "call_weather"), ("tool", "call_weather")]
+    assert seen == [*expected, ("human", "concurrent message"), ("human", "hello")]
+    latest = await graph.aget_state(config)
+    assert [message.text for message in latest.values["messages"][-3:]] == [
+        "concurrent message",
+        "hello",
+        "done",
+    ]
 
 
 @pytest.mark.parametrize(

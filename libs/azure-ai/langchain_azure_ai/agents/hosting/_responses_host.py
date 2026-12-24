@@ -71,9 +71,9 @@ from langchain_core.messages import (
     convert_to_messages,
 )
 from langchain_core.runnables import RunnableConfig
-from langchain_core.runnables.config import patch_config
-from langgraph.checkpoint.base import BaseCheckpointSaver, get_checkpoint_id
-from langgraph.graph.message import REMOVE_ALL_MESSAGES, add_messages
+from langgraph.channels import BinaryOperatorAggregate
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.graph.message import add_messages
 
 from langchain_azure_ai.agents.hosting import (
     HostingFeature,
@@ -91,6 +91,7 @@ from ._converters import (
     HITL_FUNCTION_NAME,
     UsageAccumulator,
     build_messages_input,
+    detect_pending_interrupts,
     emit_interrupts,
     is_messages_state_schema,
     parse_resume_command,
@@ -98,7 +99,6 @@ from ._converters import (
     track_pending_interrupts,
     validate_approval_responses,
 )
-from ._converters._hitl import _get_state_snapshot, _pending_interrupts
 from ._converters._request import _filter_incomplete_tool_calls
 from ._error_codes import loaded_exception_type
 from ._responses import (
@@ -131,7 +131,7 @@ from ._storage.state_store_factory import (
 if TYPE_CHECKING:
     from azure.ai.agentserver.responses.models import CreateResponse
     from langgraph.graph.state import CompiledStateGraph
-    from langgraph.types import Command, Interrupt, StateSnapshot
+    from langgraph.types import Command, Interrupt
 
 
 @asynccontextmanager
@@ -333,9 +333,9 @@ def _message_count(
 
 
 _ADD_MESSAGES_PARTIAL_FUNC = getattr(cast(Any, add_messages)(), "func", None)
-_MessagesReducer = Callable[
-    [list[MessageLikeRepresentation], list[MessageLikeRepresentation]], list[AnyMessage]
-]
+_MessageInput = list[MessageLikeRepresentation] | MessageLikeRepresentation
+_MessagesReducer = Callable[[_MessageInput, _MessageInput], _MessageInput]
+_SANITIZE_TOOL_HISTORY = "__langchain_azure_sanitize_tool_history__"
 
 
 def _get_messages_reducer(graph: CompiledStateGraph) -> _MessagesReducer | None:
@@ -344,7 +344,9 @@ def _get_messages_reducer(graph: CompiledStateGraph) -> _MessagesReducer | None:
     if not isinstance(channels, dict):
         return None
     channel = channels.get("messages")
-    operator = getattr(channel, "operator", None)
+    if not isinstance(channel, BinaryOperatorAggregate) or not channel.is_available():
+        return None
+    operator = channel.operator
     implementation = operator.func if isinstance(operator, partial) else operator
     if implementation is add_messages or (
         _ADD_MESSAGES_PARTIAL_FUNC is not None
@@ -354,82 +356,37 @@ def _get_messages_reducer(graph: CompiledStateGraph) -> _MessagesReducer | None:
     return None
 
 
-async def _get_committed_state_snapshot(
-    graph: CompiledStateGraph,
-    config: RunnableConfig,
-    snapshot: StateSnapshot | None,
-) -> StateSnapshot | None:
-    if (
-        snapshot is None
-        or get_checkpoint_id(config)
-        or not any(task.result is not None for task in snapshot.tasks)
-    ):
-        return snapshot
+def _with_tool_history_cleanup(
+    graph: CompiledStateGraph, reducer: _MessagesReducer
+) -> CompiledStateGraph:
+    def reduce_messages(left: _MessageInput, right: _MessageInput) -> _MessageInput:
+        if (
+            not isinstance(right, list)
+            or not right
+            or not isinstance(right[0], RemoveMessage)
+            or right[0].id != _SANITIZE_TOOL_HISTORY
+        ):
+            return reducer(left, right)
 
-    # Latest-state reads include completed tasks' pending writes. A fresh
-    # dictionary input discards those writes, so clean the committed messages.
-    checkpoint_id = get_checkpoint_id(snapshot.config)
-    if not checkpoint_id:
-        return None
-    return await _get_state_snapshot(
-        graph, patch_config(config, configurable={"checkpoint_id": checkpoint_id})
-    )
+        # A fresh turn uses the state loaded by this run. The marker survives
+        # checkpointing of the input and is consumed before any node sees it.
+        saved = convert_to_messages(left if isinstance(left, list) else [left])
+        has_tool_history = any(
+            isinstance(message, ToolMessage)
+            or (isinstance(message, AIMessage) and message.tool_calls)
+            for message in saved
+        )
+        merged = reducer(left, right[1:])
+        if has_tool_history:
+            filtered = _filter_incomplete_tool_calls(cast(list[AnyMessage], merged))
+            return cast(list[MessageLikeRepresentation], filtered)
+        return merged
 
-
-def _sanitize_checkpointed_graph_input(
-    snapshot: StateSnapshot | None, graph_input: Any, reducer: _MessagesReducer
-) -> None:
-    if snapshot is None or not isinstance(graph_input, dict):
-        return
-    state = getattr(snapshot, "values", None)
-    if not isinstance(state, dict):
-        return
-    checkpoint_messages = state.get("messages")
-    current_messages = graph_input.get("messages")
-    if not isinstance(checkpoint_messages, Sequence) or not isinstance(
-        current_messages, list
-    ):
-        return
-
-    saved_messages = convert_to_messages(checkpoint_messages)
-    if not any(
-        isinstance(message, ToolMessage)
-        or (isinstance(message, AIMessage) and message.tool_calls)
-        for message in saved_messages
-    ):
-        return
-
-    # Preview the reducer's updates by ID. It assigns IDs to messages that
-    # lack them, so copy those messages before using them in the preview.
-    saved_preview: list[MessageLikeRepresentation] = [
-        message.model_copy() if message.id is None else message
-        for message in saved_messages
-    ]
-    input_preview: list[MessageLikeRepresentation] = [
-        message.model_copy() if message.id is None else message
-        for message in convert_to_messages(current_messages)
-    ]
-    merged = reducer(saved_preview, input_preview)
-    filtered = _filter_incomplete_tool_calls(merged)
-    if len(filtered) == len(merged):
-        return
-
-    if reducer is add_messages:
-        saved_ids = {
-            id(message): message.id for message in saved_messages if message.id
-        }
-        retained = {id(message) for message in filtered}
-        removed = [id(message) for message in merged if id(message) not in retained]
-        if all(message in saved_ids for message in removed):
-            graph_input["messages"] = [
-                *(RemoveMessage(id=saved_ids[message]) for message in removed),
-                *current_messages,
-            ]
-            return
-
-    # REMOVE_ALL_MESSAGES skips reducer formatting, so use the filtered output
-    # of the preview, including any tool results converted by the reducer.
-    graph_input["messages"] = [RemoveMessage(id=REMOVE_ALL_MESSAGES), *filtered]
+    messages = cast(
+        BinaryOperatorAggregate[_MessageInput], graph.channels["messages"]
+    ).copy()
+    messages.operator = reduce_messages
+    return graph.copy({"channels": {**graph.channels, "messages": messages}})
 
 
 def _response_field(response: Any, name: str) -> str | None:
@@ -622,9 +579,16 @@ class ResponsesHostServer:
             saver, _RequestCheckpointSaver
         ):
             graph = graph.copy({"checkpointer": _RequestCheckpointSaver(saver)})
-        self._graph = graph
         self._graph_has_checkpointer = _uses_langgraph_checkpointer(graph)
-        self._messages_reducer = _get_messages_reducer(graph)
+        messages_reducer = (
+            _get_messages_reducer(graph) if self._graph_has_checkpointer else None
+        )
+        self._sanitize_tool_history = messages_reducer is not None
+        self._graph = (
+            _with_tool_history_cleanup(graph, messages_reducer)
+            if messages_reducer is not None
+            else graph
+        )
         self._enable_response_branching = enable_response_branching
         if enable_response_branching and (
             not self._graph_has_checkpointer
@@ -1397,8 +1361,7 @@ class ResponsesHostServer:
                 if recovering:
                     logger.debug("Recovery: replaying request input")
                 # Detect a pause from a previous turn and try to resume it.
-                checkpoint_snapshot = await _get_state_snapshot(self._graph, config)
-                pending = _pending_interrupts(checkpoint_snapshot)
+                pending = await detect_pending_interrupts(self._graph, config)
                 if pending:
                     _add_request_hosting_features(HostingFeature.HITL)
                     # HITL:
@@ -1448,16 +1411,16 @@ class ResponsesHostServer:
                     graph_input = await self.build_input(
                         request, context, skip_call_ids=consumed_call_ids
                     )
-                    if (
-                        self._graph_has_checkpointer
-                        and self._messages_reducer is not None
-                    ):
-                        committed_snapshot = await _get_committed_state_snapshot(
-                            self._graph, config, checkpoint_snapshot
-                        )
-                        _sanitize_checkpointed_graph_input(
-                            committed_snapshot, graph_input, self._messages_reducer
-                        )
+                    if self._sanitize_tool_history and isinstance(graph_input, dict):
+                        messages = graph_input.get("messages")
+                        if isinstance(messages, list):
+                            graph_input = {
+                                **graph_input,
+                                "messages": [
+                                    RemoveMessage(id=_SANITIZE_TOOL_HISTORY),
+                                    *messages,
+                                ],
+                            }
 
             active_interrupts: list["Interrupt"] = []
             async with _closing_stream(
