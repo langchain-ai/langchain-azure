@@ -57,10 +57,27 @@ gotcha below.
 4. **Check the upstream contract** for the base class being implemented, using
    [ecosystem contracts](references/ecosystem-contracts.md) and
    [Azure SDK contracts](references/azure-sdk-contracts.md).
-5. **Confirm each finding** before writing it. A finding must satisfy all four:
+5. **Check the evidence for behavior changes.** Apply the relevant `AGENTS.md`
+   requirements for the PR description, validation, and documentation. For bug
+   fixes, check the regression test and any before-and-after results. When a
+   change affects existing persisted data, check coverage for data written by
+   earlier versions and any required migration.
+6. **Confirm each finding** before writing it. A finding must satisfy all four:
    the changed code causes it; a realistic supported input or code path reaches
    it; the consequence is concrete; and you can point at the specific lines. If
    any of these is missing, drop it.
+
+For PR reviews, record the head SHA when available.
+
+### Follow-up reviews
+
+Compare the current head with the previously reviewed SHA when available. Use
+the full current PR diff when you cannot compare revisions.
+Revisit affected findings and check CI for the current head when available.
+
+Rerun relevant reproductions if you can run tests. Verify each fix on the
+current head before marking a finding as addressed. State whether you verified
+it by inspecting the code or running a check, and call out material gaps.
 
 ## Package routing
 
