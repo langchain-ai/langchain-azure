@@ -32,7 +32,7 @@ from azure.ai.agentserver.responses.models import (
     ResponseObject,
 )
 from langchain_core.language_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.cache.memory import InMemoryCache
 from langgraph.checkpoint.memory import InMemorySaver
@@ -2538,6 +2538,106 @@ async def test_non_checkpointed_previous_response_id_includes_history_once() -> 
         "turn two",
         "turn three",
     ]
+
+
+@pytest.mark.parametrize("checkpointed", [False, True], ids=["history", "checkpoint"])
+@pytest.mark.parametrize(
+    ("history_order", "history_replay_order"),
+    [
+        (("call",), ()),
+        (("result",), ()),
+        (("call", "interleaved", "result"), ("call", "interleaved", "result")),
+        (("call", "result"), ("call", "result")),
+    ],
+    ids=["unanswered-call", "orphan-result", "interleaved", "adjacent-pair"],
+)
+async def test_tool_call_history_received_by_graph_on_continue(
+    checkpointed: bool,
+    history_order: tuple[str, ...],
+    history_replay_order: tuple[str, ...],
+) -> None:
+    call_id = "call_weather"
+    stored_items = {
+        "call": {
+            "type": "function_call",
+            "call_id": call_id,
+            "name": "get_weather",
+            "arguments": '{"city":"Seattle"}',
+        },
+        "result": {
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": "Sunny",
+        },
+        "interleaved": _message_item("interleaved"),
+    }
+    received: list[tuple[str, str | None]] = []
+
+    async def reply(state: MessagesState) -> MessagesState:
+        for message in state["messages"]:
+            if isinstance(message, AIMessage) and message.tool_calls:
+                received.extend(("call", call["id"]) for call in message.tool_calls)
+            elif isinstance(message, ToolMessage):
+                received.append(("result", message.tool_call_id))
+            else:
+                received.append((message.type, message.text))
+        return {"messages": [AIMessage(content="done")]}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("reply", reply)
+    builder.add_edge(START, "reply")
+    builder.add_edge("reply", END)
+    graph = builder.compile(checkpointer=InMemorySaver() if checkpointed else None)
+    server = ResponsesHostServer(graph)
+    request = _request(previous_response_id="prior-response")
+    context = _context(
+        conversation_id=None,
+        history=[
+            _message_item("earlier"),
+            *(stored_items[item] for item in history_order),
+        ],
+    )
+    if checkpointed:
+        saved_messages: dict[str, AIMessage | HumanMessage | ToolMessage] = {
+            "call": AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": call_id, "name": "get_weather", "args": {"city": "Seattle"}}
+                ],
+            ),
+            "result": ToolMessage(content="Sunny", tool_call_id=call_id),
+            "interleaved": HumanMessage(content="interleaved"),
+        }
+        config = await server.build_runnable_config(request, context)
+        await graph.aupdate_state(
+            config,
+            {
+                "messages": [
+                    HumanMessage(content="earlier"),
+                    *(saved_messages[item] for item in history_order),
+                ]
+            },
+        )
+
+    events = [
+        event async for event in server.handle_create(request, context, asyncio.Event())
+    ]
+
+    expected_order = history_order if checkpointed else history_replay_order
+    expected_messages = {
+        "call": ("call", call_id),
+        "result": ("result", call_id),
+        "interleaved": ("human", "interleaved"),
+    }
+    assert received == [
+        ("human", "earlier"),
+        *(expected_messages[item] for item in expected_order),
+        ("human", "hello"),
+    ]
+    assert any(
+        isinstance(event, dict) and event.get("type") == "response.completed"
+        for event in events
+    )
 
 
 async def test_root_response_id_is_thread_id() -> None:

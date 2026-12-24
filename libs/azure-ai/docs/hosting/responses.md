@@ -166,6 +166,16 @@ A LangGraph checkpointer determines the conversation's state source:
 | Without a checkpointer | Responses history resolved by the provider | History plus current input. |
 | With a checkpointer | Saved LangGraph state | Current input only. |
 
+When replaying Responses history, the default host omits tool calls with
+missing results and tool results with no matching call from the graph input.
+The stored Responses records retain those items. With a checkpointer, LangGraph
+restores the saved messages as part of the graph state. An unanswered tool call
+left in that state after a failed or cancelled turn can reach the model on the
+next ordinary request and cause it to fail.
+
+If a user message separates a tool call from its later matching result, both
+modes preserve that sequence. A model API such as Chat Completions can reject it.
+
 `conversation.id` identifies a conversation [thread](https://docs.langchain.com/oss/python/langgraph/persistence#threads). For `previous_response_id`,
 the host resolves the parent's conversation or root thread. Threads are scoped
 to the platform user when that identity is available. An in-memory saver keeps
