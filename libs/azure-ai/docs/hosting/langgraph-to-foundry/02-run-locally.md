@@ -1,10 +1,16 @@
 # Host and test the agent locally
 
-With the [resources prepared](01-prepare-resources.md), you can test your existing graph through the local Responses host. In this article, you will add the hosting dependency, load the graph, and verify a representative request before preparing a remote deployment. Keep the current model provider, tools, and prompts.
+Use the local Responses host to test your existing graph before deploying it. Add the hosting dependency, load the graph, and verify a representative request. Keep the current model provider, tools, and prompts.
 
 ## Before you start
 
-Complete [Prepare Foundry resources](01-prepare-resources.md). Run commands from the application root, `{local-root}/deep_research`, with the existing graph and local model and search credentials available.
+Run commands from the application root, `{local-root}/deep_research`, with the existing graph and Python 3.13 for this walkthrough. Have credentials and configuration for the services your application uses.
+
+- **External models:** Use the existing provider credentials and environment variables. If the graph has no Foundry dependencies, you can run it locally without a Foundry project or Foundry model deployment.
+- **Foundry models:** Use an existing model deployment and the endpoint and credentials your model client expects. See [Prepare Foundry resources](01-prepare-resources.md#prepare-resources) if you need to set up a project or deploy a model.
+- **Tools and state:** Configure any services the graph already uses, such as Tavily for this example. If a tool or state backend uses Foundry, configure the corresponding resources and local access.
+
+Prepare the target Foundry project before deploying the agent to Azure.
 
 ## Add the hosting dependency
 
@@ -37,11 +43,11 @@ The hosting package works with the existing graph, tools, and prompts, handling 
 
 ## Prepare local configuration
 
-Make your application's configuration and credentials available before SDK and graph initialization. Create or update the root `.env` with the values your application reads. The startup command below loads it with uv's `--env-file` option rather than relying on the `env` field in `langgraph.json`.
+Because the runner ignores `env` in `langgraph.json`, set the required variables in the shell that starts the runner or load them in your application. This walkthrough uses uv's `--env-file` option to load the root `.env`.
 
 If you keep the original Deep Research model, configure `ANTHROPIC_API_KEY` in your local `.env`.
 
-The following configuration assumes that you have completed the [Foundry model adaptation](../host-langgraph-on-foundry.md#model-choice). Use these same environment variable names in your model initialization:
+If your graph uses a Foundry model and reads the variables below, set them in the local environment. See [Model choice](../host-langgraph-on-foundry.md#model-choice) for how to switch to a Foundry model.
 
 ```dotenv
 FOUNDRY_PROJECT_ENDPOINT=https://<resource>.services.ai.azure.com/api/projects/<project>

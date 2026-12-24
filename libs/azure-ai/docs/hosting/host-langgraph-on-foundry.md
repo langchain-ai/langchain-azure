@@ -10,6 +10,17 @@ The examples use Python, uv, the hosted Responses protocol, and source-code depl
 
 Clients that use LangGraph Server APIs, custom HTTP routes, or Studio views need separate adaptation. See the [Responses hosting limitations](langgraph-to-foundry/02-run-locally.md#identify-the-existing-graph-entry-point).
 
+## Use a coding agent
+
+Follow the [Microsoft Foundry Skill installation guide](https://learn.microsoft.com/azure/foundry/how-to/develop/use-microsoft-foundry-skill). Open your agent repository and copy this prompt to test it locally, then deploy it to your Foundry project.
+
+```text
+Use the Microsoft Foundry Skill to re-host this Python LangGraph agent on
+Microsoft Foundry over the Responses API. Keep its graph, tools, and model
+calls. Test it locally, then deploy it to my Foundry project and verify that
+the deployed agent responds.
+```
+
 ## Why host your LangGraph application on Foundry?
 
 Microsoft Foundry combines agent hosting with application interfaces, enterprise services, security controls, and diagnostics and evaluation in one platform to help enterprises deliver production-quality AI agents.
@@ -43,7 +54,7 @@ The following prerequisites apply before you prepare and deploy your application
 
 > **Note:** Permission notes in the linked articles describe access for your account, separate from the agent's runtime access. Skip role assignments if existing or inherited access is sufficient. Role assignment commands require `Microsoft.Authorization/roleAssignments/write` at the target scope; ask an administrator to run them if needed. In user-assignment examples, replace `<your-user-object-id>` with the Microsoft Entra object ID of the account you use for that operation.
 
-> **Tip:** Use Azure Developer CLI (`azd`) or [Microsoft Foundry Toolkit for VS Code](https://learn.microsoft.com/azure/foundry/how-to/develop/vs-code-agents-workflow-pro-code) for local testing and deployment. If you use a coding agent, add the [Microsoft Foundry Skill](https://learn.microsoft.com/azure/foundry/how-to/develop/use-microsoft-foundry-skill) to assist with setup and troubleshooting.
+> **Tip:** Use Azure Developer CLI (`azd`) or [Microsoft Foundry Toolkit for VS Code](https://learn.microsoft.com/azure/foundry/how-to/develop/vs-code-agents-workflow-pro-code) for local testing and deployment.
 
 The commands in this guide run on Windows, macOS, and Linux. Blocks labeled `shell` work in PowerShell and Bash. Where the syntax differs, the guide shows a PowerShell (Windows) block and a Bash (macOS and Linux) block. The Bash examples use `curl` and [`jq`](https://jqlang.org/download/) to send requests and read JSON output.
 
@@ -51,13 +62,17 @@ This guide assumes that the Deep Research example from the Deep Agents repositor
 
 Your local `.env` must remain outside source control and source uploads. See [Configure upload exclusions](langgraph-to-foundry/03-prepare-deployment.md#configure-upload-exclusions).
 
+## Choose a Foundry sample
+
+The [Foundry LangGraph samples](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/langgraph) are runnable examples organized by hosting protocol and feature. Use the [Responses run sample](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/langgraph/responses/10-run) as a reference for graph binding and local startup. The sample uses Python 3.14. For source-code deployment, use the [Python launcher in step 3](langgraph-to-foundry/03-prepare-deployment.md#add-a-deployment-launcher).
+
 ## Migration steps
 
-Complete the first four articles to prepare, test, and deploy your application. Then use the remaining articles for persistence and recovery, diagnostics, and evaluation as your application requires.
+Start with resource preparation if the application needs Foundry resources for local testing. If it has no Foundry dependencies, start with local testing and prepare the target Foundry project before deployment. Use the remaining articles for persistence and recovery, diagnostics, and evaluation as your application requires.
 
 | Stage | Article | Outcome |
 | --- | --- | --- |
-| Prepare | [1. Prepare Foundry resources](langgraph-to-foundry/01-prepare-resources.md) | The project, model, search access, and required configuration values are ready. |
+| Prepare | [1. Prepare Foundry resources](langgraph-to-foundry/01-prepare-resources.md) | The resources and configuration your application needs are ready. |
 | Local | [2. Host and test the agent locally](langgraph-to-foundry/02-run-locally.md) | The existing graph runs through the local Responses host and completes a representative request. |
 | Deploy | [3. Prepare the agent for deployment](langgraph-to-foundry/03-prepare-deployment.md) | Deployment files, runtime dependencies, upload exclusions, connections, and environment variables are ready. |
 | Deploy | [4. Deploy and verify the agent](langgraph-to-foundry/04-deploy-and-verify.md) | The deployed agent has the required runtime access and completes a representative hosted request. |
@@ -73,7 +88,7 @@ Use the stage column to find the checks for resource preparation, local testing,
 
 | Stage | Check | Applies to | Action and verification | Further reading |
 | --- | --- | --- | --- | --- |
-| Prepare | Resource preparation | All applications | Prepare or reuse the project, model, and search services. Collect the required endpoints, resource IDs, and application configuration ([Prepare Foundry resources](langgraph-to-foundry/01-prepare-resources.md#verify-resource-preparation)). | [Create a Foundry project](https://learn.microsoft.com/azure/foundry/how-to/create-projects) |
+| Prepare | Resource preparation | Applications using Foundry services locally or deploying to Foundry | Prepare or reuse the services your application needs. Collect the required endpoints, resource IDs, and application configuration ([Prepare Foundry resources](langgraph-to-foundry/01-prepare-resources.md#verify-resource-preparation)). | [Create a Foundry project](https://learn.microsoft.com/azure/foundry/how-to/create-projects) |
 | Local | Local execution | All applications | Load the existing graph through the Responses host. Verify completion, expected tool calls, and application output ([Host and test the agent locally](langgraph-to-foundry/02-run-locally.md#verify-local-execution)). | [LangGraph hosting](https://learn.microsoft.com/azure/foundry/how-to/develop/langchain-hosted-agents) |
 | Deploy | Deployment | All applications | Prepare dependencies and the graph entry point ([Prepare deployment files](langgraph-to-foundry/03-prepare-deployment.md#prepare-deployment-files)). Deploy and verify that the agent loads and runs ([Deploy remotely](langgraph-to-foundry/04-deploy-and-verify.md#deploy-remotely) and [Verify the deployed agent](langgraph-to-foundry/04-deploy-and-verify.md#verify-the-deployed-agent)). | [Source-code deployment](https://learn.microsoft.com/azure/foundry/agents/how-to/deploy-hosted-agent-code) |
 | Deploy | Runtime permissions | All applications | Assign the required roles at the correct scopes to the agent's runtime identity ([Deploy remotely](langgraph-to-foundry/04-deploy-and-verify.md#deploy-remotely)). Verify that the deployed agent can access its model, connections, and storage without relying on the developer's credentials ([Verify the deployed agent](langgraph-to-foundry/04-deploy-and-verify.md#verify-the-deployed-agent)). | [Hosted agent permissions](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agent-permissions) |
