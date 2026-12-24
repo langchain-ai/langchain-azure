@@ -2214,15 +2214,29 @@ async def test_recovery_replays_input_without_current_response_checkpoint(
     monkeypatch: pytest.MonkeyPatch,
     foundry_state_stores: dict[str, dict[str, Any]],
 ) -> None:
+    server = ResponsesHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(steerable_conversations=True),
+    )
+    thread_config: RunnableConfig = {"configurable": {"thread_id": "resp-root"}}
+    saved_config = await server.graph.aupdate_state(
+        thread_config,
+        {
+            "messages": [
+                HumanMessage(content="earlier"),
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "stale", "name": "tool", "args": {}}],
+                ),
+            ]
+        },
+    )
+    checkpoint_id = saved_config["configurable"]["checkpoint_id"]
     _seed_conversation_checkpoint(
         foundry_state_stores,
         "chain-1",
         thread_id="resp-root",
-        checkpoint_id="checkpoint-parent",
-    )
-    server = ResponsesHostServer(
-        make_checkpointed_echo_graph(),
-        options=ResponsesServerOptions(steerable_conversations=True),
+        checkpoint_id=checkpoint_id,
     )
     context = _context(
         conversation_id=None,
@@ -2232,16 +2246,25 @@ async def test_recovery_replays_input_without_current_response_checkpoint(
     context.is_recovery = True
     context.persisted_response = _response_object("resp-current")
     request = _request(previous_response_id="resp-parent")
-    graph_input, config = await _capture_graph_call(
-        server,
-        request,
-        context,
-        monkeypatch,
+    graph_stream = MagicMock(wraps=server.graph.astream)
+    monkeypatch.setattr(server.graph, "astream", graph_stream)
+    events = [
+        event async for event in server.handle_create(request, context, asyncio.Event())
+    ]
+    assert any(
+        isinstance(event, dict) and event.get("type") == "response.completed"
+        for event in events
     )
-
-    assert graph_input is not None
-    assert config["configurable"]["checkpoint_id"] == "checkpoint-parent"
-    assert [message.content for message in graph_input["messages"]] == ["replay me"]
+    assert (
+        graph_stream.call_args.kwargs["config"]["configurable"]["checkpoint_id"]
+        == checkpoint_id
+    )
+    state = await server.graph.aget_state(thread_config)
+    assert [message.text for message in state.values["messages"]] == [
+        "earlier",
+        "replay me",
+        "Echo: replay me",
+    ]
 
 
 async def test_recovery_replays_hitl_approval_without_current_response_checkpoint(
