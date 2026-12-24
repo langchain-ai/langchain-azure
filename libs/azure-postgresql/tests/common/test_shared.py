@@ -86,3 +86,23 @@ class TestGetUsernamePassword:
             assert password == token.token, (
                 "Password should match TokenCredential token"
             )
+
+    def test_base64url_payload(self) -> None:
+        """A payload with "-" or "_" (base64url) decodes to the right user."""
+
+        # Real JWTs are base64url encoded without padding (RFC 7515). Here the
+        # "?" in the name puts a "_" in the encoded payload.
+        def encode(data: dict) -> str:
+            raw = json.dumps(data).encode()
+            return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+        payload = {"upn": "ali@contoso.com", "name": "ab?c"}
+        _payload_encoded = encode(payload)
+        assert "-" in _payload_encoded or "_" in _payload_encoded
+        token = AccessToken(
+            ".".join([encode({"alg": "RS256", "typ": "JWT"}), _payload_encoded, "sig"]),
+            -1,
+        )
+        username, password = get_username_password(token)
+        assert username == "ali@contoso.com"
+        assert password == token.token
