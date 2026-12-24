@@ -271,20 +271,15 @@ def _attachment_to_content_block(part: Any) -> Any:
             block["file_id"] = part["file_id"]
         elif part.get("file_url"):
             block["url"] = part["file_url"]
-        elif file_data := part.get("file_data"):
-            parsed = _parse_data_url(file_data) if isinstance(file_data, str) else None
-            if parsed is not None:
-                mime_type, data = parsed
-            else:
-                mime_type = ""
-                data = file_data
-            filename_str = filename if isinstance(filename, str) else ""
-            resolved_mime = (
-                mime_type
-                or mimetypes.guess_type(filename_str)[0]
-                or "application/octet-stream"
-            )
-            block.update(mime_type=resolved_mime, base64=data)
+        elif isinstance(file_data := part.get("file_data"), str) and file_data:
+            mime_type, data = _parse_data_url(file_data) or ("", file_data)
+            if not mime_type:
+                filename_str = filename if isinstance(filename, str) else ""
+                inferred_mime, _ = mimetypes.guess_type(filename_str)
+                if inferred_mime in (None, "application/octet-stream"):
+                    return part
+                mime_type = inferred_mime
+            block.update(mime_type=mime_type, base64=data)
         else:
             return part
         return block

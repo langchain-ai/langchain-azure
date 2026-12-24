@@ -146,6 +146,12 @@ and model-provided reasoning summaries, citations, and usage. Custom graph state
 and custom stream events have no default mapping. Models and tools are configured on
 the graph; request `model` and `tools` do not reconfigure it.
 
+For inline `input_file` attachments, supply a data URL with a MIME type accepted
+by your graph's model. The host uses the supplied MIME type when converting the
+attachment to a LangChain file content block. When the type is omitted, the host
+tries to infer a concrete MIME type from the filename. If it cannot, the graph
+receives the original `input_file` block and can decide how to use it.
+
 ## 3. Conversation and state
 
 > [!IMPORTANT]
