@@ -32,6 +32,8 @@ body:
       description: Which package is this feature request related to?
       options:
         - langchain-azure-ai
+        - langchain-azure-compute
+        - langchain-azure-cosmosdb
         - langchain-azure-dynamic-sessions
         - langchain-azure-postgresql
         - langchain-azure-storage
@@ -52,6 +54,8 @@ body:
         - Vector Stores
         - Retrievers
         - Agents
+        - Agent Hosting (Responses)
+        - Agent Hosting (Invocations)
         - Tools
         - Tracer / Observability
         - Chat Message History

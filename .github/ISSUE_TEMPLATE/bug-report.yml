@@ -34,6 +34,8 @@ body:
       description: Which package is this bug related to?
       options:
         - langchain-azure-ai
+        - langchain-azure-compute
+        - langchain-azure-cosmosdb
         - langchain-azure-dynamic-sessions
         - langchain-azure-postgresql
         - langchain-azure-storage
@@ -59,6 +61,8 @@ body:
         - Retrievers (AzureAISearchRetriever)
         - Agents (v1 - Threads/Runs)
         - Agents (v2 - Conversations/Responses)
+        - Agent Hosting (Responses)
+        - Agent Hosting (Invocations)
         - Tools (AzureAIDocumentIntelligenceTool)
         - Tools (AzureAIImageAnalysisTool)
         - Tools (AzureAITextAnalyticsHealthTool)
@@ -145,13 +149,15 @@ body:
 
         ```bash
         python --version
-        pip show langchain-azure-ai langchain-azure-dynamic-sessions langchain-azure-postgresql langchain-azure-storage langchain-sqlserver 2>/dev/null
+        pip show langchain-azure-ai langchain-azure-compute langchain-azure-cosmosdb \
+          langchain-azure-dynamic-sessions langchain-azure-postgresql \
+          langchain-azure-storage langchain-sqlserver 2>/dev/null
         pip freeze | grep -E "^(azure-|opentelemetry-|langchain)"
         ```
       placeholder: |
         Python version: 3.11.x
         langchain-azure-ai version: x.x.x
         Azure SDK versions: ...
-        Optional extras installed: opentelemetry / tools / v2
+        Optional extras installed: hosting / opentelemetry / tools / v1
     validations:
       required: true
