@@ -45,7 +45,8 @@ Apply these instructions to `libs/azure-ai/` in addition to the [repository inst
   the new version.
 - When changing how messages or attachments are replayed, exercise a continuation
   through the affected host endpoint. Assert the client-visible output and the
-  messages or payload passed to the model on the next turn.
+  input to the graph or agent on the next turn. If that turn calls a model,
+  also check the request payload sent to the model.
 
 When working on agent hosting, consult these upstream SDK implementations as needed:
 
