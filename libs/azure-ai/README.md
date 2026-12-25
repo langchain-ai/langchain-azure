@@ -585,9 +585,13 @@ the [async propagation sample](https://github.com/langchain-ai/langchain-azure/b
 
 Calling `enable_auto_tracing()` again while it is active leaves the tracer unchanged.
 
-The tracer checks the run's metadata, including inherited values. In either mode,
-`otel_trace=True` forces a span and `otel_trace=False` skips it, overriding all
-filters below. For example, use
+`AzureAIOpenTelemetryTracer` uses `otel_trace` metadata, including inherited
+values, to decide whether to create an `invoke_agent` span for a chain or
+LangGraph node. Regardless of the value of `trace_all_langgraph_nodes`,
+`otel_trace=True` creates the span and `otel_trace=False` skips it. This
+setting takes precedence over the filters below.
+
+For example, use
 `graph.add_node("worker", worker, metadata={"otel_trace": False})` to omit the
 worker span. If this worker is directly under a traced graph and passes its
 runnable config to a chat model and then a tool, both spans attach to the
