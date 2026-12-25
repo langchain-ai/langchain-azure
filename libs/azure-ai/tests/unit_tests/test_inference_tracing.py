@@ -316,6 +316,51 @@ async def test_standalone_model_does_not_attribute_tokens_to_another_request(
     assert tracing.Attrs.USAGE_INPUT_TOKENS not in (other_request.attributes or {})
 
 
+def test_skipped_graph_node_keeps_model_and_tool_under_graph(
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    from typing import TypedDict
+
+    from langgraph.graph import END, START, StateGraph
+
+    class State(TypedDict):
+        query: str
+
+    tracer = tracing.AzureAIOpenTelemetryTracer(
+        trace_all_langgraph_nodes=True, auto_configure_azure_monitor=False
+    )
+    model = FakeMessagesListChatModel(responses=[AIMessage(content="answer")])
+    tool = StructuredTool.from_function(
+        func=lambda query: query, name="lookup", description="Look up a query."
+    )
+
+    def worker(state: State, config: RunnableConfig) -> State:
+        model.invoke(state["query"], config=config)
+        tool.invoke({"query": state["query"]}, config=config)
+        return state
+
+    graph = StateGraph(State)
+    graph.add_node("worker", worker, metadata={"otel_trace": False})
+    graph.add_edge(START, "worker")
+    graph.add_edge("worker", END)
+    graph.compile().invoke(
+        {"query": "hi"}, config={"callbacks": [tracer], "run_name": "request"}
+    )
+
+    spans = span_exporter.get_finished_spans()
+    assert sorted(span.name for span in spans) == [
+        "chat",
+        "execute_tool lookup",
+        "invoke_agent request",
+    ]
+    root = next(span for span in spans if span.name == "invoke_agent request")
+    assert root.context is not None
+    for child in spans:
+        if child is not root:
+            assert child.parent is not None
+            assert child.parent.span_id == root.context.span_id
+
+
 @pytest.mark.parametrize("skip_wrapper", [False, True])
 async def test_nested_ainvoke_prefers_live_parent_to_inherited_traceparent(
     span_exporter: InMemorySpanExporter, skip_wrapper: bool

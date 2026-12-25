@@ -575,6 +575,53 @@ OpenTelemetry's `propagate.inject` while that span is current, then pass
 `traceparent` and optional `tracestate` in the worker's runnable metadata. See
 the [async propagation sample](https://github.com/langchain-ai/langchain-azure/blob/main/samples/async_trace_propagation_stress_test.py).
 
+#### Choosing which LangGraph nodes to trace
+
+| How you enable tracing | How the tracer selects `trace_all_langgraph_nodes` |
+| --- | --- |
+| `enable_auto_tracing()` creates a tracer | An explicit `True` or `False` wins. Otherwise it reads `AZURE_TRACING_ALL_LANGGRAPH_NODES`, defaulting to `True`. |
+| You construct `AzureAIOpenTelemetryTracer` directly | The constructor defaults to `False` and ignores that environment variable. |
+| `enable_auto_tracing(tracer=existing)` | The supplied tracer keeps its settings. Other arguments to this call are ignored. |
+
+Calling `enable_auto_tracing()` again while it is active leaves the tracer unchanged.
+
+`AzureAIOpenTelemetryTracer` uses `otel_trace` metadata, including inherited
+values, to decide whether to create an `invoke_agent` span for a chain or
+LangGraph node. Regardless of the value of `trace_all_langgraph_nodes`,
+`otel_trace=True` creates the span and `otel_trace=False` skips it. This
+setting takes precedence over the filters below.
+
+For example, use
+`graph.add_node("worker", worker, metadata={"otel_trace": False})` to omit the
+worker span. If this worker is directly under a traced graph and passes its
+runnable config to a chat model and then a tool, both spans attach to the
+graph when the chat finishes before the tool starts. If the graph's most
+recent chat is still active, the tool can attach to that chat instead.
+
+For filtering, the tracer takes the first nonempty value from the callback
+name, `langgraph_node`, `agent_name`, and `agent_type`, in that order. It
+chooses the span's display name separately. For example, a callback named
+`LangGraph` can display an inherited `agent_name` containing `Middleware.`
+without triggering the middleware filter.
+
+Without an `otel_trace` override, the rules depend on the mode.
+
+- **Enabled** keeps nodes except `__start__` (unless `ignore_start_node=False`),
+  runs whose filtering name contains `Middleware.`, and runs with
+  `otel_agent_span=False`.
+- **Disabled** skips `__start__` first. Then `otel_agent_span=True` or `False`
+  explicitly keeps or skips the span. Otherwise the tracer skips runs whose
+  filtering name contains `Middleware.` and applies the compatibility filters.
+
+With the default `compat_create_agent_filtering=True`, disabled mode keeps
+root runs, runs with nonempty `agent_name` or `agent_type` metadata (including
+inherited values), and runs whose filtering name is `LangGraph`. This last
+rule also keeps a node named `LangGraph` when its callback name matches its
+label. For remaining runs, the tracer skips callbacks named after their node
+and `should_continue` callbacks on labeled nodes other than `coordinator`.
+It keeps the rest. Setting `compat_create_agent_filtering=False` bypasses
+only these compatibility filters.
+
 <a id="microsoft-foundry-tools"></a>
 
 ### Using Microsoft Foundry Tools
