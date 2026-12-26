@@ -528,6 +528,29 @@ def test_execute_query_threshold_none_defaults_to_zero() -> None:
     assert len(results) == 1
 
 
+@pytest.mark.parametrize(
+    "search_type",
+    ["vector_score_threshold", "hybrid_score_threshold"],
+)
+def test_similarity_search_threshold_zero_is_respected(search_type: str) -> None:
+    store = _make_full_store(search_type=search_type)
+    store._container.query_items.return_value = [
+        {"id": "d1", "text": "hi", "metadata": {}, "VectorScore": 0.3}
+    ]
+
+    results = store.similarity_search_with_score(
+        "q",
+        k=1,
+        search_type=search_type,
+        full_text_rank_filter=[{"search_field": "text", "search_text": "q"}]
+        if search_type == "hybrid_score_threshold"
+        else None,
+        threshold=0.0,
+    )
+
+    assert len(results) == 1
+
+
 def test_execute_query_reports_charge_summed_across_pages() -> None:
     events = []
     store = _make_full_store(request_charge_callback=events.append)

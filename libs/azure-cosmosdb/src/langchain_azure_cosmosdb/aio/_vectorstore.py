@@ -797,7 +797,7 @@ class AsyncAzureCosmosDBNoSqlVectorSearch(VectorStore):
                 projection_mapping=projection_mapping,
                 where=where,
                 where_parameters=where_parameters,
-                threshold=threshold or 0.5,
+                threshold=threshold if threshold is not None else 0.5,
             )
         elif search_type == "full_text_search":
             docs_and_scores = await self._afull_text_search(
@@ -845,7 +845,7 @@ class AsyncAzureCosmosDBNoSqlVectorSearch(VectorStore):
                 where=where,
                 where_parameters=where_parameters,
                 weights=weights,
-                threshold=threshold or 0.5,
+                threshold=threshold if threshold is not None else 0.5,
             )
         return docs_and_scores
 
