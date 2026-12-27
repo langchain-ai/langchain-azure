@@ -497,6 +497,34 @@ async def test_async_threshold_zero_is_respected() -> None:
     assert len(results) == 1
 
 
+@pytest.mark.parametrize(
+    "search_type",
+    ["vector_score_threshold", "hybrid_score_threshold"],
+)
+async def test_async_similarity_search_threshold_zero_is_respected(
+    search_type: str,
+) -> None:
+    store = _make_store(search_type=search_type)
+
+    async def fake_query_items(**kwargs: Any) -> Any:
+        for item in [{"id": "d1", "text": "hi", "metadata": {}, "VectorScore": 0.3}]:
+            yield item
+
+    setattr(store._container, "query_items", fake_query_items)
+
+    results = await store.asimilarity_search_with_score(
+        "q",
+        k=1,
+        search_type=search_type,
+        full_text_rank_filter=[{"search_field": "text", "search_text": "q"}]
+        if search_type == "hybrid_score_threshold"
+        else None,
+        threshold=0.0,
+    )
+
+    assert len(results) == 1
+
+
 async def test_async_threshold_none_defaults_to_zero() -> None:
     store = _make_store()
 
