@@ -2,7 +2,7 @@
 
 import os
 import tempfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from typing import (
     AsyncIterator,
     Callable,
@@ -97,8 +97,10 @@ class AzureBlobStorageLoader(BaseLoader):
         Yields:
             The `Document` objects.
         """
-        credential = self._get_sync_credential(self._provided_credential)
-        with ContainerClient(**self._get_client_kwargs(credential)) as container_client:
+        with (
+            self._get_sync_credential(self._provided_credential) as credential,
+            ContainerClient(**self._get_client_kwargs(credential)) as container_client,
+        ):
             for blob_name in self._yield_blob_names(container_client):
                 blob_client = container_client.get_blob_client(blob_name)
                 yield from self._lazy_load_documents_from_blob(blob_client)
@@ -216,12 +218,14 @@ class AzureBlobStorageLoader(BaseLoader):
             file.write(blob_content)
         return temp_file_path
 
+    @contextmanager
     def _get_sync_credential(
         self, provided_credential: _SDK_CREDENTIAL_TYPE
-    ) -> _SDK_CREDENTIAL_TYPE:
+    ) -> Iterator[_SDK_CREDENTIAL_TYPE]:
         if provided_credential is None:
-            return azure.identity.DefaultAzureCredential()
-        if isinstance(
+            with closing(azure.identity.DefaultAzureCredential()) as credential:
+                yield credential
+        elif isinstance(
             provided_credential, azure.core.credentials_async.AsyncTokenCredential
         ):
             raise ValueError(
@@ -230,7 +234,8 @@ class AzureBlobStorageLoader(BaseLoader):
                 "method instead or supply a synchronous TokenCredential to its "
                 "credential parameter."
             )
-        return provided_credential
+        else:
+            yield provided_credential
 
     @asynccontextmanager
     async def _get_async_credential(
