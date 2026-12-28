@@ -40,10 +40,75 @@ class TestMessagesToFoundryFormat:
             AIMessage(content="Hi there!"),
         ]
         result = messages_to_foundry_format(msgs)
-        assert isinstance(result["query"], list) or isinstance(result["query"], str)
-        assert isinstance(result["response"], list) or isinstance(
-            result["response"], str
-        )
+        assert [m["role"] for m in result["query"]] == ["user"]
+        assert result["query"][0]["content"] == [{"type": "text", "text": "Hello"}]
+        assert [m["role"] for m in result["response"]] == ["assistant"]
+        assert result["response"][0]["content"] == [
+            {"type": "text", "text": "Hi there!"}
+        ]
+
+    def test_single_response_message_keeps_role(self) -> None:
+        from langchain_azure_ai.evaluation.converter import messages_to_foundry_format
+
+        msgs = [
+            SystemMessage(content="You are an analyst."),
+            HumanMessage(content="Analyze X"),
+            AIMessage(content="Analysis complete."),
+        ]
+        result = messages_to_foundry_format(msgs)
+        assert [m["role"] for m in result["query"]] == ["system", "user"]
+        assert [m["role"] for m in result["response"]] == ["assistant"]
+        assert result["response"][0]["content"] == [
+            {"type": "text", "text": "Analysis complete."}
+        ]
+
+    def test_single_tool_call_response_keeps_message(self) -> None:
+        from langchain_azure_ai.evaluation.converter import messages_to_foundry_format
+
+        msgs = [
+            HumanMessage(content="Get data"),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "get_data", "args": {"key": "value"}, "id": "call_1"}
+                ],
+            ),
+        ]
+        result = messages_to_foundry_format(msgs)
+        assert [m["role"] for m in result["response"]] == ["assistant"]
+        assert result["response"][0]["content"] == [
+            {
+                "type": "tool_call",
+                "name": "get_data",
+                "arguments": {"key": "value"},
+                "tool_call_id": "call_1",
+            }
+        ]
+
+    def test_single_tool_result_response_keeps_tool_call_id(self) -> None:
+        from langchain_azure_ai.evaluation.converter import messages_to_foundry_format
+
+        msgs = [
+            HumanMessage(content="Continue"),
+            ToolMessage(content='{"result": "data"}', tool_call_id="call_1"),
+        ]
+        result = messages_to_foundry_format(msgs)
+        assert [m["role"] for m in result["response"]] == ["tool"]
+        assert result["response"][0]["tool_call_id"] == "call_1"
+
+    def test_single_system_message_query_keeps_role(self) -> None:
+        from langchain_azure_ai.evaluation.converter import messages_to_foundry_format
+
+        msgs = [SystemMessage(content="Be helpful"), AIMessage(content="Hello")]
+        result = messages_to_foundry_format(msgs)
+        assert result["query"] == [{"role": "system", "content": "Be helpful"}]
+
+    def test_missing_side_stays_empty_string(self) -> None:
+        from langchain_azure_ai.evaluation.converter import messages_to_foundry_format
+
+        result = messages_to_foundry_format([HumanMessage(content="Hello")])
+        assert [m["role"] for m in result["query"]] == ["user"]
+        assert result["response"] == ""
 
     def test_system_and_user_in_query(self) -> None:
         from langchain_azure_ai.evaluation.converter import messages_to_foundry_format
@@ -117,6 +182,62 @@ class TestToolSchemasToFoundryFormat:
         assert len(result) == 1
         assert result[0]["name"] == "search"
         assert result[0]["description"] == "Search for info"
+
+    def test_dict_args_schema(self) -> None:
+        from langchain_core.tools import StructuredTool
+
+        from langchain_azure_ai.evaluation.converter import (
+            tool_schemas_to_foundry_format,
+        )
+
+        schema = {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        }
+        search = StructuredTool(
+            name="search",
+            description="Search for info",
+            args_schema=schema,
+            func=lambda query: query,
+        )
+
+        result = tool_schemas_to_foundry_format([search])
+        assert result[0]["parameters"] == schema
+
+    def test_tool_without_args_schema(self) -> None:
+        from langchain_core.tools import BaseTool
+
+        from langchain_azure_ai.evaluation.converter import (
+            tool_schemas_to_foundry_format,
+        )
+
+        class Search(BaseTool):
+            name: str = "search"
+            description: str = "Search for info"
+
+            def _run(self, query: str) -> str:
+                return query
+
+        result = tool_schemas_to_foundry_format([Search()])
+        parameters = result[0]["parameters"]
+        assert parameters["type"] == "object"
+        assert parameters["properties"]["query"]["type"] == "string"
+
+    def test_pydantic_args_schema(self) -> None:
+        from langchain_core.tools import tool
+
+        from langchain_azure_ai.evaluation.converter import (
+            tool_schemas_to_foundry_format,
+        )
+
+        @tool
+        def search(query: str) -> str:
+            """Search for info."""
+            return query
+
+        result = tool_schemas_to_foundry_format([search])
+        assert result[0]["parameters"]["properties"]["query"]["type"] == "string"
 
     def test_empty_tools(self) -> None:
         from langchain_azure_ai.evaluation.converter import (
