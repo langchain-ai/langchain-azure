@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import logging
+import stat
+from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from langchain_core.callbacks import CallbackManagerForToolRun
 from langchain_core.tools import ArgsSchema, BaseTool
-from pydantic import BaseModel, PrivateAttr, SkipValidation, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, SkipValidation, model_validator
 
 from langchain_azure_ai._resources import AIServicesService
 
@@ -34,7 +36,8 @@ class DocumentInput(BaseModel):
     """The type of the document source, either 'url', 'path', or 'base64'."""
 
     source: str
-    """The document source, either a URL, a local file path, or a base64 string."""
+    """The document source, either a URL, a local file path, or a base64 string.
+    Local paths must be inside the tool's ``root_dir``."""
 
 
 class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
@@ -62,6 +65,15 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
     model_id: str = "prebuilt-layout"
     """The model ID to use for document analysis. If not specified, the 
     prebuilt-document model will be used."""
+
+    root_dir: Optional[str] = None
+    """Directory that local documents may be read from when ``source_type`` is
+    ``"path"``. Relative paths are resolved against this directory, and paths
+    that resolve outside it are rejected. If not set, local paths are disabled."""
+
+    max_file_size: int = Field(default=500 * 1024 * 1024, gt=0)
+    """Maximum size in bytes of a local document read with ``source_type``
+    ``"path"``. Defaults to 500 MiB."""
 
     @model_validator(mode="after")
     def initialize_client(self) -> AzureAIDocumentIntelligenceTool:
@@ -99,6 +111,28 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
             result.append((key, value))
         return result
 
+    def _read_local_document(self, source: str) -> bytes:
+        """Read a local document that is confined to ``root_dir``."""
+        if self.root_dir is None:
+            raise ValueError(
+                "Local document paths are disabled. Set 'root_dir' on the tool "
+                "to allow reading files from that directory."
+            )
+
+        root = Path(self.root_dir).resolve()
+        path = (root / source).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError("Document path must be inside 'root_dir'.")
+
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Document path must point to a regular file.")
+        if info.st_size > self.max_file_size:
+            raise ValueError(
+                f"Document exceeds the maximum size of {self.max_file_size} bytes."
+            )
+        return path.read_bytes()
+
     def _document_analysis(self, source: str, source_type: str) -> Dict:
         """Analyze a document using the Document Intelligence client."""
         if source_type == "base64" or (
@@ -115,8 +149,7 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                 body=AnalyzeDocumentRequest(bytes_source=document_bytes),  # type: ignore[call-overload]
             )
         elif source_type == "path":
-            with open(source, "rb") as document:
-                document_bytes = document.read()
+            document_bytes = self._read_local_document(source)
             poller = self._client.begin_analyze_document(
                 model_id=self.model_id,
                 body=AnalyzeDocumentRequest(bytes_source=document_bytes),  # type: ignore[call-overload]
