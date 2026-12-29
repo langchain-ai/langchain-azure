@@ -41,6 +41,8 @@ def messages_to_foundry_format(
     Returns:
         Dict with ``query``, ``response``, and optionally
         ``tool_definitions`` keys, ready for Foundry evaluators.
+        ``query`` and ``response`` are lists of message dicts with
+        ``role`` and ``content``, or ``""`` when that side is empty.
     """
     if not messages:
         return {"query": "", "response": "", "tool_definitions": None}
@@ -67,10 +69,8 @@ def messages_to_foundry_format(
     response = _convert_to_foundry_array(response_messages)
 
     result: dict[str, Any] = {
-        "query": query if len(query) > 1 else (query[0]["content"] if query else ""),
-        "response": response
-        if len(response) > 1
-        else (response[0]["content"] if response else ""),
+        "query": query or "",
+        "response": response or "",
         "tool_definitions": tool_definitions,
     }
     return result
@@ -196,12 +196,16 @@ def tool_schemas_to_foundry_format(
             "description": getattr(t, "description", ""),
         }
         # Try to get the JSON schema from the tool
-        if hasattr(t, "args_schema") and t.args_schema is not None:
+        args_schema = getattr(t, "args_schema", None)
+        if isinstance(args_schema, dict):
+            defn["parameters"] = dict(args_schema)
+        elif args_schema is not None:
             try:
-                defn["parameters"] = t.args_schema.model_json_schema()
+                defn["parameters"] = args_schema.model_json_schema()
             except Exception:
                 pass
         elif hasattr(t, "args"):
-            defn["parameters"] = t.args
+            # ``args`` holds only the properties of the input schema.
+            defn["parameters"] = {"type": "object", "properties": t.args}
         definitions.append(defn)
     return definitions
