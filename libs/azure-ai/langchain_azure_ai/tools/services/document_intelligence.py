@@ -143,11 +143,13 @@ def _open_beneath_root(root_fd: int, rel_path: str) -> int:
     if _CONFINED_OPEN_BACKEND == "darwin_nofollow_any":
         # O_NOFOLLOW_ANY cannot be combined with O_NOFOLLOW on macOS and
         # rejects symlinks in every path component in a single openat syscall.
-        return os.open(
-            rel_path,
-            os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW_ANY,
-            dir_fd=root_fd,
-        )
+        nofollow_any = getattr(os, "O_NOFOLLOW_ANY", None)
+        if nofollow_any is not None:
+            return os.open(
+                rel_path,
+                os.O_RDONLY | os.O_NONBLOCK | nofollow_any,
+                dir_fd=root_fd,
+            )
     raise NotImplementedError(
         "Local document paths are not supported on this platform because "
         "kernel-enforced whole-path confinement is unavailable."
