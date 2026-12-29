@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import base64
 import os
+import tracemalloc
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 from azure.ai.documentintelligence.models import AnalyzeResult
+from pydantic import ValidationError
 
 from langchain_azure_ai.tools.services import document_intelligence
 from langchain_azure_ai.tools.services.document_intelligence import (
@@ -187,6 +189,7 @@ class TestLocalPathRestrictions:
 
         assert not open_fds
         client.begin_analyze_document.assert_not_called()
+        tool.close()
 
     @_SKIP_WITHOUT_ANCHORED_OPEN
     def test_rejects_oversized_file(self, root: Path) -> None:
@@ -233,6 +236,84 @@ class TestLocalPathRestrictions:
         assert read_sizes
         assert all(size <= 4 for size in read_sizes)
         assert _sent_body(client) == {"base64Source": _DOCUMENT_BASE64}
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_reads_local_document_without_double_buffering(self, root: Path) -> None:
+        file_size = 2 * 1024 * 1024
+        large = root / "large.pdf"
+        large.write_bytes(b"a" * file_size)
+        tool, _ = _make_tool(root_dir=str(root))
+
+        tracemalloc.start()
+        try:
+            data = tool._read_local_document("large.pdf")
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert len(data) == file_size
+        assert peak < int(file_size * 1.5)
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_reads_local_document_that_shrinks_while_reading(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tool, client = _make_tool(root_dir=str(root))
+        real_read = os.read
+        shrank = False
+
+        def shrinking_read(fd: int, size: int) -> bytes:
+            nonlocal shrank
+            if not shrank:
+                shrank = True
+                (root / "document.pdf").write_bytes(_DOCUMENT_BYTES[:6])
+            return real_read(fd, size)
+
+        monkeypatch.setattr(os, "read", shrinking_read)
+
+        tool.invoke({"source": "document.pdf", "source_type": "path"})
+
+        expected = base64.b64encode(_DOCUMENT_BYTES[:6]).decode()
+        assert _sent_body(client) == {"base64Source": expected}
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_reads_local_document_that_grows_within_limit(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        document = root / "growing.pdf"
+        document.write_bytes(_DOCUMENT_BYTES[:6])
+        tool, client = _make_tool(
+            root_dir=str(root), max_file_size=len(_DOCUMENT_BYTES)
+        )
+        real_read = os.read
+        grew = False
+
+        def growing_read(fd: int, size: int) -> bytes:
+            nonlocal grew
+            if not grew:
+                grew = True
+                document.write_bytes(_DOCUMENT_BYTES)
+            return real_read(fd, size)
+
+        monkeypatch.setattr(os, "read", growing_read)
+
+        tool.invoke({"source": "growing.pdf", "source_type": "path"})
+
+        assert _sent_body(client) == {"base64Source": _DOCUMENT_BASE64}
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_reads_empty_local_document(self, root: Path) -> None:
+        (root / "empty.pdf").write_bytes(b"")
+        tool, client = _make_tool(root_dir=str(root))
+
+        tool.invoke({"source": "empty.pdf", "source_type": "path"})
+
+        assert _sent_body(client) == {"base64Source": ""}
+
+    def test_default_max_file_size(self) -> None:
+        tool, _ = _make_tool()
+
+        assert tool.max_file_size == 50 * 1024 * 1024
 
     @_SKIP_WITHOUT_ANCHORED_OPEN
     def test_relative_root_dir_is_anchored_at_construction(
@@ -330,30 +411,261 @@ class TestLocalPathRestrictions:
 
         monkeypatch.setattr(os, "open", fail_open)
 
-        with pytest.raises(NotImplementedError, match="anchored directory opens"):
+        with pytest.raises(NotImplementedError, match="whole-path confinement"):
             tool.invoke({"source": "document.pdf", "source_type": "path"})
 
         client.begin_analyze_document.assert_not_called()
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_rejects_parent_component_in_root_dir(self, root: Path) -> None:
+        link = root.parent / "documents-link"
+        sibling = root / "sub"
+        sibling.mkdir()
+        try:
+            link.symlink_to(sibling)
+        except OSError:
+            pytest.skip("Symlinks are not supported here.")
+
+        with pytest.raises(ValidationError, match=r"\.\."):
+            _make_tool(root_dir=str(link / ".."))
+
+        tool, client = _make_tool(root_dir=str(root))
+        tool.root_dir = str(link / "..")
+        with pytest.raises(ValueError, match="originally configured directory"):
+            tool.invoke({"source": "document.pdf", "source_type": "path"})
+        client.begin_analyze_document.assert_not_called()
+        tool.close()
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_rejects_retargeted_root_during_initialization(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        link = root.parent / "documents-link"
+        other = root.parent / "other"
+        other.mkdir()
+        (other / "document.pdf").write_bytes(b"other-bytes")
+        try:
+            link.symlink_to(root)
+        except OSError:
+            pytest.skip("Symlinks are not supported here.")
+
+        real_open = os.open
+        real_close = os.close
+        open_fds: set[int] = set()
+        retargeted = False
+
+        def retargeting_open(path: Any, flags: int, **kwargs: Any) -> int:
+            nonlocal retargeted
+            if not retargeted and str(path) == str(link):
+                retargeted = True
+                link.unlink()
+                link.symlink_to(other)
+            fd = real_open(path, flags, **kwargs)
+            open_fds.add(fd)
+            return fd
+
+        def tracking_close(fd: int) -> None:
+            open_fds.discard(fd)
+            real_close(fd)
+
+        monkeypatch.setattr(os, "open", retargeting_open)
+        monkeypatch.setattr(os, "close", tracking_close)
+
+        with pytest.raises(ValidationError, match="originally configured directory"):
+            AzureAIDocumentIntelligenceTool(
+                endpoint="https://test.cognitiveservices.azure.com",
+                credential="test-key",
+                root_dir=str(link),
+            )
+
+        assert retargeted
+        assert not open_fds
+
+    def test_redacts_credential_from_root_validation_errors(
+        self, tmp_path: Path
+    ) -> None:
+        sentinel = "SENTINEL-API-KEY-12345"
+        missing_root = str(tmp_path / "does-not-exist")
+        parent_root = str(tmp_path / "link" / "..")
+
+        for root_dir in (missing_root, parent_root):
+            for factory in (
+                lambda r=root_dir: AzureAIDocumentIntelligenceTool(
+                    endpoint="https://test.cognitiveservices.azure.com",
+                    credential=sentinel,
+                    root_dir=r,
+                ),
+                lambda r=root_dir: AzureAIDocumentIntelligenceTool.model_validate(
+                    {
+                        "endpoint": "https://test.cognitiveservices.azure.com",
+                        "credential": sentinel,
+                        "root_dir": r,
+                    }
+                ),
+            ):
+                with pytest.raises(ValidationError) as exc_info:
+                    factory()
+                err = exc_info.value
+                assert sentinel not in str(err)
+                assert sentinel not in repr(err)
+                assert sentinel not in str(err.errors())
+                assert sentinel not in err.json()
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_rejects_deleted_and_recreated_root_dir(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real_open = os.open
+        real_close = os.close
+        open_fds: set[int] = set()
+
+        def tracking_open(*args: Any, **kwargs: Any) -> int:
+            fd = real_open(*args, **kwargs)
+            open_fds.add(fd)
+            return fd
+
+        def tracking_close(fd: int) -> None:
+            open_fds.discard(fd)
+            real_close(fd)
+
+        monkeypatch.setattr(os, "open", tracking_open)
+        monkeypatch.setattr(os, "close", tracking_close)
+
+        tool, client = _make_tool(root_dir=str(root))
+        assert len(open_fds) == 1
+        pinned_fd = next(iter(open_fds))
+        original_stat = os.fstat(pinned_fd)
+
+        (root / "document.pdf").unlink()
+        root.rmdir()
+        root.mkdir()
+        (root / "document.pdf").write_bytes(b"replacement-bytes")
+        assert not os.path.samestat(original_stat, root.stat())
+
+        with pytest.raises(ValueError, match="originally configured directory"):
+            tool.invoke({"source": "document.pdf", "source_type": "path"})
+
+        client.begin_analyze_document.assert_not_called()
+        tool.close()
+        tool.close()
+        assert not open_fds
+
+        with pytest.raises(ValueError, match="closed"):
+            tool.invoke({"source": "document.pdf", "source_type": "path"})
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_context_manager_and_copy_close_pinned_root_once(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real_open = os.open
+        real_close = os.close
+        closed_fds: list[int] = []
+        opened_fds: list[int] = []
+
+        def tracking_open(*args: Any, **kwargs: Any) -> int:
+            fd = real_open(*args, **kwargs)
+            opened_fds.append(fd)
+            return fd
+
+        def tracking_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        monkeypatch.setattr(os, "open", tracking_open)
+        monkeypatch.setattr(os, "close", tracking_close)
+
+        with AzureAIDocumentIntelligenceTool(
+            endpoint="https://test.cognitiveservices.azure.com",
+            credential="test-key",
+            root_dir=str(root),
+        ) as tool:
+            copied = tool.model_copy()
+            assert len(opened_fds) == 1
+            copied.close()
+
+        assert closed_fds == opened_fds
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_rejects_relocated_subdirectory_before_open(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        subdir = root / "subdir"
+        subdir.mkdir()
+        (subdir / "document.pdf").write_bytes(_DOCUMENT_BYTES)
+        outside_subdir = root.parent / "outside_subdir"
+        tool, client = _make_tool(root_dir=str(root))
+        real_beneath = document_intelligence._open_beneath_root
+
+        def relocating_open(root_fd: int, rel_path: str) -> int:
+            subdir.rename(outside_subdir)
+            (outside_subdir / "document.pdf").write_bytes(b"outside-bytes")
+            return real_beneath(root_fd, rel_path)
+
+        monkeypatch.setattr(
+            document_intelligence, "_open_beneath_root", relocating_open
+        )
+
+        with pytest.raises(FileNotFoundError):
+            tool.invoke({"source": "subdir/document.pdf", "source_type": "path"})
+
+        client.begin_analyze_document.assert_not_called()
+        tool.close()
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_rejects_relocated_subdirectory_after_open(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        subdir = root / "subdir"
+        subdir.mkdir()
+        (subdir / "document.pdf").write_bytes(_DOCUMENT_BYTES)
+        outside_subdir = root.parent / "outside_subdir"
+        tool, client = _make_tool(root_dir=str(root))
+        real_beneath = document_intelligence._open_beneath_root
+        real_close = os.close
+        opened_file_fds: set[int] = set()
+
+        def relocating_open(root_fd: int, rel_path: str) -> int:
+            fd = real_beneath(root_fd, rel_path)
+            opened_file_fds.add(fd)
+            subdir.rename(outside_subdir)
+            return fd
+
+        def tracking_close(fd: int) -> None:
+            opened_file_fds.discard(fd)
+            real_close(fd)
+
+        monkeypatch.setattr(
+            document_intelligence, "_open_beneath_root", relocating_open
+        )
+        monkeypatch.setattr(os, "close", tracking_close)
+
+        with pytest.raises(ValueError, match="inside 'root_dir'"):
+            tool.invoke({"source": "subdir/document.pdf", "source_type": "path"})
+
+        assert not opened_file_fds
+        client.begin_analyze_document.assert_not_called()
+        tool.close()
 
     @_SKIP_WITHOUT_ANCHORED_OPEN
     def test_rejects_file_swapped_for_symlink_before_open(
         self, root: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         tool, client = _make_tool(root_dir=str(root))
-        real_open = os.open
+        real_beneath = document_intelligence._open_beneath_root
 
-        def swapping_open(path: Any, flags: int, **kwargs: Any) -> int:
-            if path == "document.pdf" and "dir_fd" in kwargs:
+        def swapping_open(root_fd: int, rel_path: str) -> int:
+            if rel_path == "document.pdf":
                 (root / "document.pdf").unlink()
                 (root / "document.pdf").symlink_to(root.parent / "outside.pdf")
-            return real_open(path, flags, **kwargs)
+            return real_beneath(root_fd, rel_path)
 
-        monkeypatch.setattr(os, "open", swapping_open)
+        monkeypatch.setattr(document_intelligence, "_open_beneath_root", swapping_open)
 
         with pytest.raises(ValueError, match="inside 'root_dir'"):
             tool.invoke({"source": "document.pdf", "source_type": "path"})
 
         client.begin_analyze_document.assert_not_called()
+        tool.close()
 
     @_SKIP_WITHOUT_ANCHORED_OPEN
     def test_rejects_file_that_grows_while_reading(

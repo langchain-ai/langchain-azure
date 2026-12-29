@@ -6,13 +6,24 @@ import base64
 import errno
 import logging
 import os
+import platform
 import stat
+import sys
 from pathlib import Path, PureWindowsPath
+from types import TracebackType
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from langchain_core.callbacks import CallbackManagerForToolRun
 from langchain_core.tools import ArgsSchema, BaseTool
-from pydantic import BaseModel, Field, PrivateAttr, SkipValidation, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PrivateAttr,
+    SkipValidation,
+    ValidationError,
+    model_validator,
+)
+from pydantic_core import PydanticCustomError
 
 from langchain_azure_ai._resources import AIServicesService
 
@@ -30,16 +41,161 @@ except ImportError as ex:
 
 logger = logging.getLogger(__name__)
 
-_SUPPORTS_ANCHORED_OPEN = (
-    os.open in os.supports_dir_fd
-    and hasattr(os, "O_DIRECTORY")
-    and hasattr(os, "O_NOFOLLOW")
-    and hasattr(os, "O_NONBLOCK")
+_OPENAT2_SYSCALL_NR = 437
+_OPENAT2_ARCHES = frozenset(
+    {
+        "x86_64",
+        "AMD64",
+        "aarch64",
+        "arm64",
+        "armv7l",
+        "armv8l",
+        "riscv64",
+        "ppc64le",
+        "s390x",
+    }
 )
-"""Whether files can be opened safely relative to a directory descriptor."""
+_RESOLVE_NO_MAGICLINKS = 0x02
+_RESOLVE_NO_SYMLINKS = 0x04
+_RESOLVE_BENEATH = 0x08
 
 _READ_CHUNK_SIZE = 64 * 1024
 """Chunk size in bytes used when reading local documents."""
+
+_LINUX_LIBC: Any = None
+
+
+def _openat2_beneath(dir_fd: int, rel_path: str) -> int:
+    """Open ``rel_path`` strictly beneath ``dir_fd`` using Linux ``openat2``."""
+    import ctypes
+
+    global _LINUX_LIBC
+    if _LINUX_LIBC is None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.syscall.restype = ctypes.c_long
+        _LINUX_LIBC = libc
+
+    class _OpenHow(ctypes.Structure):
+        _fields_ = [
+            ("flags", ctypes.c_uint64),
+            ("mode", ctypes.c_uint64),
+            ("resolve", ctypes.c_uint64),
+        ]
+
+    how = _OpenHow(
+        flags=(
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+        ),
+        mode=0,
+        resolve=_RESOLVE_BENEATH | _RESOLVE_NO_SYMLINKS | _RESOLVE_NO_MAGICLINKS,
+    )
+    fd = int(
+        _LINUX_LIBC.syscall(
+            ctypes.c_long(_OPENAT2_SYSCALL_NR),
+            ctypes.c_int(dir_fd),
+            ctypes.c_char_p(os.fsencode(rel_path)),
+            ctypes.byref(how),
+            ctypes.c_size_t(ctypes.sizeof(how)),
+        )
+    )
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), rel_path)
+    return fd
+
+
+def _detect_confined_open_backend() -> Optional[str]:
+    """Return the platform-native whole-path confined open backend, if any."""
+    if os.open not in os.supports_dir_fd or not (
+        hasattr(os, "O_DIRECTORY")
+        and hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_NONBLOCK")
+    ):
+        return None
+    if sys.platform == "linux":
+        if not os.path.isdir("/proc/self/fd") or (
+            platform.machine() not in _OPENAT2_ARCHES
+        ):
+            return None
+        try:
+            fd = _openat2_beneath(-1, ".")
+        except OSError as ex:
+            return "openat2" if ex.errno == errno.EBADF else None
+        os.close(fd)
+        return None
+    if sys.platform == "darwin" and hasattr(os, "O_NOFOLLOW_ANY"):
+        import fcntl
+
+        if hasattr(fcntl, "F_GETPATH"):
+            return "darwin_nofollow_any"
+    return None
+
+
+_CONFINED_OPEN_BACKEND = _detect_confined_open_backend()
+_SUPPORTS_ANCHORED_OPEN = _CONFINED_OPEN_BACKEND is not None
+"""Whether the platform supports kernel-enforced whole-path confined opens."""
+
+
+def _open_beneath_root(root_fd: int, rel_path: str) -> int:
+    """Open ``rel_path`` beneath ``root_fd`` using one confined kernel lookup."""
+    if _CONFINED_OPEN_BACKEND == "openat2":
+        return _openat2_beneath(root_fd, rel_path)
+    if _CONFINED_OPEN_BACKEND == "darwin_nofollow_any":
+        # O_NOFOLLOW_ANY cannot be combined with O_NOFOLLOW on macOS and
+        # rejects symlinks in every path component in a single openat syscall.
+        return os.open(
+            rel_path,
+            os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW_ANY,
+            dir_fd=root_fd,
+        )
+    raise NotImplementedError(
+        "Local document paths are not supported on this platform because "
+        "kernel-enforced whole-path confinement is unavailable."
+    )
+
+
+def _fd_path(fd: int) -> Optional[str]:
+    """Return the kernel's current canonical path for an open descriptor."""
+    if sys.platform == "linux":
+        try:
+            return os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            return None
+    if sys.platform == "darwin":
+        import fcntl
+
+        if hasattr(fcntl, "F_GETPATH"):
+            try:
+                raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+            except OSError:
+                return None
+            return os.fsdecode(raw.split(b"\x00", 1)[0])
+    return None
+
+
+class _PinnedRootDir:
+    """Owns a pinned root directory descriptor and closes it at most once."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd: Optional[int] = fd
+
+    @property
+    def fd(self) -> Optional[int]:
+        """Return the open directory descriptor, or ``None`` if closed."""
+        return self._fd
+
+    def close(self) -> None:
+        """Close the underlying directory descriptor if it is still open."""
+        fd = self._fd
+        self._fd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __del__(self) -> None:
+        self.close()
 
 
 class DocumentInput(BaseModel):
@@ -61,6 +217,7 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
     _root_resolved: Optional[str] = PrivateAttr(default=None)
     _root_identity: Optional[tuple[int, int]] = PrivateAttr(default=None)
     _root_is_symlink: bool = PrivateAttr(default=False)
+    _root_dir_handle: Optional[_PinnedRootDir] = PrivateAttr(default=None)
 
     name: str = "azure_ai_document_intelligence"
     """The name of the tool."""
@@ -87,37 +244,80 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
 
     root_dir: Optional[str] = None
     """Directory that local documents may be read from when ``source_type`` is
-    ``"path"``. A relative directory is resolved against the working directory
-    when the tool is created. On platforms supporting anchored directory opens
-    (``dir_fd``, ``O_DIRECTORY``, ``O_NOFOLLOW``, and ``O_NONBLOCK``), the
-    directory must exist at initialization and retain the same identity on
-    later reads. Relative paths are resolved against this directory, and paths
-    outside it are rejected. On platforms without anchored directory opens,
-    local paths are rejected with ``NotImplementedError``. If not set, local
-    paths are disabled."""
+    ``"path"``. Must not contain ``".."`` path components. A relative directory
+    is resolved against the working directory when the tool is created. On
+    platforms supporting kernel-enforced whole-path confinement (Linux
+    ``openat2`` with ``RESOLVE_BENEATH`` and ``RESOLVE_NO_SYMLINKS``, or macOS
+    ``O_NOFOLLOW_ANY`` with ``F_GETPATH``), the directory must exist at
+    initialization and its descriptor stays pinned until :meth:`close` is
+    called (or the tool exits a context manager / is garbage collected).
+    Relative paths are resolved against this directory, and paths outside it
+    are rejected. On platforms without whole-path confinement, local paths are
+    rejected with ``NotImplementedError``. If not set, local paths are
+    disabled."""
 
-    max_file_size: int = Field(default=500 * 1024 * 1024, gt=0)
+    max_file_size: int = Field(default=50 * 1024 * 1024, gt=0)
     """Maximum size in bytes of a local document read with ``source_type``
-    ``"path"``. Defaults to 500 MiB."""
+    ``"path"``. Defaults to 50 MiB. Callers can raise this limit (for example,
+    up to the Azure Document Intelligence service limit), but note that local
+    reads allocate a single buffer of the file size and the Azure SDK's
+    base64/JSON serialization creates additional temporary copies (roughly
+    4–5x the file size in peak memory per concurrent request)."""
+
+    def _root_validation_error(self, message: str) -> ValidationError:
+        """Return a ``ValidationError`` scoped to ``root_dir`` without credentials."""
+        return ValidationError.from_exception_data(
+            self.__class__.__name__,
+            [
+                {
+                    "type": PydanticCustomError("value_error", message),
+                    "loc": ("root_dir",),
+                    "input": self.root_dir,
+                }
+            ],
+            hide_input=True,
+        )
 
     @model_validator(mode="after")
     def initialize_client(self) -> AzureAIDocumentIntelligenceTool:
         """Initialize the Azure AI Document Intelligence client."""
         if self.root_dir is not None:
-            # Anchor a relative root and bind its identity now so a later chdir,
-            # replacement, or symlink retarget cannot redirect reads.
+            # Reject parent components before abspath so symlink parents are
+            # never collapsed to an unintended directory.
+            if ".." in Path(self.root_dir).parts:
+                raise self._root_validation_error(
+                    "'root_dir' must not contain '..' path components."
+                )
+
             root_path = os.path.abspath(self.root_dir)
             self.root_dir = root_path
             self._root_path = root_path
-            self._root_resolved = os.path.realpath(root_path)
             if _SUPPORTS_ANCHORED_OPEN:
+                pre_resolved = os.path.realpath(root_path)
                 self._root_is_symlink = os.path.islink(root_path)
-                root_fd = self._open_root_dir()
+                try:
+                    root_fd = self._open_root_dir()
+                except ValueError as ex:
+                    raise self._root_validation_error(str(ex)) from ex
                 try:
                     root_stat = os.fstat(root_fd)
-                    self._root_identity = (root_stat.st_dev, root_stat.st_ino)
-                finally:
+                    resolved_from_fd = _fd_path(root_fd)
+                except (OSError, ValueError) as ex:
                     os.close(root_fd)
+                    raise self._root_validation_error(
+                        "'root_dir' must be an existing directory."
+                    ) from ex
+                if resolved_from_fd is None or resolved_from_fd != pre_resolved:
+                    os.close(root_fd)
+                    raise self._root_validation_error(
+                        "'root_dir' no longer refers to the originally configured "
+                        "directory."
+                    )
+                self._root_resolved = resolved_from_fd
+                self._root_identity = (root_stat.st_dev, root_stat.st_ino)
+                self._root_dir_handle = _PinnedRootDir(root_fd)
+            else:
+                self._root_resolved = os.path.realpath(root_path)
 
         credential = (
             AzureKeyCredential(self.credential)
@@ -125,12 +325,39 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
             else self.credential
         )
 
-        self._client = DocumentIntelligenceClient(
-            endpoint=self.endpoint,  # type: ignore[arg-type]
-            credential=credential,  # type: ignore[arg-type]
-            **self.client_kwargs,  # type: ignore[arg-type]
-        )
+        try:
+            self._client = DocumentIntelligenceClient(
+                endpoint=self.endpoint,  # type: ignore[arg-type]
+                credential=credential,  # type: ignore[arg-type]
+                **self.client_kwargs,  # type: ignore[arg-type]
+            )
+        except BaseException:
+            self.close()
+            raise
         return self
+
+    def close(self) -> None:
+        """Close the pinned ``root_dir`` descriptor, if open.
+
+        Safe to call multiple times. After closing, local path reads raise
+        ``ValueError``.
+        """
+        if self._root_dir_handle is not None:
+            self._root_dir_handle.close()
+            self._root_dir_handle = None
+
+    def __enter__(self) -> AzureAIDocumentIntelligenceTool:
+        """Enter the tool context."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None:
+        """Close the pinned ``root_dir`` descriptor when exiting the context."""
+        self.close()
 
     def _parse_tables(self, tables: List[Any]) -> List[Any]:
         """Parse tables from the document analysis result."""
@@ -155,6 +382,8 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
     def _relative_parts(self, source: str) -> tuple[str, ...]:
         """Return the path components of ``source`` relative to ``root_dir``."""
         outside = ValueError("Document path must be inside 'root_dir'.")
+        if "\x00" in source:
+            raise outside
         root = Path(self._root_path or "")
         resolved_root = Path(self._root_resolved or "")
         path = Path(source)
@@ -218,43 +447,52 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
         return dir_fd
 
     def _open_local_document(self, parts: tuple[str, ...]) -> int:
-        """Open a file below ``root_dir`` without following symlinks."""
+        """Open a file strictly below the pinned ``root_dir`` without symlinks."""
         outside = ValueError("Document path must be inside 'root_dir'.")
         not_regular = ValueError("Document path must point to a regular file.")
+        changed = ValueError(
+            "'root_dir' no longer refers to the originally configured directory."
+        )
         if not parts:
             raise not_regular
 
-        # Walk one component at a time from the verified root descriptor so a
-        # directory swapped for a symlink cannot redirect the open.
-        dir_fd = self._open_root_dir(expected_identity=self._root_identity)
-        try:
-            for part in parts[:-1]:
-                try:
-                    next_fd = os.open(
-                        part,
-                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                        dir_fd=dir_fd,
-                    )
-                except (FileNotFoundError, PermissionError):
-                    raise
-                except OSError as ex:
-                    raise outside from ex
-                os.close(dir_fd)
-                dir_fd = next_fd
-            try:
-                return os.open(
-                    parts[-1],
-                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                    dir_fd=dir_fd,
-                )
-            except (FileNotFoundError, PermissionError):
-                raise
-            except OSError as ex:
-                raise outside from ex
-        finally:
-            os.close(dir_fd)
+        if self._root_dir_handle is None or self._root_dir_handle.fd is None:
+            raise ValueError("'root_dir' descriptor has been closed.")
+        root_fd = self._root_dir_handle.fd
+        root_stat = os.fstat(root_fd)
+        if (root_stat.st_dev, root_stat.st_ino) != self._root_identity:
+            raise changed
 
-    def _read_local_document(self, source: str) -> bytes:
+        # Re-verify the configured pathname still points to the pinned inode;
+        # because root_fd stays open, deleting root_dir cannot reuse its inode.
+        check_fd = self._open_root_dir(expected_identity=self._root_identity)
+        try:
+            if not os.path.samestat(root_stat, os.fstat(check_fd)):
+                raise changed
+        finally:
+            os.close(check_fd)
+
+        rel_path = "/".join(parts)
+        try:
+            file_fd = _open_beneath_root(root_fd, rel_path)
+        except (FileNotFoundError, PermissionError):
+            raise
+        except OSError as ex:
+            raise outside from ex
+
+        # Guard against a subdirectory relocated outside root_dir during open.
+        root_current = _fd_path(root_fd)
+        file_current = _fd_path(file_fd)
+        if (
+            root_current is None
+            or file_current is None
+            or not Path(file_current).is_relative_to(Path(root_current))
+        ):
+            os.close(file_fd)
+            raise outside
+        return file_fd
+
+    def _read_local_document(self, source: str) -> bytearray:
         """Read a local document that is confined to ``root_dir``."""
         if self.root_dir is None:
             raise ValueError(
@@ -264,48 +502,68 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
         if not _SUPPORTS_ANCHORED_OPEN:
             raise NotImplementedError(
                 "Local document paths are not supported on this platform because "
-                "race-safe anchored directory opens are unavailable."
+                "kernel-enforced whole-path confinement is unavailable."
             )
+        if self._root_dir_handle is None or self._root_dir_handle.fd is None:
+            raise ValueError("'root_dir' descriptor has been closed.")
         if (
             self._root_path is None
             or self._root_resolved is None
             or self._root_identity is None
+            or ".." in Path(self.root_dir).parts
             or os.path.abspath(self.root_dir) != self._root_path
         ):
             raise ValueError(
                 "'root_dir' no longer refers to the originally configured directory."
             )
 
+        oversized = ValueError(
+            f"Document exceeds the maximum size of {self.max_file_size} bytes."
+        )
         fd = self._open_local_document(self._relative_parts(source))
         try:
-            # Validate the raw descriptor before reading so directories and
-            # already-oversized files are rejected without wrapping or large
-            # buffer allocations.
+            # Validate the raw descriptor before allocating or reading so
+            # directories and already-oversized files are rejected immediately.
             file_stat = os.fstat(fd)
             if not stat.S_ISREG(file_stat.st_mode):
                 raise ValueError("Document path must point to a regular file.")
-            if file_stat.st_size > self.max_file_size:
-                raise ValueError(
-                    f"Document exceeds the maximum size of {self.max_file_size} bytes."
-                )
+            expected_size = file_stat.st_size
+            if expected_size > self.max_file_size:
+                raise oversized
 
-            chunks: list[bytes] = []
+            # Pre-allocate one buffer to avoid doubling memory via list + join.
+            buffer = bytearray(expected_size)
+            view = memoryview(buffer)
             total_size = 0
-            read_limit = self.max_file_size + 1
-            while total_size < read_limit:
-                chunk = os.read(fd, min(_READ_CHUNK_SIZE, read_limit - total_size))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                total_size += len(chunk)
+            try:
+                while total_size < expected_size:
+                    chunk = os.read(
+                        fd, min(_READ_CHUNK_SIZE, expected_size - total_size)
+                    )
+                    if not chunk:
+                        break
+                    end = total_size + len(chunk)
+                    view[total_size:end] = chunk
+                    total_size = end
+            finally:
+                view.release()
+
+            if total_size < expected_size:
+                del buffer[total_size:]
+            else:
+                # Re-read past st_size in case the file grew after fstat.
+                read_limit = self.max_file_size + 1
+                while len(buffer) < read_limit:
+                    chunk = os.read(fd, min(_READ_CHUNK_SIZE, read_limit - len(buffer)))
+                    if not chunk:
+                        break
+                    if len(buffer) + len(chunk) > self.max_file_size:
+                        raise oversized
+                    buffer.extend(chunk)
         finally:
             os.close(fd)
 
-        if total_size > self.max_file_size:
-            raise ValueError(
-                f"Document exceeds the maximum size of {self.max_file_size} bytes."
-            )
-        return b"".join(chunks)
+        return buffer
 
     def _document_analysis(self, source: str, source_type: str) -> Dict:
         """Analyze a document using the Document Intelligence client."""
@@ -323,10 +581,10 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                 body=AnalyzeDocumentRequest(bytes_source=document_bytes),  # type: ignore[call-overload]
             )
         elif source_type == "path":
-            document_bytes = self._read_local_document(source)
+            document_buffer = self._read_local_document(source)
             poller = self._client.begin_analyze_document(
                 model_id=self.model_id,
-                body=AnalyzeDocumentRequest(bytes_source=document_bytes),  # type: ignore[call-overload]
+                body=AnalyzeDocumentRequest(bytes_source=document_buffer),  # type: ignore[call-overload]
             )
         elif source_type == "url":
             poller = self._client.begin_analyze_document(
