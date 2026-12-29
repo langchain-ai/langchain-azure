@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import base64
 import logging
+import os
 import stat
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from langchain_core.callbacks import CallbackManagerForToolRun
@@ -27,6 +28,9 @@ except ImportError as ex:
     ) from ex
 
 logger = logging.getLogger(__name__)
+
+_SUPPORTS_ANCHORED_OPEN = os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
+"""Whether files can be opened relative to a directory descriptor."""
 
 
 class DocumentInput(BaseModel):
@@ -53,7 +57,9 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
         "Intelligence. Analyzes PDFs, images, and Office files to extract text, "
         "tables, key-value pairs, and form fields with high-accuracy OCR. Ideal for "
         "parsing invoices, receipts, forms, contracts, and documents requiring "
-        "structured data extraction. Accepts file paths, URLs, or base64 strings."
+        "structured data extraction. Accepts URLs or base64 strings. Local file "
+        "paths are accepted only when the tool is configured with a root_dir, "
+        "and relative paths are resolved against that directory."
         "Returns text content, tables with preserved formatting, and document "
         "metadata."
     )
@@ -68,8 +74,10 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
 
     root_dir: Optional[str] = None
     """Directory that local documents may be read from when ``source_type`` is
-    ``"path"``. Relative paths are resolved against this directory, and paths
-    that resolve outside it are rejected. If not set, local paths are disabled."""
+    ``"path"``. A relative directory is resolved against the working directory
+    when the tool is created. Relative paths are resolved against this
+    directory, and paths outside it are rejected. If not set, local paths are
+    disabled."""
 
     max_file_size: int = Field(default=500 * 1024 * 1024, gt=0)
     """Maximum size in bytes of a local document read with ``source_type``
@@ -78,6 +86,10 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
     @model_validator(mode="after")
     def initialize_client(self) -> AzureAIDocumentIntelligenceTool:
         """Initialize the Azure AI Document Intelligence client."""
+        if self.root_dir is not None:
+            # Anchor a relative root now so a later chdir cannot redirect reads.
+            self.root_dir = os.path.abspath(self.root_dir)
+
         credential = (
             AzureKeyCredential(self.credential)
             if isinstance(self.credential, str)
@@ -111,6 +123,82 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
             result.append((key, value))
         return result
 
+    def _relative_parts(self, source: str) -> tuple[str, ...]:
+        """Return the path components of ``source`` relative to ``root_dir``."""
+        outside = ValueError("Document path must be inside 'root_dir'.")
+        root = Path(self.root_dir or "")
+        path = Path(source)
+        if path.is_absolute() or PureWindowsPath(source).drive:
+            # Compare against both the configured and resolved root so that a
+            # root reached through a symlink still accepts absolute paths.
+            for base in (root, root.resolve()):
+                try:
+                    path = path.relative_to(base)
+                    break
+                except ValueError:
+                    continue
+            else:
+                raise outside
+
+        parts = tuple(part for part in path.parts if part != ".")
+        escapes = ("..", "") + tuple(
+            part for part in parts if PureWindowsPath(part).drive
+        )
+        if any(part in escapes for part in parts):
+            raise outside
+        return parts
+
+    def _open_local_document(self, parts: tuple[str, ...]) -> int:
+        """Open a file below ``root_dir`` without following symlinks."""
+        outside = ValueError("Document path must be inside 'root_dir'.")
+        not_regular = ValueError("Document path must point to a regular file.")
+        if not parts:
+            raise not_regular
+
+        if _SUPPORTS_ANCHORED_OPEN:
+            # Walk one component at a time from the root descriptor so a
+            # directory swapped for a symlink cannot redirect the open.
+            try:
+                dir_fd = os.open(str(self.root_dir), os.O_RDONLY | os.O_DIRECTORY)
+            except OSError as ex:
+                raise ValueError("'root_dir' must be an existing directory.") from ex
+            try:
+                for part in parts[:-1]:
+                    try:
+                        next_fd = os.open(
+                            part,
+                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=dir_fd,
+                        )
+                    except OSError as ex:
+                        raise outside from ex
+                    os.close(dir_fd)
+                    dir_fd = next_fd
+                try:
+                    return os.open(
+                        parts[-1],
+                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        dir_fd=dir_fd,
+                    )
+                except OSError as ex:
+                    if isinstance(ex, FileNotFoundError):
+                        raise
+                    raise outside from ex
+            finally:
+                os.close(dir_fd)
+
+        # Platforms without anchored opens: reject symlinks, then confirm the
+        # resolved file is still inside the root before opening it.
+        root = Path(self.root_dir or "").resolve()
+        path = root
+        for part in parts:
+            path = path / part
+            if path.is_symlink():
+                raise outside
+        if not path.resolve().is_relative_to(root):
+            raise outside
+        return os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+
     def _read_local_document(self, source: str) -> bytes:
         """Read a local document that is confined to ``root_dir``."""
         if self.root_dir is None:
@@ -119,19 +207,19 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                 "to allow reading files from that directory."
             )
 
-        root = Path(self.root_dir).resolve()
-        path = (root / source).resolve()
-        if not path.is_relative_to(root):
-            raise ValueError("Document path must be inside 'root_dir'.")
+        fd = self._open_local_document(self._relative_parts(source))
+        with os.fdopen(fd, "rb") as document:
+            # Check and read through the same descriptor, and bound the read
+            # itself in case the file grows after the size check.
+            if not stat.S_ISREG(os.fstat(document.fileno()).st_mode):
+                raise ValueError("Document path must point to a regular file.")
+            document_bytes = document.read(self.max_file_size + 1)
 
-        info = path.stat()
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("Document path must point to a regular file.")
-        if info.st_size > self.max_file_size:
+        if len(document_bytes) > self.max_file_size:
             raise ValueError(
                 f"Document exceeds the maximum size of {self.max_file_size} bytes."
             )
-        return path.read_bytes()
+        return document_bytes
 
     def _document_analysis(self, source: str, source_type: str) -> Dict:
         """Analyze a document using the Document Intelligence client."""

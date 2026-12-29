@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -150,3 +151,61 @@ class TestLocalPathRestrictions:
             tool.invoke({"source": "document.pdf", "source_type": "path"})
 
         client.begin_analyze_document.assert_not_called()
+
+    def test_relative_root_dir_is_anchored_at_construction(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(root.parent)
+        tool, client = _make_tool(root_dir="documents")
+        other = root.parent / "other"
+        (other / "documents").mkdir(parents=True)
+        (other / "documents" / "document.pdf").write_bytes(b"other-bytes")
+        monkeypatch.chdir(other)
+
+        tool.invoke({"source": "document.pdf", "source_type": "path"})
+
+        assert _sent_body(client) == {"base64Source": _DOCUMENT_BASE64}
+
+    def test_rejects_file_swapped_for_symlink_before_open(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tool, client = _make_tool(root_dir=str(root))
+        real_open = os.open
+
+        def swapping_open(path: Any, flags: int, **kwargs: Any) -> int:
+            if path == "document.pdf" and "dir_fd" in kwargs:
+                (root / "document.pdf").unlink()
+                (root / "document.pdf").symlink_to(root.parent / "outside.pdf")
+            return real_open(path, flags, **kwargs)
+
+        monkeypatch.setattr(os, "open", swapping_open)
+
+        with pytest.raises(ValueError, match="inside 'root_dir'"):
+            tool.invoke({"source": "document.pdf", "source_type": "path"})
+
+        client.begin_analyze_document.assert_not_called()
+
+    def test_rejects_file_that_grows_while_reading(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tool, client = _make_tool(
+            root_dir=str(root), max_file_size=len(_DOCUMENT_BYTES)
+        )
+        real_fdopen = os.fdopen
+
+        def growing_fdopen(fd: int, mode: str) -> Any:
+            with open(root / "document.pdf", "ab") as growing:
+                growing.write(b"more")
+            return real_fdopen(fd, mode)
+
+        monkeypatch.setattr(os, "fdopen", growing_fdopen)
+
+        with pytest.raises(ValueError, match="maximum size"):
+            tool.invoke({"source": "document.pdf", "source_type": "path"})
+
+        client.begin_analyze_document.assert_not_called()
+
+    def test_description_explains_root_dir(self) -> None:
+        tool, _ = _make_tool()
+
+        assert "root_dir" in tool.description
