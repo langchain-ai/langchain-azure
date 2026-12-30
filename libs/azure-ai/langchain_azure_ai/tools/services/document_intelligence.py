@@ -49,7 +49,8 @@ class DocumentInput(BaseModel):
 
     source: str
     """The document source, either a URL, a local file path, or a base64 string.
-    Local paths must be inside the tool's ``root_dir``."""
+    Local paths must be inside the tool's ``root_dir`` and must not end in a
+    directory separator."""
 
 
 class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
@@ -58,6 +59,7 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
     _client: DocumentIntelligenceClient = PrivateAttr()  # pyright: ignore[reportUndefinedVariable]
     _root_path: Optional[str] = PrivateAttr(default=None)
     _root_resolved: Optional[str] = PrivateAttr(default=None)
+    _root_stat: Optional[os.stat_result] = PrivateAttr(default=None)
     _root_initialized: bool = PrivateAttr(default=False)
 
     name: str = "azure_ai_document_intelligence"
@@ -89,10 +91,11 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
     NUL bytes, or contain ``".."`` path components. A relative directory is
     resolved against the working directory when the tool is created. Relative
     paths are resolved against this directory, and paths that resolve outside
-    it are rejected. The application is responsible for exposing only permitted
-    files in an application-managed ``root_dir``, keeping that directory tree
-    and its parent paths stable during reads, and managing concurrency across
-    workers. If not set, local paths are disabled."""
+    it are rejected. Both the configured and resolved root paths must keep
+    pointing to the original directory. The application is responsible for
+    exposing only permitted files in an application-managed ``root_dir``, keeping
+    that directory tree and its parent paths stable during reads, and managing
+    concurrency across workers. If not set, local paths are disabled."""
 
     max_file_size: int = Field(default=50 * 1024 * 1024, gt=0)
     """Maximum size in bytes of a local document read with ``source_type``
@@ -139,8 +142,11 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
 
                 try:
                     root_path = os.path.abspath(self.root_dir)
+                    root_stat = os.stat(root_path)
                     root_resolved = os.path.realpath(root_path, strict=True)
-                    if not os.path.isdir(root_resolved):
+                    if not stat.S_ISDIR(root_stat.st_mode) or not os.path.samestat(
+                        root_stat, os.stat(root_resolved)
+                    ):
                         raise self._root_validation_error(
                             "'root_dir' must be an existing directory."
                         )
@@ -154,6 +160,7 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                 self.root_dir = root_path
                 self._root_path = root_path
                 self._root_resolved = root_resolved
+                self._root_stat = root_stat
             self._root_initialized = True
 
         credential = (
@@ -189,11 +196,22 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
             result.append((key, value))
         return result
 
+    def _is_original_root(self, path: str | Path) -> bool:
+        """Compare directory identity with the root captured at initialization."""
+        try:
+            return self._root_stat is not None and os.path.samestat(
+                self._root_stat, os.stat(path)
+            )
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+
     def _resolve_local_path(self, source: str) -> Path:
         """Resolve ``source`` against ``root_dir`` and ensure it stays inside."""
         outside = ValueError("Document path must be inside 'root_dir'.")
         if "\x00" in source:
             raise outside
+        if source.endswith(os.sep) or (os.altsep and source.endswith(os.altsep)):
+            raise ValueError("Document path must point to a regular file.")
         if (
             self.root_dir is None
             or self._root_path is None
@@ -201,6 +219,10 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
             or "\x00" in self.root_dir
             or ".." in Path(self.root_dir).parts
             or os.path.abspath(self.root_dir) != self._root_path
+            or not all(
+                self._is_original_root(root)
+                for root in {self._root_path, self._root_resolved}
+            )
         ):
             raise ValueError(
                 "'root_dir' no longer refers to the originally configured directory."
@@ -225,11 +247,8 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
         # is the configured one, including when the casing differs.
         depth = len(root_resolved.parts)
         boundary = Path(*resolved.parts[:depth])
-        try:
-            if not boundary.samefile(root_resolved):
-                raise outside
-        except (FileNotFoundError, NotADirectoryError) as exc:
-            raise outside from exc
+        if not self._is_original_root(boundary):
+            raise outside
         if len(resolved.parts) == depth:
             raise ValueError("Document path must point to a regular file.")
         return resolved

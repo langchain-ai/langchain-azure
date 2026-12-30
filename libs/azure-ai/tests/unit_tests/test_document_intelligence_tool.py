@@ -179,6 +179,19 @@ class TestLocalPathRestrictions:
 
         client.begin_analyze_document.assert_not_called()
 
+    def test_rejects_trailing_directory_separator(self, root: Path) -> None:
+        tool, client = _make_tool(root_dir=str(root))
+
+        for separator in (os.sep, os.altsep):
+            if separator is None:
+                continue
+            with pytest.raises(ValueError, match="regular file"):
+                tool.invoke(
+                    {"source": f"document.pdf{separator}", "source_type": "path"}
+                )
+
+        client.begin_analyze_document.assert_not_called()
+
     def test_rejects_real_subdirectory_and_closes_descriptor(
         self, root: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -381,6 +394,49 @@ class TestLocalPathRestrictions:
         (other / "document.pdf").write_bytes(b"other-bytes")
         tool, client = _make_tool(root_dir=str(root))
         tool.root_dir = str(other)
+
+        with pytest.raises(ValueError, match="originally configured directory"):
+            tool.invoke({"source": "document.pdf", "source_type": "path"})
+
+        client.begin_analyze_document.assert_not_called()
+
+    def test_rejects_root_replaced_by_symlink(self, root: Path) -> None:
+        tool, client = _make_tool(root_dir=str(root))
+        other = root.with_name("other")
+        other.mkdir()
+        (other / "document.pdf").write_bytes(b"outside")
+        root.rename(root.with_name("original"))
+        try:
+            root.symlink_to(other, target_is_directory=True)
+        except OSError:
+            pytest.skip("Symlinks are not supported here.")
+
+        with pytest.raises(ValueError, match="originally configured directory"):
+            tool.invoke({"source": "document.pdf", "source_type": "path"})
+
+        client.begin_analyze_document.assert_not_called()
+
+    @pytest.mark.parametrize("move_original", [False, True])
+    def test_rejects_retargeted_root_symlink(
+        self, root: Path, move_original: bool
+    ) -> None:
+        link = root.with_name("current")
+        try:
+            link.symlink_to(root, target_is_directory=True)
+        except OSError:
+            pytest.skip("Symlinks are not supported here.")
+        tool, client = _make_tool(root_dir=str(link))
+
+        other = root.with_name("other")
+        if move_original:
+            # The link still reaches the original directory, but its old path does not.
+            root.rename(other)
+            root.mkdir()
+            (root / "document.pdf").write_bytes(b"outside")
+        else:
+            other.mkdir()
+        link.unlink()
+        link.symlink_to(other, target_is_directory=True)
 
         with pytest.raises(ValueError, match="originally configured directory"):
             tool.invoke({"source": "document.pdf", "source_type": "path"})
