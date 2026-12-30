@@ -3786,6 +3786,7 @@ def test_map_responses_error_is_allowlisted_static_and_schema_valid() -> None:
     import openai
     from azure.core.exceptions import HttpResponseError
     from langchain_core.exceptions import ContextOverflowError
+    from langchain_openai import StreamChunkTimeoutError
     from openai.types.responses import ResponseError
     from pydantic import BaseModel, ValidationError
 
@@ -3881,6 +3882,16 @@ def test_map_responses_error_is_allowlisted_static_and_schema_valid() -> None:
         (validation_err, "server_error", "An internal error occurred."),
         (TimeoutError(secret), "server_error", "An internal error occurred."),
         (
+            StreamChunkTimeoutError(120, model_name=secret, chunks_received=0),
+            "server_error",
+            "The model stream timed out while waiting for data.",
+        ),
+        (
+            StreamChunkTimeoutError(120, model_name=secret, chunks_received=2),
+            "server_error",
+            "The model stream timed out while waiting for data.",
+        ),
+        (
             _CleanupTimeoutError("graph_iterator"),
             "server_error",
             "An internal error occurred.",
@@ -3913,8 +3924,25 @@ def test_map_responses_error_is_allowlisted_static_and_schema_valid() -> None:
             "invalid_prompt",
             "The request exceeds the model's context limit.",
         ),
+        (
+            True,
+            "stream_timeout",
+            "server_error",
+            "The model stream timed out while waiting for data.",
+        ),
+        (
+            False,
+            "stream_timeout",
+            "server_error",
+            "The model stream timed out while waiting for data.",
+        ),
     ],
-    ids=["stream-rate-limit", "sync-context-overflow"],
+    ids=[
+        "stream-rate-limit",
+        "sync-context-overflow",
+        "stream-model-timeout",
+        "sync-model-timeout",
+    ],
 )
 def test_http_responses_maps_mid_stream_and_sync_errors_without_leaking(
     monkeypatch: pytest.MonkeyPatch,
@@ -3926,6 +3954,7 @@ def test_http_responses_maps_mid_stream_and_sync_errors_without_leaking(
     import openai
     from langchain_core.exceptions import ContextOverflowError
     from langchain_core.messages import AIMessageChunk
+    from langchain_openai import StreamChunkTimeoutError
     from openai.types.responses import ResponseError
 
     secret = "SECRET-RESPONSES-PAYLOAD-42"
@@ -3936,6 +3965,9 @@ def test_http_responses_maps_mid_stream_and_sync_errors_without_leaking(
             body={"code": "rate_limit_exceeded", "message": secret},
         ),
         "context_overflow": ContextOverflowError(secret),
+        "stream_timeout": StreamChunkTimeoutError(
+            120, model_name=secret, chunks_received=1
+        ),
     }
     server = ResponsesHostServer(make_echo_graph())
 
@@ -3976,6 +4008,67 @@ def test_http_responses_maps_mid_stream_and_sync_errors_without_leaking(
     validated = ResponseError.model_validate(error_payload)
     assert validated.code == expected_code
     assert validated.message == expected_message
+
+
+def test_background_response_preserves_model_stream_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from langchain_openai import StreamChunkTimeoutError
+    from openai.types.responses import ResponseError
+
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    secret = "SECRET-MODEL-TIMEOUT"
+
+    async def model_node(state: MessagesState) -> dict[str, Any]:
+        raise StreamChunkTimeoutError(120, model_name=secret, chunks_received=0)
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("model", model_node)
+    builder.add_edge(START, "model")
+    builder.add_edge("model", END)
+    server = ResponsesHostServer(builder.compile())
+    handle_create = server.handle_create
+    finished = threading.Event()
+    failures = []
+
+    async def observe_events(*args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+        async for event in handle_create(*args, **kwargs):
+            if isinstance(event, dict) and event.get("type") == "response.failed":
+                failures.append(event)
+            yield event
+        finished.set()
+
+    monkeypatch.setattr(server, "handle_create", observe_events)
+
+    with _client(server) as client:
+        start = client.post(
+            "/responses",
+            json={
+                "input": "Hello",
+                "model": "test",
+                "background": True,
+                "store": True,
+                "stream": False,
+            },
+        )
+        assert start.status_code == 200, start.text
+        response_id = start.json()["id"]
+        assert finished.wait(5), "Background response did not finish"
+        assert len(failures) == 1
+
+        stored = client.get(f"/responses/{response_id}")
+        assert stored.status_code == 200, stored.text
+        assert stored.json()["status"] == "failed"
+        expected_error = {
+            "code": "server_error",
+            "message": "The model stream timed out while waiting for data.",
+        }
+        assert failures[0]["response"]["error"] == expected_error
+        assert stored.json()["error"] == expected_error
+        ResponseError.model_validate(stored.json()["error"])
+        assert secret not in json.dumps(failures)
+        assert secret not in stored.text
 
 
 @pytest.mark.parametrize("failing_step", ["emit_in_progress", "checkpoint"])

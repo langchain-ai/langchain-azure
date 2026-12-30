@@ -166,12 +166,19 @@ _CONTENT_FILTER_MESSAGE = (
     "The model provider blocked the request under its content policy."
 )
 _RATE_LIMIT_MESSAGE = "An upstream service rate limit was exceeded."
+_MODEL_STREAM_TIMEOUT_MESSAGE = "The model stream timed out while waiting for data."
 
 
 def _map_responses_error(exc: Exception) -> tuple[str, str]:
     """Return a schema-valid Responses ``(code, message)`` pair for *exc*."""
     if isinstance(exc, ContextOverflowError):
         return "invalid_prompt", _CONTEXT_OVERFLOW_MESSAGE
+
+    stream_timeout = loaded_exception_type(
+        "langchain_openai", "StreamChunkTimeoutError"
+    )
+    if stream_timeout is not None and isinstance(exc, stream_timeout):
+        return "server_error", _MODEL_STREAM_TIMEOUT_MESSAGE
 
     openai_bad_request = loaded_exception_type("openai", "BadRequestError")
     if openai_bad_request is not None and isinstance(exc, openai_bad_request):
