@@ -87,16 +87,18 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
 
     root_dir: Optional[str] = None
     """Directory that local documents may be read from when ``source_type`` is
-    ``"path"``. Must be an existing directory and must not be empty, contain
-    NUL bytes, or contain ``".."`` path components. A relative directory is
-    resolved against the working directory when the tool is created. Relative
-    paths are resolved against this directory, and paths that resolve outside
-    it are rejected. Both the configured and resolved root paths must keep
-    pointing to the original directory. A symlink substituted for a validated
-    file is rejected before any bytes are read. The application is responsible for
-    exposing only permitted files in an application-managed ``root_dir``, keeping
-    that directory tree and its parent paths stable during reads, and managing
-    concurrency across workers. If not set, local paths are disabled."""
+    ``"path"``. Set ``root_dir`` when creating the tool. It must be an existing
+    directory and must not be empty, contain NUL bytes, or contain ``".."`` path
+    components. A relative directory is resolved against the working directory
+    when the tool is created. Relative paths are resolved against this
+    directory, and paths that resolve outside it are rejected. Both the
+    configured and resolved root paths must keep pointing to the original
+    directory. A symlink substituted for a validated file is rejected before any
+    bytes are read. The application controls which files are available there,
+    keeps the root directory and its parent paths in place for the lifetime of
+    the tool instance, and manages concurrency across workers. If the
+    application replaces the root directory, create a new tool instance. If not
+    set, local paths are disabled."""
 
     max_file_size: int = Field(default=50 * 1024 * 1024, gt=0)
     """Maximum size in bytes of a local document read with ``source_type``
