@@ -368,3 +368,10 @@ def test_deletes_session_after_invocation_when_configured() -> None:
         tool.run("echo hello")
 
     mock_delete_session.assert_called_once_with(tool)
+
+
+def test_sanitize_bash_input_keeps_commands_starting_with_sh() -> None:
+    assert _sanitize_bash_input("shasum file.txt") == "shasum file.txt"
+    assert _sanitize_bash_input("shutdown -h now") == "shutdown -h now"
+    assert _sanitize_bash_input("bashful --help") == "bashful --help"
+    assert _sanitize_bash_input("```bash\nshasum a\n```") == "shasum a"

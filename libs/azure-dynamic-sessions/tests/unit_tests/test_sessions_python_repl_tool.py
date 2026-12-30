@@ -9,6 +9,7 @@ from azure.core.credentials import AccessToken
 from langchain_azure_dynamic_sessions import SessionsPythonREPLTool
 from langchain_azure_dynamic_sessions.tools.sessions import (
     _access_token_provider_factory,
+    _sanitize_input,
 )
 
 POOL_MANAGEMENT_ENDPOINT = "https://westus2.dynamicsessions.io/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/sessions-rg/sessionPools/my-pool"
@@ -334,3 +335,10 @@ def test_deletes_session_after_invocation_when_configured() -> None:
         tool.run("1 + 1")
 
     mock_delete_session.assert_called_once_with(tool)
+
+
+def test_sanitize_input_keeps_identifiers_starting_with_python() -> None:
+    assert _sanitize_input("python_version = 3") == "python_version = 3"
+    assert _sanitize_input("pythonic = True") == "pythonic = True"
+    assert _sanitize_input("```python\npython_version = 3\n```") == "python_version = 3"
+    assert _sanitize_input("python") == ""
