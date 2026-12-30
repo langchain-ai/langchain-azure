@@ -92,7 +92,8 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
     resolved against the working directory when the tool is created. Relative
     paths are resolved against this directory, and paths that resolve outside
     it are rejected. Both the configured and resolved root paths must keep
-    pointing to the original directory. The application is responsible for
+    pointing to the original directory. A symlink substituted for a validated
+    file is rejected before any bytes are read. The application is responsible for
     exposing only permitted files in an application-managed ``root_dir``, keeping
     that directory tree and its parent paths stable during reads, and managing
     concurrency across workers. If not set, local paths are disabled."""
@@ -266,12 +267,25 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
         )
         not_regular = ValueError("Document path must point to a regular file.")
         path = self._resolve_local_path(source)
-        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        changed = ValueError("Document path changed while opening the file.")
+        path_stat = os.stat(path, follow_symlinks=False)
+        if stat.S_ISLNK(path_stat.st_mode):
+            raise changed
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
         fd = os.open(path, flags)
         try:
             # Validate the opened descriptor before allocating or reading so
             # directories, special files, and oversized files fail immediately.
             file_stat = os.fstat(fd)
+            # Compare identities before reading, including on platforms where
+            # O_NOFOLLOW is unavailable, so a substituted symlink cannot leak data.
+            if not os.path.samestat(path_stat, file_stat):
+                raise changed
             if not stat.S_ISREG(file_stat.st_mode):
                 raise not_regular
             expected_size = file_stat.st_size

@@ -179,6 +179,74 @@ class TestLocalPathRestrictions:
 
         client.begin_analyze_document.assert_not_called()
 
+    @pytest.mark.parametrize("before_stat", [False, True])
+    @pytest.mark.parametrize("without_nofollow", [False, True])
+    def test_rejects_leaf_swapped_for_outside_symlink(
+        self,
+        root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        before_stat: bool,
+        without_nofollow: bool,
+    ) -> None:
+        document = root / "document.pdf"
+        replacement = root / "replacement.pdf"
+        try:
+            replacement.symlink_to(root.parent / "outside.pdf")
+        except OSError:
+            pytest.skip("Symlinks are not supported here.")
+        tool, client = _make_tool(root_dir=str(root))
+        real_open = os.open
+        real_close = os.close
+        real_resolve = AzureAIDocumentIntelligenceTool._resolve_local_path
+        open_fds: set[int] = set()
+        swapped = False
+
+        def swap_leaf() -> None:
+            nonlocal swapped
+            document.rename(root / "original.pdf")
+            replacement.rename(document)
+            swapped = True
+
+        def resolving_then_swapping(
+            instance: AzureAIDocumentIntelligenceTool, source: str
+        ) -> Path:
+            path = real_resolve(instance, source)
+            if before_stat:
+                swap_leaf()
+            return path
+
+        def swapping_open(path: Any, flags: int, **kwargs: Any) -> int:
+            if not before_stat:
+                swap_leaf()
+            fd = real_open(path, flags, **kwargs)
+            open_fds.add(fd)
+            return fd
+
+        def tracking_close(fd: int) -> None:
+            open_fds.discard(fd)
+            real_close(fd)
+
+        if without_nofollow:
+            monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+        monkeypatch.setattr(
+            AzureAIDocumentIntelligenceTool,
+            "_resolve_local_path",
+            resolving_then_swapping,
+        )
+        monkeypatch.setattr(os, "open", swapping_open)
+        monkeypatch.setattr(os, "close", tracking_close)
+        read = MagicMock(wraps=os.read)
+        monkeypatch.setattr(os, "read", read)
+
+        try:
+            with pytest.raises((ValueError, OSError)):
+                tool.invoke({"source": "document.pdf", "source_type": "path"})
+            assert swapped
+            read.assert_not_called()
+            client.begin_analyze_document.assert_not_called()
+        finally:
+            assert not open_fds
+
     def test_rejects_trailing_directory_separator(self, root: Path) -> None:
         tool, client = _make_tool(root_dir=str(root))
 
