@@ -9,6 +9,7 @@ import os
 import platform
 import stat
 import sys
+import threading
 from pathlib import Path, PureWindowsPath
 from types import TracebackType
 from typing import Annotated, Any, Dict, List, Literal, Optional
@@ -179,22 +180,38 @@ class _PinnedRootDir:
     """Owns a pinned root directory descriptor and closes it at most once."""
 
     def __init__(self, fd: int) -> None:
+        self._lock = threading.Lock()
         self._fd: Optional[int] = fd
 
     @property
     def fd(self) -> Optional[int]:
         """Return the open directory descriptor, or ``None`` if closed."""
-        return self._fd
+        with self._lock:
+            return self._fd
+
+    def dup(self) -> Optional[int]:
+        """Return a caller-owned duplicate descriptor, or ``None`` if closed."""
+        with self._lock:
+            if self._fd is None:
+                return None
+            return os.dup(self._fd)
 
     def close(self) -> None:
         """Close the underlying directory descriptor if it is still open."""
-        fd = self._fd
-        self._fd = None
+        with self._lock:
+            fd = self._fd
+            self._fd = None
         if fd is not None:
             try:
                 os.close(fd)
             except OSError:
                 pass
+
+    def __copy__(self) -> _PinnedRootDir:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _PinnedRootDir:
+        return self
 
     def __del__(self) -> None:
         self.close()
@@ -246,11 +263,11 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
 
     root_dir: Optional[str] = None
     """Directory that local documents may be read from when ``source_type`` is
-    ``"path"``. Must not contain ``".."`` path components. A relative directory
-    is resolved against the working directory when the tool is created. On
-    platforms supporting kernel-enforced whole-path confinement (Linux
-    ``openat2`` with ``RESOLVE_BENEATH`` and ``RESOLVE_NO_SYMLINKS``, or macOS
-    ``O_NOFOLLOW_ANY`` with ``F_GETPATH``), the directory must exist at
+    ``"path"``. Must not contain NUL bytes or ``".."`` path components. A
+    relative directory is resolved against the working directory when the tool
+    is created. On platforms supporting kernel-enforced whole-path confinement
+    (Linux ``openat2`` with ``RESOLVE_BENEATH`` and ``RESOLVE_NO_SYMLINKS``, or
+    macOS ``O_NOFOLLOW_ANY`` with ``F_GETPATH``), the directory must exist at
     initialization and its descriptor stays pinned until :meth:`close` is
     called (or the tool exits a context manager / is garbage collected).
     Relative paths are resolved against this directory, and paths outside it
@@ -284,19 +301,32 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
     def initialize_client(self) -> AzureAIDocumentIntelligenceTool:
         """Initialize the Azure AI Document Intelligence client."""
         if self.root_dir is not None:
-            # Reject parent components before abspath so symlink parents are
-            # never collapsed to an unintended directory.
+            # Reject NUL bytes and parent components before normalization so
+            # errors stay redacted and symlink parents are never collapsed.
+            if "\x00" in self.root_dir:
+                raise self._root_validation_error(
+                    "'root_dir' must not contain NUL bytes."
+                )
             if ".." in Path(self.root_dir).parts:
                 raise self._root_validation_error(
                     "'root_dir' must not contain '..' path components."
                 )
 
-            root_path = os.path.abspath(self.root_dir)
-            self.root_dir = root_path
-            self._root_path = root_path
+            try:
+                root_path = os.path.abspath(self.root_dir)
+                self.root_dir = root_path
+                self._root_path = root_path
+                if _SUPPORTS_ANCHORED_OPEN:
+                    pre_resolved = os.path.realpath(root_path)
+                    self._root_is_symlink = os.path.islink(root_path)
+                else:
+                    self._root_resolved = os.path.realpath(root_path)
+            except (OSError, ValueError) as ex:
+                raise self._root_validation_error(
+                    "'root_dir' must be a valid directory path."
+                ) from ex
+
             if _SUPPORTS_ANCHORED_OPEN:
-                pre_resolved = os.path.realpath(root_path)
-                self._root_is_symlink = os.path.islink(root_path)
                 try:
                     root_fd = self._open_root_dir()
                 except ValueError as ex:
@@ -318,8 +348,6 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                 self._root_resolved = resolved_from_fd
                 self._root_identity = (root_stat.st_dev, root_stat.st_ino)
                 self._root_dir_handle = _PinnedRootDir(root_fd)
-            else:
-                self._root_resolved = os.path.realpath(root_path)
 
         credential = (
             AzureKeyCredential(self.credential)
@@ -341,12 +369,13 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
     def close(self) -> None:
         """Close the pinned ``root_dir`` descriptor, if open.
 
-        Safe to call multiple times. After closing, local path reads raise
-        ``ValueError``.
+        Safe to call multiple times or concurrently. After closing, local path
+        reads raise ``ValueError``.
         """
-        if self._root_dir_handle is not None:
-            self._root_dir_handle.close()
-            self._root_dir_handle = None
+        handle = self._root_dir_handle
+        self._root_dir_handle = None
+        if handle is not None:
+            handle.close()
 
     def __enter__(self) -> AzureAIDocumentIntelligenceTool:
         """Enter the tool context."""
@@ -389,7 +418,8 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
         root = Path(self._root_path or "")
         resolved_root = Path(self._root_resolved or "")
         path = Path(source)
-        if path.is_absolute() or PureWindowsPath(source).drive:
+        is_windows = os.name == "nt"
+        if path.is_absolute() or (is_windows and PureWindowsPath(source).drive):
             # Compare against the configured and resolved roots captured at
             # initialization so symlink roots keep working without following
             # a later retarget.
@@ -403,8 +433,10 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                 raise outside
 
         parts = tuple(part for part in path.parts if part != ".")
-        escapes = ("..", "") + tuple(
-            part for part in parts if PureWindowsPath(part).drive
+        escapes = ("..", "") + (
+            tuple(part for part in parts if PureWindowsPath(part).drive)
+            if is_windows
+            else ()
         )
         if any(part in escapes for part in parts):
             raise outside
@@ -458,41 +490,50 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
         if not parts:
             raise not_regular
 
-        if self._root_dir_handle is None or self._root_dir_handle.fd is None:
+        handle = self._root_dir_handle
+        if handle is None:
             raise ValueError("'root_dir' descriptor has been closed.")
-        root_fd = self._root_dir_handle.fd
-        root_stat = os.fstat(root_fd)
-        if (root_stat.st_dev, root_stat.st_ino) != self._root_identity:
-            raise changed
-
-        # Re-verify the configured pathname still points to the pinned inode;
-        # because root_fd stays open, deleting root_dir cannot reuse its inode.
-        check_fd = self._open_root_dir(expected_identity=self._root_identity)
+        # Duplicate under the handle lock so a concurrent close() cannot free
+        # and allow reuse of the descriptor during this open and path check.
+        root_fd = handle.dup()
+        if root_fd is None:
+            raise ValueError("'root_dir' descriptor has been closed.")
         try:
-            if not os.path.samestat(root_stat, os.fstat(check_fd)):
+            root_stat = os.fstat(root_fd)
+            if (root_stat.st_dev, root_stat.st_ino) != self._root_identity:
                 raise changed
+
+            # Re-verify the configured pathname still points to the pinned
+            # inode; while the root descriptor stays open, deleting root_dir
+            # cannot reuse its inode.
+            check_fd = self._open_root_dir(expected_identity=self._root_identity)
+            try:
+                if not os.path.samestat(root_stat, os.fstat(check_fd)):
+                    raise changed
+            finally:
+                os.close(check_fd)
+
+            rel_path = "/".join(parts)
+            try:
+                file_fd = _open_beneath_root(root_fd, rel_path)
+            except (FileNotFoundError, PermissionError):
+                raise
+            except OSError as ex:
+                raise outside from ex
+
+            # Guard against a subdirectory relocated outside root_dir.
+            root_current = _fd_path(root_fd)
+            file_current = _fd_path(file_fd)
+            if (
+                root_current is None
+                or file_current is None
+                or not Path(file_current).is_relative_to(Path(root_current))
+            ):
+                os.close(file_fd)
+                raise outside
+            return file_fd
         finally:
-            os.close(check_fd)
-
-        rel_path = "/".join(parts)
-        try:
-            file_fd = _open_beneath_root(root_fd, rel_path)
-        except (FileNotFoundError, PermissionError):
-            raise
-        except OSError as ex:
-            raise outside from ex
-
-        # Guard against a subdirectory relocated outside root_dir during open.
-        root_current = _fd_path(root_fd)
-        file_current = _fd_path(file_fd)
-        if (
-            root_current is None
-            or file_current is None
-            or not Path(file_current).is_relative_to(Path(root_current))
-        ):
-            os.close(file_fd)
-            raise outside
-        return file_fd
+            os.close(root_fd)
 
     def _read_local_document(self, source: str) -> bytearray:
         """Read a local document that is confined to ``root_dir``."""
@@ -506,12 +547,13 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                 "Local document paths are not supported on this platform because "
                 "kernel-enforced whole-path confinement is unavailable."
             )
-        if self._root_dir_handle is None or self._root_dir_handle.fd is None:
+        if self._root_dir_handle is None:
             raise ValueError("'root_dir' descriptor has been closed.")
         if (
             self._root_path is None
             or self._root_resolved is None
             or self._root_identity is None
+            or "\x00" in self.root_dir
             or ".." in Path(self.root_dir).parts
             or os.path.abspath(self.root_dir) != self._root_path
         ):

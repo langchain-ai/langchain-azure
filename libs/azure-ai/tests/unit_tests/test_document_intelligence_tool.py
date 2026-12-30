@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import os
 import tracemalloc
 from pathlib import Path
@@ -169,6 +170,7 @@ class TestLocalPathRestrictions:
         (root / "subdir").mkdir()
         tool, client = _make_tool(root_dir=str(root))
         real_open = os.open
+        real_dup = os.dup
         real_close = os.close
         open_fds: set[int] = set()
 
@@ -177,11 +179,17 @@ class TestLocalPathRestrictions:
             open_fds.add(fd)
             return fd
 
+        def tracking_dup(fd: int) -> int:
+            dup_fd = real_dup(fd)
+            open_fds.add(dup_fd)
+            return dup_fd
+
         def tracking_close(fd: int) -> None:
             open_fds.discard(fd)
             real_close(fd)
 
         monkeypatch.setattr(os, "open", tracking_open)
+        monkeypatch.setattr(os, "dup", tracking_dup)
         monkeypatch.setattr(os, "close", tracking_close)
 
         with pytest.raises(ValueError, match="regular file"):
@@ -485,10 +493,14 @@ class TestLocalPathRestrictions:
         self, tmp_path: Path
     ) -> None:
         sentinel = "SENTINEL-API-KEY-12345"
-        missing_root = str(tmp_path / "does-not-exist")
-        parent_root = str(tmp_path / "link" / "..")
+        invalid_roots = [
+            str(tmp_path / "link" / ".."),
+            str(tmp_path / "bad\x00dir"),
+        ]
+        if _SUPPORTS_ANCHORED_OPEN:
+            invalid_roots.append(str(tmp_path / "does-not-exist"))
 
-        for root_dir in (missing_root, parent_root):
+        for root_dir in invalid_roots:
             for factory in (
                 lambda r=root_dir: AzureAIDocumentIntelligenceTool(
                     endpoint="https://test.cognitiveservices.azure.com",
@@ -579,11 +591,85 @@ class TestLocalPathRestrictions:
             credential="test-key",
             root_dir=str(root),
         ) as tool:
-            copied = tool.model_copy()
+            shallow = tool.model_copy()
+            deep = tool.model_copy(deep=True)
+            std_shallow = copy.copy(tool)
+            std_deep = copy.deepcopy(tool)
             assert len(opened_fds) == 1
-            copied.close()
+            for replica in (shallow, deep, std_shallow, std_deep):
+                assert replica._root_dir_handle is tool._root_dir_handle
+            deep.close()
+            std_deep.close()
 
         assert closed_fds == opened_fds
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_close_during_in_flight_read_preserves_pinned_root(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        other = root.parent / "other"
+        other.mkdir()
+        (other / "document.pdf").write_bytes(b"outside-bytes")
+        tool, client = _make_tool(root_dir=str(root))
+        real_beneath = document_intelligence._open_beneath_root
+        real_dup = os.dup
+        real_close = os.close
+        dup_fds: set[int] = set()
+        reused_fd: int | None = None
+        observed_root_match = False
+
+        def tracking_dup(fd: int) -> int:
+            dup_fd = real_dup(fd)
+            dup_fds.add(dup_fd)
+            return dup_fd
+
+        def tracking_close(fd: int) -> None:
+            dup_fds.discard(fd)
+            real_close(fd)
+
+        def closing_beneath(root_fd: int, rel_path: str) -> int:
+            nonlocal reused_fd, observed_root_match
+            tool.close()
+            reused_fd = os.open(
+                other,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+            )
+            observed_root_match = os.path.samestat(os.fstat(root_fd), root.stat())
+            return real_beneath(root_fd, rel_path)
+
+        monkeypatch.setattr(os, "dup", tracking_dup)
+        monkeypatch.setattr(os, "close", tracking_close)
+        monkeypatch.setattr(
+            document_intelligence, "_open_beneath_root", closing_beneath
+        )
+        try:
+            tool.invoke({"source": "document.pdf", "source_type": "path"})
+        finally:
+            if reused_fd is not None:
+                real_close(reused_fd)
+
+        assert observed_root_match
+        assert not dup_fds
+        assert _sent_body(client) == {"base64Source": _DOCUMENT_BASE64}
+
+        with pytest.raises(ValueError, match="closed"):
+            tool.invoke({"source": "document.pdf", "source_type": "path"})
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    @pytest.mark.skipif(os.name == "nt", reason="Colons are reserved on Windows.")
+    def test_allows_colon_in_posix_filenames(self, root: Path) -> None:
+        (root / "a:invoice.pdf").write_bytes(_DOCUMENT_BYTES)
+        subdir = root / "dir"
+        subdir.mkdir()
+        (subdir / "a:invoice.pdf").write_bytes(_DOCUMENT_BYTES)
+        tool, client = _make_tool(root_dir=str(root))
+
+        for source in ("a:invoice.pdf", "dir/a:invoice.pdf"):
+            client.begin_analyze_document.reset_mock()
+            tool.invoke({"source": source, "source_type": "path"})
+            assert _sent_body(client) == {"base64Source": _DOCUMENT_BASE64}
+
+        tool.close()
 
     @_SKIP_WITHOUT_ANCHORED_OPEN
     def test_rejects_relocated_subdirectory_before_open(
