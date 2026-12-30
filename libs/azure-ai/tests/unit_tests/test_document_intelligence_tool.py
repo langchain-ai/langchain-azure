@@ -172,6 +172,7 @@ class TestLocalPathRestrictions:
         real_open = os.open
         real_dup = os.dup
         real_close = os.close
+        real_beneath = document_intelligence._open_beneath_root
         open_fds: set[int] = set()
 
         def tracking_open(*args: Any, **kwargs: Any) -> int:
@@ -184,6 +185,11 @@ class TestLocalPathRestrictions:
             open_fds.add(dup_fd)
             return dup_fd
 
+        def tracking_beneath(root_fd: int, rel_path: str) -> int:
+            fd = real_beneath(root_fd, rel_path)
+            open_fds.add(fd)
+            return fd
+
         def tracking_close(fd: int) -> None:
             open_fds.discard(fd)
             real_close(fd)
@@ -191,6 +197,9 @@ class TestLocalPathRestrictions:
         monkeypatch.setattr(os, "open", tracking_open)
         monkeypatch.setattr(os, "dup", tracking_dup)
         monkeypatch.setattr(os, "close", tracking_close)
+        monkeypatch.setattr(
+            document_intelligence, "_open_beneath_root", tracking_beneath
+        )
 
         with pytest.raises(ValueError, match="regular file"):
             tool.invoke({"source": "subdir", "source_type": "path"})
@@ -496,6 +505,7 @@ class TestLocalPathRestrictions:
         invalid_roots = [
             str(tmp_path / "link" / ".."),
             str(tmp_path / "bad\x00dir"),
+            "",
         ]
         if _SUPPORTS_ANCHORED_OPEN:
             invalid_roots.append(str(tmp_path / "does-not-exist"))
@@ -595,7 +605,7 @@ class TestLocalPathRestrictions:
             deep = tool.model_copy(deep=True)
             std_shallow = copy.copy(tool)
             std_deep = copy.deepcopy(tool)
-            assert len(opened_fds) == 1
+            assert len(opened_fds) == 2
             for replica in (shallow, deep, std_shallow, std_deep):
                 assert replica._root_dir_handle is tool._root_dir_handle
             deep.close()
@@ -729,6 +739,125 @@ class TestLocalPathRestrictions:
         monkeypatch.setattr(builtins, "__import__", failing_import)
 
         assert document_intelligence._detect_confined_open_backend() is None
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_rejects_root_replaced_between_resolution_and_open(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        other = root.parent / "other-root"
+        other.mkdir()
+        (other / "document.pdf").write_bytes(b"other-bytes")
+        real_open_root = AzureAIDocumentIntelligenceTool._open_root_dir
+        opens = 0
+
+        def replacing_open(
+            self: AzureAIDocumentIntelligenceTool,
+            *,
+            expected_identity: Any = None,
+        ) -> int:
+            nonlocal opens
+            opens += 1
+            if opens == 2:
+                root.rename(root.parent / "original-root")
+                other.rename(root)
+            return real_open_root(self, expected_identity=expected_identity)
+
+        monkeypatch.setattr(
+            AzureAIDocumentIntelligenceTool, "_open_root_dir", replacing_open
+        )
+
+        with pytest.raises(ValidationError, match="originally configured directory"):
+            AzureAIDocumentIntelligenceTool(
+                endpoint="https://test.cognitiveservices.azure.com",
+                credential="test-key",
+                root_dir=str(root),
+            )
+
+        assert opens >= 2
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_revalidation_preserves_pinned_root_and_closed_state(
+        self, root: Path
+    ) -> None:
+        tool, client = _make_tool(root_dir=str(root))
+        pinned = tool._root_dir_handle
+        replacement = root.parent / "replacement-root"
+        replacement.mkdir()
+        (replacement / "document.pdf").write_bytes(b"replacement-bytes")
+        root.rename(root.parent / "original-root")
+        replacement.rename(root)
+
+        validated = AzureAIDocumentIntelligenceTool.model_validate(tool)
+        assert validated._root_dir_handle is pinned
+        assert validated._root_identity == tool._root_identity
+
+        tool.close()
+        revalidated = AzureAIDocumentIntelligenceTool.model_validate(tool)
+        assert revalidated._root_dir_handle is None
+        with pytest.raises(ValueError, match="closed"):
+            revalidated.invoke({"source": "document.pdf", "source_type": "path"})
+        client.begin_analyze_document.assert_not_called()
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_rejects_deleted_or_relocated_root_before_containment(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (root / "subdir").mkdir()
+        (root / "subdir" / "document.pdf").write_bytes(_DOCUMENT_BYTES)
+        tool, client = _make_tool(root_dir=str(root))
+        relocated = root.parent / f"{root.name} (deleted)"
+        real_beneath = document_intelligence._open_beneath_root
+
+        def relocating_open(root_fd: int, rel_path: str) -> int:
+            # Rename after the pathname check so containment alone would see
+            # the root and the file move together.
+            fd = real_beneath(root_fd, rel_path)
+            root.rename(relocated)
+            return fd
+
+        monkeypatch.setattr(
+            document_intelligence, "_open_beneath_root", relocating_open
+        )
+
+        with pytest.raises(ValueError, match="originally configured directory"):
+            tool.invoke({"source": "subdir/document.pdf", "source_type": "path"})
+
+        client.begin_analyze_document.assert_not_called()
+        tool.close()
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_rejects_deleted_root_with_relocated_subdirectory(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        subdir = root / "subdir"
+        subdir.mkdir()
+        (subdir / "document.pdf").write_bytes(_DOCUMENT_BYTES)
+        tool, client = _make_tool(root_dir=str(root))
+        deleted_sibling = root.parent / f"{root.name} (deleted)"
+        real_beneath = document_intelligence._open_beneath_root
+
+        def relocating_open(root_fd: int, rel_path: str) -> int:
+            fd = real_beneath(root_fd, rel_path)
+            # Linux reports a deleted directory as "<path> (deleted)".
+            # Moving the opened subdirectory there can make containment pass.
+            deleted_sibling.mkdir()
+            subdir.rename(deleted_sibling / "subdir")
+            (root / "document.pdf").unlink()
+            root.rmdir()
+            return fd
+
+        monkeypatch.setattr(
+            document_intelligence, "_open_beneath_root", relocating_open
+        )
+
+        with pytest.raises(
+            ValueError,
+            match="originally configured directory|inside 'root_dir'",
+        ):
+            tool.invoke({"source": "subdir/document.pdf", "source_type": "path"})
+
+        client.begin_analyze_document.assert_not_called()
+        tool.close()
 
     @_SKIP_WITHOUT_ANCHORED_OPEN
     def test_rejects_relocated_subdirectory_before_open(

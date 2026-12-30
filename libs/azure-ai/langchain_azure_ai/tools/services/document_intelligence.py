@@ -59,6 +59,8 @@ _OPENAT2_ARCHES = frozenset(
 _RESOLVE_NO_MAGICLINKS = 0x02
 _RESOLVE_NO_SYMLINKS = 0x04
 _RESOLVE_BENEATH = 0x08
+# Darwin <sys/fcntl.h> value; Python's ``os`` module does not export it.
+_DARWIN_O_RESOLVE_BENEATH = 0x00001000
 
 _READ_CHUNK_SIZE = 64 * 1024
 """Chunk size in bytes used when reading local documents."""
@@ -132,9 +134,30 @@ def _detect_confined_open_backend() -> Optional[str]:
         except ImportError:
             return None
 
-        if hasattr(fcntl, "F_GETPATH"):
+        if hasattr(fcntl, "F_GETPATH") and _probe_darwin_resolve_beneath():
             return "darwin_nofollow_any"
     return None
+
+
+def _probe_darwin_resolve_beneath() -> bool:
+    """Return whether ``openat`` accepts ``O_RESOLVE_BENEATH`` on this macOS."""
+    import tempfile
+
+    try:
+        with tempfile.TemporaryDirectory() as probe_dir:
+            dir_fd = os.open(probe_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fd = os.open(
+                    ".",
+                    os.O_RDONLY | os.O_DIRECTORY | _DARWIN_O_RESOLVE_BENEATH,
+                    dir_fd=dir_fd,
+                )
+            finally:
+                os.close(dir_fd)
+            os.close(fd)
+    except OSError:
+        return False
+    return True
 
 
 _CONFINED_OPEN_BACKEND = _detect_confined_open_backend()
@@ -149,11 +172,13 @@ def _open_beneath_root(root_fd: int, rel_path: str) -> int:
     if _CONFINED_OPEN_BACKEND == "darwin_nofollow_any":
         # O_NOFOLLOW_ANY cannot be combined with O_NOFOLLOW on macOS and
         # rejects symlinks in every path component in a single openat syscall.
+        # O_RESOLVE_BENEATH makes the kernel refuse any lookup that would leave
+        # the root directory, including through a directory moved out mid-lookup.
         nofollow_any = getattr(os, "O_NOFOLLOW_ANY", None)
         if nofollow_any is not None:
             return os.open(
                 rel_path,
-                os.O_RDONLY | os.O_NONBLOCK | nofollow_any,
+                os.O_RDONLY | os.O_NONBLOCK | nofollow_any | _DARWIN_O_RESOLVE_BENEATH,
                 dir_fd=root_fd,
             )
     raise NotImplementedError(
@@ -242,6 +267,7 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
     _root_identity: Optional[tuple[int, int]] = PrivateAttr(default=None)
     _root_is_symlink: bool = PrivateAttr(default=False)
     _root_dir_handle: Optional[_PinnedRootDir] = PrivateAttr(default=None)
+    _root_initialized: bool = PrivateAttr(default=False)
 
     name: str = "azure_ai_document_intelligence"
     """The name of the tool."""
@@ -272,7 +298,8 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
     relative directory is resolved against the working directory when the tool
     is created. On platforms supporting kernel-enforced whole-path confinement
     (Linux ``openat2`` with ``RESOLVE_BENEATH`` and ``RESOLVE_NO_SYMLINKS``, or
-    macOS ``O_NOFOLLOW_ANY`` with ``F_GETPATH``), the directory must exist at
+    macOS ``O_NOFOLLOW_ANY`` and ``O_RESOLVE_BENEATH`` with ``F_GETPATH``), the
+    directory must exist at
     initialization and its descriptor stays pinned until :meth:`close` is
     called (or the tool exits a context manager / is garbage collected).
     Relative paths are resolved against this directory, and paths outside it
@@ -305,9 +332,20 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
     @model_validator(mode="after")
     def initialize_client(self) -> AzureAIDocumentIntelligenceTool:
         """Initialize the Azure AI Document Intelligence client."""
+        if self._root_initialized:
+            # Revalidation (for example ``model_validate(tool)``) keeps the
+            # original pin and closed state instead of reopening the pathname.
+            return self._initialize_document_client()
+
         if self.root_dir is not None:
-            # Reject NUL bytes and parent components before normalization so
-            # errors stay redacted and symlink parents are never collapsed.
+            # Reject empty values, NUL bytes, and parent components before
+            # normalization so errors stay redacted and symlink parents are
+            # never collapsed.
+            if not self.root_dir.strip():
+                raise self._root_validation_error(
+                    "'root_dir' must not be empty. Leave it unset to disable "
+                    "local paths, or pass '.' to use the working directory."
+                )
             if "\x00" in self.root_dir:
                 raise self._root_validation_error(
                     "'root_dir' must not contain NUL bytes."
@@ -332,19 +370,33 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                 ) from ex
 
             if _SUPPORTS_ANCHORED_OPEN:
+                # Hold the directory open across the final open so a rename
+                # and replacement at the same path is detected by identity.
+                try:
+                    held_fd = self._open_root_dir()
+                except ValueError as ex:
+                    raise self._root_validation_error(str(ex)) from ex
                 try:
                     root_fd = self._open_root_dir()
                 except ValueError as ex:
+                    os.close(held_fd)
                     raise self._root_validation_error(str(ex)) from ex
                 try:
                     root_stat = os.fstat(root_fd)
                     resolved_from_fd = _fd_path(root_fd)
+                    same_directory = os.path.samestat(os.fstat(held_fd), root_stat)
                 except (OSError, ValueError) as ex:
                     os.close(root_fd)
                     raise self._root_validation_error(
                         "'root_dir' must be an existing directory."
                     ) from ex
-                if resolved_from_fd is None or resolved_from_fd != pre_resolved:
+                finally:
+                    os.close(held_fd)
+                if (
+                    not same_directory
+                    or resolved_from_fd is None
+                    or resolved_from_fd != pre_resolved
+                ):
                     os.close(root_fd)
                     raise self._root_validation_error(
                         "'root_dir' no longer refers to the originally configured "
@@ -354,6 +406,11 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                 self._root_identity = (root_stat.st_dev, root_stat.st_ino)
                 self._root_dir_handle = _PinnedRootDir(root_fd)
 
+        self._root_initialized = True
+        return self._initialize_document_client()
+
+    def _initialize_document_client(self) -> AzureAIDocumentIntelligenceTool:
+        """Create the Document Intelligence client."""
         credential = (
             AzureKeyCredential(self.credential)
             if isinstance(self.credential, str)
@@ -529,10 +586,13 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
             # Guard against a subdirectory relocated outside root_dir.
             root_current = _fd_path(root_fd)
             file_current = _fd_path(file_fd)
-            if (
-                root_current is None
-                or file_current is None
-                or not Path(file_current).is_relative_to(Path(root_current))
+            # The pinned root must still live at its original path; a deleted
+            # or renamed root would otherwise let relocated paths line up.
+            if root_current is None or root_current != self._root_resolved:
+                os.close(file_fd)
+                raise changed
+            if file_current is None or not Path(file_current).is_relative_to(
+                Path(root_current)
             ):
                 os.close(file_fd)
                 raise outside
