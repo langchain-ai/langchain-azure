@@ -1,9 +1,11 @@
 import json
 import re
 import time
+from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
+import pytest
 from azure.core.credentials import AccessToken
 
 from langchain_azure_dynamic_sessions import SessionsPythonREPLTool
@@ -334,3 +336,31 @@ def test_deletes_session_after_invocation_when_configured() -> None:
         tool.run("1 + 1")
 
     mock_delete_session.assert_called_once_with(tool)
+
+
+def test_upload_file_requires_data_or_local_file_path() -> None:
+    tool = SessionsPythonREPLTool(pool_management_endpoint=POOL_MANAGEMENT_ENDPOINT)
+    with pytest.raises(ValueError, match="data or local_file_path must be provided"):
+        tool.upload_file()
+
+
+@mock.patch("requests.request")
+def test_upload_file_closes_local_file(
+    mock_request: mock.MagicMock, tmp_path: Path
+) -> None:
+    local_file = tmp_path / "data.txt"
+    local_file.write_bytes(b"hello")
+    mock_request.return_value.json.return_value = {
+        "value": [{"properties": {"filename": "data.txt", "size": 5}}]
+    }
+    tool = SessionsPythonREPLTool(
+        pool_management_endpoint=POOL_MANAGEMENT_ENDPOINT,
+        access_token_provider=lambda: "token",
+    )
+
+    metadata = tool.upload_file(local_file_path=str(local_file))
+
+    assert metadata.filename == "data.txt"
+    uploaded = mock_request.call_args.kwargs["files"][0][1]
+    assert uploaded[0] == "data.txt"
+    assert uploaded[1].closed
