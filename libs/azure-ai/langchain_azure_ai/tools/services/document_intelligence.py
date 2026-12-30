@@ -260,6 +260,27 @@ class _PinnedRootDir:
         self.close()
 
 
+class _LocalReadSlots:
+    """Limits concurrent local document reads that retain large buffers."""
+
+    def __init__(self, limit: int) -> None:
+        self._sem = threading.BoundedSemaphore(limit)
+
+    def acquire(self) -> bool:
+        """Return whether a read slot was acquired without waiting."""
+        return self._sem.acquire(blocking=False)
+
+    def release(self) -> None:
+        """Release a previously acquired read slot."""
+        self._sem.release()
+
+    def __copy__(self) -> _LocalReadSlots:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _LocalReadSlots:
+        return self
+
+
 class DocumentInput(BaseModel):
     """The input document for the Azure AI Document Intelligence tool."""
 
@@ -281,6 +302,7 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
     _root_is_symlink: bool = PrivateAttr(default=False)
     _root_dir_handle: Optional[_PinnedRootDir] = PrivateAttr(default=None)
     _root_initialized: bool = PrivateAttr(default=False)
+    _local_read_slots: Optional[_LocalReadSlots] = PrivateAttr(default=None)
 
     name: str = "azure_ai_document_intelligence"
     """The name of the tool."""
@@ -326,7 +348,14 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
     up to the Azure Document Intelligence service limit), but note that local
     reads allocate a single buffer of the file size and the Azure SDK's
     base64/JSON serialization creates additional temporary copies (roughly
-    4–5x the file size in peak memory per concurrent request)."""
+    4–5x the file size in peak memory per concurrent request). Concurrent
+    local reads are capped by ``max_concurrent_local_reads``."""
+
+    max_concurrent_local_reads: int = Field(default=2, gt=0)
+    """Maximum number of ``source_type`` ``"path"`` reads that may hold a
+    document buffer at the same time on this tool. Defaults to 2. Extra
+    concurrent local reads fail immediately with ``ValueError`` instead of
+    allocating another buffer. Copies of the tool share the same limit."""
 
     def _root_validation_error(self, message: str) -> ValidationError:
         """Return a ``ValidationError`` scoped to ``root_dir`` without credentials."""
@@ -429,6 +458,8 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                 self._root_dir_handle = _PinnedRootDir(root_fd)
 
         self._root_initialized = True
+        if self._local_read_slots is None:
+            self._local_read_slots = _LocalReadSlots(self.max_concurrent_local_reads)
         return self._initialize_document_client()
 
     def _initialize_document_client(self) -> AzureAIDocumentIntelligenceTool:
@@ -712,11 +743,23 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                 body=AnalyzeDocumentRequest(bytes_source=document_bytes),  # type: ignore[call-overload]
             )
         elif source_type == "path":
-            document_buffer = self._read_local_document(source)
-            poller = self._client.begin_analyze_document(
-                model_id=self.model_id,
-                body=AnalyzeDocumentRequest(bytes_source=document_buffer),  # type: ignore[call-overload]
-            )
+            slots = self._local_read_slots
+            if slots is None or not slots.acquire():
+                raise ValueError(
+                    "Too many concurrent local document reads. Retry after an "
+                    "in-flight path request finishes, or raise "
+                    "'max_concurrent_local_reads'."
+                )
+            try:
+                document_buffer = self._read_local_document(source)
+                poller = self._client.begin_analyze_document(
+                    model_id=self.model_id,
+                    body=AnalyzeDocumentRequest(bytes_source=document_buffer),  # type: ignore[call-overload]
+                )
+                result = poller.result()
+            finally:
+                slots.release()
+            return self._analysis_result_dict(result)
         elif source_type == "url":
             poller = self._client.begin_analyze_document(
                 model_id=self.model_id, body=AnalyzeDocumentRequest(url_source=source)
@@ -724,7 +767,10 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
         else:
             raise ValueError(f"Invalid document source type: {source_type}")
 
-        result = poller.result()
+        return self._analysis_result_dict(poller.result())
+
+    def _analysis_result_dict(self, result: Any) -> Dict:
+        """Convert a Document Intelligence result into the tool's result dict."""
         res_dict = {}
 
         if result.content is not None:

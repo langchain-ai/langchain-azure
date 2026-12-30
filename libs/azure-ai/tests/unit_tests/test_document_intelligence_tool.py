@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import copy
 import os
+import threading
 import tracemalloc
 from pathlib import Path
 from typing import Any
@@ -331,6 +332,7 @@ class TestLocalPathRestrictions:
         tool, _ = _make_tool()
 
         assert tool.max_file_size == 50 * 1024 * 1024
+        assert tool.max_concurrent_local_reads == 2
 
     @_SKIP_WITHOUT_ANCHORED_OPEN
     def test_relative_root_dir_is_anchored_at_construction(
@@ -1060,3 +1062,39 @@ class TestLocalPathRestrictions:
         tool, _ = _make_tool()
 
         assert "root_dir" in tool.description
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_rejects_excess_concurrent_local_reads(self, root: Path) -> None:
+        tool, client = _make_tool(root_dir=str(root), max_concurrent_local_reads=1)
+        started = threading.Event()
+        release = threading.Event()
+        analyze_result = client.begin_analyze_document.return_value.result.return_value
+
+        def blocking_result() -> Any:
+            started.set()
+            assert release.wait(timeout=5)
+            return analyze_result
+
+        client.begin_analyze_document.return_value.result.side_effect = blocking_result
+        errors: list[BaseException] = []
+
+        def first_read() -> None:
+            try:
+                tool.invoke({"source": "document.pdf", "source_type": "path"})
+            except Exception as ex:
+                errors.append(ex)
+
+        worker = threading.Thread(target=first_read)
+        worker.start()
+        assert started.wait(timeout=5)
+        try:
+            with pytest.raises(ValueError, match="concurrent local document reads"):
+                tool.invoke({"source": "document.pdf", "source_type": "path"})
+        finally:
+            release.set()
+            worker.join(timeout=5)
+
+        assert not errors
+        assert not worker.is_alive()
+        tool.invoke({"source": "document.pdf", "source_type": "path"})
+        tool.close()
