@@ -122,10 +122,15 @@ def _detect_confined_open_backend() -> Optional[str]:
             fd = _openat2_beneath(-1, ".")
         except OSError as ex:
             return "openat2" if ex.errno == errno.EBADF else None
+        except (ImportError, AttributeError):
+            return None
         os.close(fd)
         return None
     if sys.platform == "darwin" and hasattr(os, "O_NOFOLLOW_ANY"):
-        import fcntl
+        try:
+            import fcntl
+        except ImportError:
+            return None
 
         if hasattr(fcntl, "F_GETPATH"):
             return "darwin_nofollow_any"

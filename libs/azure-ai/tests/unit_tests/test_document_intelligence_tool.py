@@ -671,6 +671,65 @@ class TestLocalPathRestrictions:
 
         tool.close()
 
+    @pytest.mark.skipif(
+        os.open not in os.supports_dir_fd
+        or not (
+            hasattr(os, "O_DIRECTORY")
+            and hasattr(os, "O_NOFOLLOW")
+            and hasattr(os, "O_NONBLOCK")
+        ),
+        reason="Requires POSIX directory open flags.",
+    )
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            ImportError("No module named '_ctypes'"),
+            AttributeError("undefined symbol: syscall"),
+        ],
+    )
+    def test_detect_confined_open_backend_handles_optional_linux_errors(
+        self, monkeypatch: pytest.MonkeyPatch, exc: Exception
+    ) -> None:
+        monkeypatch.setattr(document_intelligence.sys, "platform", "linux")
+        monkeypatch.setattr(document_intelligence.os.path, "isdir", lambda _: True)
+        monkeypatch.setattr(document_intelligence.platform, "machine", lambda: "x86_64")
+
+        def failing_openat2(dir_fd: int, rel_path: str) -> int:
+            raise exc
+
+        monkeypatch.setattr(document_intelligence, "_openat2_beneath", failing_openat2)
+
+        assert document_intelligence._detect_confined_open_backend() is None
+
+    @pytest.mark.skipif(
+        os.open not in os.supports_dir_fd
+        or not (
+            hasattr(os, "O_DIRECTORY")
+            and hasattr(os, "O_NOFOLLOW")
+            and hasattr(os, "O_NONBLOCK")
+        ),
+        reason="Requires POSIX directory open flags.",
+    )
+    def test_detect_confined_open_backend_handles_missing_fcntl(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import builtins
+
+        real_import = builtins.__import__
+
+        def failing_import(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "fcntl":
+                raise ImportError("No module named 'fcntl'")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(document_intelligence.sys, "platform", "darwin")
+        monkeypatch.setattr(
+            document_intelligence.os, "O_NOFOLLOW_ANY", 0x20000000, raising=False
+        )
+        monkeypatch.setattr(builtins, "__import__", failing_import)
+
+        assert document_intelligence._detect_confined_open_backend() is None
+
     @_SKIP_WITHOUT_ANCHORED_OPEN
     def test_rejects_relocated_subdirectory_before_open(
         self, root: Path, monkeypatch: pytest.MonkeyPatch
