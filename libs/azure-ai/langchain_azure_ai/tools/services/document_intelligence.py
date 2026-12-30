@@ -6,7 +6,7 @@ import base64
 import logging
 import os
 import stat
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from langchain_core.callbacks import CallbackManagerForToolRun
@@ -206,31 +206,31 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                 "'root_dir' no longer refers to the originally configured directory."
             )
 
-        root_path = Path(self._root_path)
         root_resolved = Path(self._root_resolved)
         path = Path(source)
-        is_windows = os.name == "nt"
-        if path.is_absolute() or (is_windows and PureWindowsPath(source).drive):
-            # Compare against both the configured and resolved roots so a root
-            # reached through a symlink still accepts absolute paths inside it.
-            for base in (root_path, root_resolved):
-                try:
-                    relative = path.relative_to(base)
-                    break
-                except ValueError:
-                    continue
-            else:
+        if os.name == "nt":
+            # Reject drive-relative paths and unrelated drives or shares before
+            # resolving, without replacing any part of the supplied path.
+            if path.drive and not (
+                path.is_relative_to(root_resolved.anchor)
+                or path.is_relative_to(Path(self._root_path).anchor)
+            ):
                 raise outside
-        else:
-            relative = path
+            parts = path.parts[1:] if path.anchor else path.parts
+            if any(Path(part).drive for part in parts):
+                raise outside
 
-        if is_windows and any(PureWindowsPath(part).drive for part in relative.parts):
-            raise outside
-
-        resolved = root_resolved.joinpath(*relative.parts).resolve(strict=False)
-        if not resolved.is_relative_to(root_resolved):
-            raise outside
-        if resolved == root_resolved:
+        resolved = (root_resolved / path).resolve(strict=False)
+        # Let the filesystem decide whether the directory at the root boundary
+        # is the configured one, including when the casing differs.
+        depth = len(root_resolved.parts)
+        boundary = Path(*resolved.parts[:depth])
+        try:
+            if not boundary.samefile(root_resolved):
+                raise outside
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise outside from exc
+        if len(resolved.parts) == depth:
             raise ValueError("Document path must point to a regular file.")
         return resolved
 
@@ -248,13 +248,7 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
         not_regular = ValueError("Document path must point to a regular file.")
         path = self._resolve_local_path(source)
         flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-        try:
-            fd = os.open(path, flags)
-        except PermissionError:
-            # Windows reports PermissionError when opening a directory.
-            if os.name == "nt" and os.path.isdir(path):
-                raise not_regular from None
-            raise
+        fd = os.open(path, flags)
         try:
             # Validate the opened descriptor before allocating or reading so
             # directories, special files, and oversized files fail immediately.

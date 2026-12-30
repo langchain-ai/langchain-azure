@@ -117,23 +117,42 @@ class TestLocalPathRestrictions:
 
         assert _sent_body(client) == {"base64Source": _DOCUMENT_BASE64}
 
-    def test_absolute_path_inside_symlink_root_dir(self, root: Path) -> None:
+    def test_absolute_paths_through_directory_symlinks(self, root: Path) -> None:
         link = root.parent / "documents-link"
         try:
-            link.symlink_to(root)
+            link.symlink_to(root, target_is_directory=True)
         except OSError:
             pytest.skip("Symlinks are not supported here.")
-        tool, client = _make_tool(root_dir=str(link))
 
-        for source in (str(link / "document.pdf"), str(root / "document.pdf")):
-            client.begin_analyze_document.reset_mock()
+        for root_dir, directory in ((link, link), (link, root), (root, link)):
+            tool, client = _make_tool(root_dir=str(root_dir))
+            source = str(directory / "document.pdf")
             tool.invoke({"source": source, "source_type": "path"})
             assert _sent_body(client) == {"base64Source": _DOCUMENT_BASE64}
+
+    def test_path_casing_follows_the_filesystem(self, root: Path) -> None:
+        alternate = root.with_name(root.name.upper())
+        alternate.mkdir(exist_ok=True)
+        document = alternate / "document.pdf"
+        tool, client = _make_tool(root_dir=str(root))
+
+        if alternate.samefile(root):
+            tool.invoke({"source": str(document), "source_type": "path"})
+            assert _sent_body(client) == {"base64Source": _DOCUMENT_BASE64}
+        else:
+            document.write_bytes(b"outside")
+            with pytest.raises(ValueError, match="inside 'root_dir'"):
+                tool.invoke({"source": str(document), "source_type": "path"})
+            client.begin_analyze_document.assert_not_called()
 
     def test_rejects_path_outside_root_dir(self, root: Path) -> None:
         tool, client = _make_tool(root_dir=str(root))
 
-        for source in ("../outside.pdf", str(root.parent / "outside.pdf")):
+        for source in (
+            "../outside.pdf",
+            str(root.parent / "outside.pdf"),
+            str(root.parent / "missing" / "document.pdf"),
+        ):
             with pytest.raises(ValueError, match="inside 'root_dir'"):
                 tool.invoke({"source": source, "source_type": "path"})
 
@@ -181,10 +200,24 @@ class TestLocalPathRestrictions:
         monkeypatch.setattr(os, "open", tracking_open)
         monkeypatch.setattr(os, "close", tracking_close)
 
-        with pytest.raises(ValueError, match="regular file"):
+        with pytest.raises((ValueError, PermissionError, IsADirectoryError)):
             tool.invoke({"source": "subdir", "source_type": "path"})
 
         assert not open_fds
+        client.begin_analyze_document.assert_not_called()
+
+    def test_propagates_directory_open_error(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (root / "subdir").mkdir()
+        tool, client = _make_tool(root_dir=str(root))
+        denied = PermissionError("Access denied")
+        monkeypatch.setattr(os, "open", MagicMock(side_effect=denied))
+
+        with pytest.raises(PermissionError) as exc_info:
+            tool.invoke({"source": "subdir", "source_type": "path"})
+
+        assert exc_info.value is denied
         client.begin_analyze_document.assert_not_called()
 
     def test_rejects_oversized_file(self, root: Path) -> None:
@@ -440,6 +473,9 @@ class TestLocalPathRestrictions:
 
         client.begin_analyze_document.assert_not_called()
 
+    @pytest.mark.skipif(
+        os.name == "nt", reason="chmod cannot remove read access on Windows."
+    )
     def test_preserves_permission_errors(self, root: Path) -> None:
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             pytest.skip("Root ignores file permission checks.")
