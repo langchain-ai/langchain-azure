@@ -173,16 +173,33 @@ def _probe_darwin_resolve_beneath() -> bool:
         return False
 
 
-_CONFINED_OPEN_BACKEND = _detect_confined_open_backend()
-_SUPPORTS_ANCHORED_OPEN = _CONFINED_OPEN_BACKEND is not None
-"""Whether the platform supports kernel-enforced whole-path confined opens."""
+_CONFINED_OPEN_BACKEND: Optional[str] = None
+_CONFINED_OPEN_BACKEND_CHECKED = False
+_CONFINED_OPEN_BACKEND_LOCK = threading.Lock()
+
+
+def _get_confined_open_backend() -> Optional[str]:
+    """Detect and cache the confined-open backend on first local-path use."""
+    global _CONFINED_OPEN_BACKEND, _CONFINED_OPEN_BACKEND_CHECKED
+    if not _CONFINED_OPEN_BACKEND_CHECKED:
+        with _CONFINED_OPEN_BACKEND_LOCK:
+            if not _CONFINED_OPEN_BACKEND_CHECKED:
+                _CONFINED_OPEN_BACKEND = _detect_confined_open_backend()
+                _CONFINED_OPEN_BACKEND_CHECKED = True
+    return _CONFINED_OPEN_BACKEND
+
+
+def _supports_anchored_open() -> bool:
+    """Return whether kernel-enforced whole-path confinement is available."""
+    return _get_confined_open_backend() is not None
 
 
 def _open_beneath_root(root_fd: int, rel_path: str) -> int:
     """Open ``rel_path`` beneath ``root_fd`` using one confined kernel lookup."""
-    if _CONFINED_OPEN_BACKEND == "openat2":
+    backend = _get_confined_open_backend()
+    if backend == "openat2":
         return _openat2_beneath(root_fd, rel_path)
-    if _CONFINED_OPEN_BACKEND == "darwin_nofollow_any":
+    if backend == "darwin_nofollow_any":
         # O_NOFOLLOW_ANY cannot be combined with O_NOFOLLOW on macOS and
         # rejects symlinks in every path component in a single openat syscall.
         # O_RESOLVE_BENEATH makes the kernel refuse any lookup that would leave
@@ -263,16 +280,26 @@ class _PinnedRootDir:
 class _LocalReadSlots:
     """Limits concurrent local document reads that retain large buffers."""
 
-    def __init__(self, limit: int) -> None:
-        self._sem = threading.BoundedSemaphore(limit)
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._in_flight = 0
 
-    def acquire(self) -> bool:
-        """Return whether a read slot was acquired without waiting."""
-        return self._sem.acquire(blocking=False)
+    def acquire(self, limit: int) -> bool:
+        """Acquire a read slot if fewer than ``limit`` reads are active."""
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise ValueError("'max_concurrent_local_reads' must be a positive integer.")
+        with self._lock:
+            if self._in_flight >= limit:
+                return False
+            self._in_flight += 1
+            return True
 
     def release(self) -> None:
         """Release a previously acquired read slot."""
-        self._sem.release()
+        with self._lock:
+            if self._in_flight <= 0:
+                raise RuntimeError("Released more local read slots than acquired.")
+            self._in_flight -= 1
 
     def __copy__(self) -> _LocalReadSlots:
         return self
@@ -355,7 +382,8 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
     """Maximum number of ``source_type`` ``"path"`` reads that may hold a
     document buffer at the same time on this tool. Defaults to 2. Extra
     concurrent local reads fail immediately with ``ValueError`` instead of
-    allocating another buffer. Copies of the tool share the same limit."""
+    allocating another buffer. Copies share the active in-flight count, and
+    each call enforces its current ``max_concurrent_local_reads`` value."""
 
     def _root_validation_error(self, message: str) -> ValidationError:
         """Return a ``ValidationError`` scoped to ``root_dir`` without credentials."""
@@ -397,11 +425,14 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                     "'root_dir' must not contain '..' path components."
                 )
 
+            # Defer backend probing until local paths are enabled so
+            # URL/base64-only callers never invoke openat2 under strict seccomp.
+            supports_anchored_open = _supports_anchored_open()
             try:
                 root_path = os.path.abspath(self.root_dir)
                 self.root_dir = root_path
                 self._root_path = root_path
-                if _SUPPORTS_ANCHORED_OPEN:
+                if supports_anchored_open:
                     self._root_is_symlink = os.path.islink(root_path)
                 else:
                     self._root_resolved = os.path.realpath(root_path)
@@ -410,7 +441,7 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                     "'root_dir' must be a valid directory path."
                 ) from ex
 
-            if _SUPPORTS_ANCHORED_OPEN:
+            if supports_anchored_open:
                 # Pin the directory before resolving its pathname so a
                 # replacement between resolution and the first open cannot
                 # make both path strings describe the replacement.
@@ -459,7 +490,7 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
 
         self._root_initialized = True
         if self._local_read_slots is None:
-            self._local_read_slots = _LocalReadSlots(self.max_concurrent_local_reads)
+            self._local_read_slots = _LocalReadSlots()
         return self._initialize_document_client()
 
     def _initialize_document_client(self) -> AzureAIDocumentIntelligenceTool:
@@ -660,7 +691,7 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                 "Local document paths are disabled. Set 'root_dir' on the tool "
                 "to allow reading files from that directory."
             )
-        if not _SUPPORTS_ANCHORED_OPEN:
+        if not _supports_anchored_open():
             raise NotImplementedError(
                 "Local document paths are not supported on this platform because "
                 "kernel-enforced whole-path confinement is unavailable."
@@ -744,7 +775,7 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
             )
         elif source_type == "path":
             slots = self._local_read_slots
-            if slots is None or not slots.acquire():
+            if slots is None or not slots.acquire(self.max_concurrent_local_reads):
                 raise ValueError(
                     "Too many concurrent local document reads. Retry after an "
                     "in-flight path request finishes, or raise "
@@ -756,10 +787,9 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                     model_id=self.model_id,
                     body=AnalyzeDocumentRequest(bytes_source=document_buffer),  # type: ignore[call-overload]
                 )
-                result = poller.result()
+                return self._analysis_result_dict(poller.result())
             finally:
                 slots.release()
-            return self._analysis_result_dict(result)
         elif source_type == "url":
             poller = self._client.begin_analyze_document(
                 model_id=self.model_id, body=AnalyzeDocumentRequest(url_source=source)

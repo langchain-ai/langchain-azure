@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import copy
 import os
+import subprocess
+import sys
 import threading
 import tracemalloc
 from pathlib import Path
@@ -20,7 +22,7 @@ from langchain_azure_ai.tools.services.document_intelligence import (
     AzureAIDocumentIntelligenceTool,
 )
 
-_SUPPORTS_ANCHORED_OPEN = document_intelligence._SUPPORTS_ANCHORED_OPEN
+_SUPPORTS_ANCHORED_OPEN = document_intelligence._supports_anchored_open()
 _SKIP_WITHOUT_ANCHORED_OPEN = pytest.mark.skipif(
     not _SUPPORTS_ANCHORED_OPEN,
     reason=(
@@ -423,7 +425,9 @@ class TestLocalPathRestrictions:
         self, root: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         tool, client = _make_tool(root_dir=str(root))
-        monkeypatch.setattr(document_intelligence, "_SUPPORTS_ANCHORED_OPEN", False)
+        monkeypatch.setattr(
+            document_intelligence, "_supports_anchored_open", lambda: False
+        )
 
         def fail_open(*args: Any, **kwargs: Any) -> int:
             pytest.fail(f"os.open should not be called ({args}, {kwargs})")
@@ -434,6 +438,23 @@ class TestLocalPathRestrictions:
             tool.invoke({"source": "document.pdf", "source_type": "path"})
 
         client.begin_analyze_document.assert_not_called()
+
+    def test_import_and_url_tool_do_not_probe_backend(self) -> None:
+        script = (
+            "from langchain_azure_ai.tools.services import document_intelligence as di;"
+            "assert di._CONFINED_OPEN_BACKEND_CHECKED is False;"
+            "di.AzureAIDocumentIntelligenceTool("
+            "endpoint='https://test.cognitiveservices.azure.com',"
+            "credential='test-key');"
+            "assert di._CONFINED_OPEN_BACKEND_CHECKED is False"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert completed.returncode == 0, completed.stderr + completed.stdout
 
     @_SKIP_WITHOUT_ANCHORED_OPEN
     def test_rejects_parent_component_in_root_dir(self, root: Path) -> None:
@@ -1097,4 +1118,102 @@ class TestLocalPathRestrictions:
         assert not errors
         assert not worker.is_alive()
         tool.invoke({"source": "document.pdf", "source_type": "path"})
+        tool.close()
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_holds_read_slot_until_result_conversion_finishes(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tool, _ = _make_tool(root_dir=str(root), max_concurrent_local_reads=1)
+        started = threading.Event()
+        release = threading.Event()
+        real_convert = tool._analysis_result_dict
+
+        def blocking_convert(result: Any) -> dict[str, Any]:
+            started.set()
+            assert release.wait(timeout=5)
+            return real_convert(result)
+
+        monkeypatch.setattr(tool, "_analysis_result_dict", blocking_convert)
+        errors: list[BaseException] = []
+
+        def first_read() -> None:
+            try:
+                tool.invoke({"source": "document.pdf", "source_type": "path"})
+            except Exception as ex:
+                errors.append(ex)
+
+        worker = threading.Thread(target=first_read)
+        worker.start()
+        assert started.wait(timeout=5)
+        try:
+            with pytest.raises(ValueError, match="concurrent local document reads"):
+                tool.invoke({"source": "document.pdf", "source_type": "path"})
+        finally:
+            release.set()
+            worker.join(timeout=5)
+
+        assert not errors
+        assert not worker.is_alive()
+        tool.close()
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_max_concurrent_local_reads_updates_and_model_copy(
+        self, root: Path
+    ) -> None:
+        tool, client = _make_tool(root_dir=str(root), max_concurrent_local_reads=2)
+        started = threading.Event()
+        release = threading.Event()
+        analyze_result = client.begin_analyze_document.return_value.result.return_value
+
+        def blocking_result() -> Any:
+            started.set()
+            assert release.wait(timeout=5)
+            return analyze_result
+
+        client.begin_analyze_document.return_value.result.side_effect = blocking_result
+        errors: list[BaseException] = []
+
+        def run_read(target: AzureAIDocumentIntelligenceTool) -> None:
+            try:
+                target.invoke({"source": "document.pdf", "source_type": "path"})
+            except Exception as ex:
+                errors.append(ex)
+
+        # Lowering from 2 to 1 rejects a second concurrent read.
+        tool.max_concurrent_local_reads = 1
+        worker = threading.Thread(target=run_read, args=(tool,))
+        worker.start()
+        assert started.wait(timeout=5)
+        try:
+            with pytest.raises(ValueError, match="concurrent local document reads"):
+                tool.invoke({"source": "document.pdf", "source_type": "path"})
+        finally:
+            release.set()
+            worker.join(timeout=5)
+        assert not errors
+
+        # Raising from 1 to 2 permits a second concurrent read.
+        tool.max_concurrent_local_reads = 2
+        started.clear()
+        release.clear()
+        worker = threading.Thread(target=run_read, args=(tool,))
+        worker.start()
+        assert started.wait(timeout=5)
+        try:
+            # A copy lowered to 1 shares the active count and is rejected.
+            restricted = tool.model_copy(update={"max_concurrent_local_reads": 1})
+            with pytest.raises(ValueError, match="concurrent local document reads"):
+                restricted.invoke({"source": "document.pdf", "source_type": "path"})
+
+            client.begin_analyze_document.return_value.result.side_effect = None
+            tool.invoke({"source": "document.pdf", "source_type": "path"})
+        finally:
+            release.set()
+            worker.join(timeout=5)
+        assert not errors
+
+        tool.max_concurrent_local_reads = 0
+        with pytest.raises(ValueError, match="positive integer"):
+            tool.invoke({"source": "document.pdf", "source_type": "path"})
         tool.close()
