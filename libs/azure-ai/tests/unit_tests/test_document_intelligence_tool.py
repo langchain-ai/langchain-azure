@@ -473,12 +473,12 @@ class TestLocalPathRestrictions:
 
         def retargeting_open(path: Any, flags: int, **kwargs: Any) -> int:
             nonlocal retargeted
+            fd = real_open(path, flags, **kwargs)
+            open_fds.add(fd)
             if not retargeted and str(path) == str(link):
                 retargeted = True
                 link.unlink()
                 link.symlink_to(other)
-            fd = real_open(path, flags, **kwargs)
-            open_fds.add(fd)
             return fd
 
         def tracking_close(fd: int) -> None:
@@ -740,6 +740,33 @@ class TestLocalPathRestrictions:
 
         assert document_intelligence._detect_confined_open_backend() is None
 
+    @pytest.mark.skipif(
+        os.open not in os.supports_dir_fd
+        or not (
+            hasattr(os, "O_DIRECTORY")
+            and hasattr(os, "O_NOFOLLOW")
+            and hasattr(os, "O_NONBLOCK")
+        ),
+        reason="Requires POSIX directory open flags.",
+    )
+    def test_detect_confined_open_backend_rejects_ignored_darwin_flag(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real_open = os.open
+
+        def ignoring_open(path: Any, flags: int, **kwargs: Any) -> int:
+            # Simulate a kernel that accepts the flag bit but still allows "..".
+            return real_open(path, flags & ~0x00001000, **kwargs)
+
+        monkeypatch.setattr(document_intelligence.sys, "platform", "darwin")
+        monkeypatch.setattr(
+            document_intelligence.os, "O_NOFOLLOW_ANY", 0x20000000, raising=False
+        )
+        monkeypatch.setattr(document_intelligence.os, "open", ignoring_open)
+
+        assert document_intelligence._probe_darwin_resolve_beneath() is False
+        assert document_intelligence._detect_confined_open_backend() is None
+
     @_SKIP_WITHOUT_ANCHORED_OPEN
     def test_rejects_root_replaced_between_resolution_and_open(
         self, root: Path, monkeypatch: pytest.MonkeyPatch
@@ -774,6 +801,35 @@ class TestLocalPathRestrictions:
             )
 
         assert opens >= 2
+
+    @_SKIP_WITHOUT_ANCHORED_OPEN
+    def test_rejects_root_replaced_before_first_open(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        other = root.parent / "other-root"
+        other.mkdir()
+        (other / "document.pdf").write_bytes(b"other-bytes")
+        real_realpath = os.path.realpath
+        replaced = False
+
+        def replacing_realpath(path: Any, *args: Any, **kwargs: Any) -> str:
+            nonlocal replaced
+            if not replaced and os.path.abspath(path) == os.path.abspath(root):
+                replaced = True
+                root.rename(root.parent / "original-root")
+                other.rename(root)
+            return real_realpath(path, *args, **kwargs)
+
+        monkeypatch.setattr(os.path, "realpath", replacing_realpath)
+
+        with pytest.raises(ValidationError, match="originally configured directory"):
+            AzureAIDocumentIntelligenceTool(
+                endpoint="https://test.cognitiveservices.azure.com",
+                credential="test-key",
+                root_dir=str(root),
+            )
+
+        assert replaced
 
     @_SKIP_WITHOUT_ANCHORED_OPEN
     def test_revalidation_preserves_pinned_root_and_closed_state(

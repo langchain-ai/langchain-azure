@@ -140,24 +140,37 @@ def _detect_confined_open_backend() -> Optional[str]:
 
 
 def _probe_darwin_resolve_beneath() -> bool:
-    """Return whether ``openat`` accepts ``O_RESOLVE_BENEATH`` on this macOS."""
+    """Return whether ``O_RESOLVE_BENEATH`` blocks parent lookups on this macOS."""
     import tempfile
 
+    # errno 107 is Darwin's confinement failure ("Capabilities insufficient").
+    confinement_errno = 107
     try:
         with tempfile.TemporaryDirectory() as probe_dir:
-            dir_fd = os.open(probe_dir, os.O_RDONLY | os.O_DIRECTORY)
+            child = os.path.join(probe_dir, "child")
+            os.mkdir(child)
+            dir_fd = os.open(child, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 fd = os.open(
                     ".",
                     os.O_RDONLY | os.O_DIRECTORY | _DARWIN_O_RESOLVE_BENEATH,
                     dir_fd=dir_fd,
                 )
+                os.close(fd)
+                try:
+                    escaped = os.open(
+                        "..",
+                        os.O_RDONLY | os.O_DIRECTORY | _DARWIN_O_RESOLVE_BENEATH,
+                        dir_fd=dir_fd,
+                    )
+                except OSError as ex:
+                    return ex.errno == confinement_errno
+                os.close(escaped)
+                return False
             finally:
                 os.close(dir_fd)
-            os.close(fd)
     except OSError:
         return False
-    return True
 
 
 _CONFINED_OPEN_BACKEND = _detect_confined_open_backend()
@@ -360,7 +373,6 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                 self.root_dir = root_path
                 self._root_path = root_path
                 if _SUPPORTS_ANCHORED_OPEN:
-                    pre_resolved = os.path.realpath(root_path)
                     self._root_is_symlink = os.path.islink(root_path)
                 else:
                     self._root_resolved = os.path.realpath(root_path)
@@ -370,31 +382,41 @@ class AzureAIDocumentIntelligenceTool(BaseTool, AIServicesService):
                 ) from ex
 
             if _SUPPORTS_ANCHORED_OPEN:
-                # Hold the directory open across the final open so a rename
-                # and replacement at the same path is detected by identity.
+                # Pin the directory before resolving its pathname so a
+                # replacement between resolution and the first open cannot
+                # make both path strings describe the replacement.
                 try:
                     held_fd = self._open_root_dir()
                 except ValueError as ex:
                     raise self._root_validation_error(str(ex)) from ex
                 try:
-                    root_fd = self._open_root_dir()
-                except ValueError as ex:
-                    os.close(held_fd)
-                    raise self._root_validation_error(str(ex)) from ex
-                try:
-                    root_stat = os.fstat(root_fd)
-                    resolved_from_fd = _fd_path(root_fd)
-                    same_directory = os.path.samestat(os.fstat(held_fd), root_stat)
-                except (OSError, ValueError) as ex:
-                    os.close(root_fd)
-                    raise self._root_validation_error(
-                        "'root_dir' must be an existing directory."
-                    ) from ex
+                    try:
+                        pre_resolved = os.path.realpath(root_path)
+                        held_path = _fd_path(held_fd)
+                    except (OSError, ValueError) as ex:
+                        raise self._root_validation_error(
+                            "'root_dir' must be a valid directory path."
+                        ) from ex
+                    try:
+                        root_fd = self._open_root_dir()
+                    except ValueError as ex:
+                        raise self._root_validation_error(str(ex)) from ex
+                    try:
+                        root_stat = os.fstat(root_fd)
+                        resolved_from_fd = _fd_path(root_fd)
+                        same_directory = os.path.samestat(os.fstat(held_fd), root_stat)
+                    except (OSError, ValueError) as ex:
+                        os.close(root_fd)
+                        raise self._root_validation_error(
+                            "'root_dir' must be an existing directory."
+                        ) from ex
                 finally:
                     os.close(held_fd)
                 if (
                     not same_directory
+                    or held_path is None
                     or resolved_from_fd is None
+                    or held_path != pre_resolved
                     or resolved_from_fd != pre_resolved
                 ):
                     os.close(root_fd)
