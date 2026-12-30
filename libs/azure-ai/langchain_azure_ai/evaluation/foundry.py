@@ -33,6 +33,25 @@ except importlib.metadata.PackageNotFoundError:
     _PACKAGE_VERSION = "0.0.0"
 _USER_AGENT = f"{_PACKAGE_NAME}/{_PACKAGE_VERSION}"
 
+# Built-in evaluators that read ``tool_definitions``. Most tool evaluators cannot
+# score without them. Others, such as ``builtin.coherence``, have no such input.
+# https://learn.microsoft.com/azure/foundry/concepts/evaluation-evaluators/agent-evaluators
+_TOOL_DEFINITION_EVALUATORS = frozenset(
+    {
+        "builtin.groundedness",
+        "builtin.intent_resolution",
+        "builtin.output_quality",
+        "builtin.task_adherence",
+        "builtin.task_completion",
+        "builtin.tool_call_accuracy",
+        "builtin.tool_call_success",
+        "builtin.tool_input_accuracy",
+        "builtin.tool_output_utilization",
+        "builtin.tool_selection",
+        "builtin.tool_use_quality",
+    }
+)
+
 
 def _apply_label_override(passed: bool, label: str | None) -> bool:
     """Normalize pass/fail labels into the returned pass state."""
@@ -192,6 +211,13 @@ class FoundryEvaluator:
                 }
             )
 
+            data_mapping = {
+                "query": "{{item.query}}",
+                "response": "{{item.response}}",
+            }
+            if self._evaluator_name in _TOOL_DEFINITION_EVALUATORS:
+                data_mapping["tool_definitions"] = "{{item.tool_definitions}}"
+
             testing_criteria = [
                 {
                     "type": "azure_ai_evaluator",
@@ -200,10 +226,7 @@ class FoundryEvaluator:
                     "initialization_parameters": {
                         "deployment_name": self._deployment_name,
                     },
-                    "data_mapping": {
-                        "query": "{{item.query}}",
-                        "response": "{{item.response}}",
-                    },
+                    "data_mapping": data_mapping,
                 }
             ]
 
@@ -233,7 +256,8 @@ class FoundryEvaluator:
         Args:
             query: The query in Foundry format (string or message array).
             response: The response in Foundry format.
-            tool_definitions: Optional tool schemas.
+            tool_definitions: Optional tool schemas. Tool evaluators such as
+                ``builtin.tool_call_accuracy`` need them to give a score.
             tracer: Optional ``AzureAIOpenTelemetryTracer`` to emit
                 evaluation events.
             run_id: Optional run ID for the tracer event.
@@ -269,6 +293,10 @@ class FoundryEvaluator:
 
         eval_id = self._ensure_eval_definition(client)
 
+        item: dict[str, Any] = {"query": query, "response": response}
+        if tool_definitions is not None:
+            item["tool_definitions"] = tool_definitions
+
         eval_run = client.evals.runs.create(
             eval_id=eval_id,
             name=f"{self._display_name}_run",
@@ -277,13 +305,7 @@ class FoundryEvaluator:
                 source=SourceFileContent(
                     type="file_content",
                     content=[
-                        SourceFileContentContent(
-                            item={
-                                "query": query,
-                                "response": response,
-                                "tool_definitions": tool_definitions,
-                            }
-                        ),
+                        SourceFileContentContent(item=item),
                     ],
                 ),
             ),

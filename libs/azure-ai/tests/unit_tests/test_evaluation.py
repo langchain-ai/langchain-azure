@@ -466,6 +466,47 @@ class TestFoundryEvaluator:
         assert "timed out" in (result.explanation or "").lower()
         sleep_mock.assert_called_once_with(5.0)
 
+    @pytest.mark.parametrize(
+        ("evaluator_name", "expects_tools"),
+        [("builtin.tool_call_accuracy", True), ("builtin.coherence", False)],
+    )
+    def test_evaluator_reads_tool_definitions(
+        self, evaluator_name: str, expects_tools: bool
+    ) -> None:
+        from langchain_azure_ai.evaluation.foundry import FoundryEvaluator
+
+        tools = [{"name": "add", "parameters": {"type": "object", "properties": {}}}]
+        client = MagicMock()
+        client.with_options.return_value = client
+        client.evals.runs.retrieve.return_value.status = "completed"
+        client.evals.runs.output_items.list.return_value = []
+        evaluator = FoundryEvaluator(
+            project_endpoint="https://test.endpoint",
+            evaluator_name=evaluator_name,
+            deployment_name="gpt-4o",
+            credential=MagicMock(),
+        )
+
+        with patch.object(evaluator, "_get_client", return_value=(None, client)):
+            evaluator.evaluate(query="q", response="r", tool_definitions=tools)
+            evaluator.evaluate(query="q", response="r")
+
+        client.evals.create.assert_called_once()
+        criterion = client.evals.create.call_args.kwargs["testing_criteria"][0]
+        expected = {"query": "{{item.query}}", "response": "{{item.response}}"}
+        if expects_tools:
+            expected["tool_definitions"] = "{{item.tool_definitions}}"
+        assert criterion["data_mapping"] == expected
+
+        items = [
+            call.kwargs["data_source"]["source"]["content"][0]["item"]
+            for call in client.evals.runs.create.call_args_list
+        ]
+        assert items == [
+            {"query": "q", "response": "r", "tool_definitions": tools},
+            {"query": "q", "response": "r"},
+        ]
+
     def test_parse_result_applies_label_override_for_sample_results(self) -> None:
         from langchain_azure_ai.evaluation.foundry import FoundryEvaluator
 
