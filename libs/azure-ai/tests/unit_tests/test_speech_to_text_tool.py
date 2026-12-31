@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
+from pathlib import Path
 from types import ModuleType
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -213,15 +216,17 @@ class TestSpeechToText:
         mock_sdk.AudioConfig.assert_called_once_with(filename="/tmp/test.wav")
         assert mock_config.speech_recognition_language == "en-US"
 
-    def test_remote_url_downloads_and_transcribes(self) -> None:
+    def test_remote_url_downloads_and_transcribes(self, tmp_path: Path) -> None:
         tool, _, _ = _make_tool()
+        downloaded = tmp_path / "downloaded.wav"
+        downloaded.write_bytes(b"RIFF")
 
         with (
             patch(
                 "langchain_azure_ai.tools.services.speech_to_text.speechsdk"
             ) as mock_sdk,
             patch.object(
-                tool, "_download_audio", return_value="/tmp/downloaded.wav"
+                tool, "_download_audio", return_value=str(downloaded)
             ) as mock_dl,
             patch.object(
                 tool, "_continuous_recognize", return_value="downloaded audio text"
@@ -233,7 +238,82 @@ class TestSpeechToText:
 
         assert result == "downloaded audio text"
         mock_dl.assert_called_once_with("https://example.com/audio.wav")
-        mock_sdk.AudioConfig.assert_called_once_with(filename="/tmp/downloaded.wav")
+        mock_sdk.AudioConfig.assert_called_once_with(filename=str(downloaded))
+
+    def test_remote_url_deletes_downloaded_temp_file(self) -> None:
+        tool, _, _ = _make_tool()
+        fd, downloaded = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        with open(downloaded, "wb") as audio:
+            audio.write(b"RIFF")
+
+        try:
+            with (
+                patch(
+                    "langchain_azure_ai.tools.services.speech_to_text.speechsdk"
+                ) as mock_sdk,
+                patch.object(tool, "_download_audio", return_value=downloaded),
+                patch.object(tool, "_continuous_recognize", return_value="ok"),
+            ):
+                mock_sdk.AudioConfig.return_value = MagicMock()
+                mock_sdk.SpeechRecognizer.return_value = MagicMock()
+                assert tool._speech_to_text("https://example.com/audio.wav") == "ok"
+
+            assert not os.path.exists(downloaded)
+        finally:
+            if os.path.exists(downloaded):
+                os.unlink(downloaded)
+
+    def test_remote_url_deletes_temp_file_when_recognition_fails(self) -> None:
+        tool, _, _ = _make_tool()
+        fd, downloaded = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+
+        try:
+            with (
+                patch(
+                    "langchain_azure_ai.tools.services.speech_to_text.speechsdk"
+                ) as mock_sdk,
+                patch.object(tool, "_download_audio", return_value=downloaded),
+                patch.object(
+                    tool, "_continuous_recognize", side_effect=RuntimeError("canceled")
+                ),
+            ):
+                mock_sdk.AudioConfig.return_value = MagicMock()
+                mock_sdk.SpeechRecognizer.return_value = MagicMock()
+                with pytest.raises(RuntimeError, match="canceled"):
+                    tool._speech_to_text("https://example.com/audio.wav")
+
+            assert not os.path.exists(downloaded)
+        finally:
+            if os.path.exists(downloaded):
+                os.unlink(downloaded)
+
+    def test_download_failure_deletes_partial_temp_file(self) -> None:
+        tool, _, _ = _make_tool()
+        created: list[str] = []
+        real_mkstemp = tempfile.mkstemp
+
+        def tracking_mkstemp(*args: Any, **kwargs: Any) -> tuple[int, str]:
+            fd, path = real_mkstemp(*args, **kwargs)
+            created.append(path)
+            return fd, path
+
+        with (
+            patch(
+                "langchain_azure_ai.tools.services.speech_to_text.tempfile.mkstemp",
+                side_effect=tracking_mkstemp,
+            ),
+            patch(
+                "langchain_azure_ai.tools.services.speech_to_text.urllib.request.urlopen",
+                side_effect=OSError("network down"),
+            ),
+        ):
+            with pytest.raises(OSError, match="network down"):
+                tool._download_audio("https://example.com/audio.wav")
+
+        assert created
+        assert not os.path.exists(created[0])
 
     def test_run_returns_transcription(self) -> None:
         tool, _, _ = _make_tool()

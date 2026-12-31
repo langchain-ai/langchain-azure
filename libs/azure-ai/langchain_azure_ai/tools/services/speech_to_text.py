@@ -120,10 +120,23 @@ class AzureAISpeechToTextTool(BaseTool, AIServicesService):
         suffix = ("." + name.rsplit(".", 1)[-1]) if "." in name else ".audio"
         fd, tmp_path = tempfile.mkstemp(suffix=suffix)
         os.close(fd)
-        with urllib.request.urlopen(url) as response:  # noqa: S310
-            with open(tmp_path, "wb") as f:
-                f.write(response.read())
+        try:
+            with urllib.request.urlopen(url) as response:  # noqa: S310
+                with open(tmp_path, "wb") as f:
+                    f.write(response.read())
+        except BaseException:
+            self._delete_temp_audio(tmp_path)
+            raise
         return tmp_path
+
+    def _delete_temp_audio(self, tmp_path: str) -> None:
+        """Delete a downloaded audio file, ignoring a missing path."""
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            return
+        except OSError as ex:
+            logger.warning("Failed to delete temporary file %s: %s", tmp_path, ex)
 
     def _continuous_recognize(self, speech_recognizer: Any) -> str:
         """Run continuous recognition and return the full transcription."""
@@ -154,18 +167,23 @@ class AzureAISpeechToTextTool(BaseTool, AIServicesService):
     def _speech_to_text(self, audio_path: str) -> str:
         """Transcribe *audio_path* (local file or URL) to text."""
         src_type = self._detect_source_type(audio_path)
-        if src_type == "local":
-            audio_config = speechsdk.AudioConfig(filename=audio_path)
-        else:
-            tmp_path = self._download_audio(audio_path)
-            audio_config = speechsdk.AudioConfig(filename=tmp_path)
+        tmp_path: Optional[str] = None
+        try:
+            if src_type == "local":
+                audio_config = speechsdk.AudioConfig(filename=audio_path)
+            else:
+                tmp_path = self._download_audio(audio_path)
+                audio_config = speechsdk.AudioConfig(filename=tmp_path)
 
-        self._speech_config.speech_recognition_language = self.speech_language
-        speech_recognizer = speechsdk.SpeechRecognizer(
-            speech_config=self._speech_config,
-            audio_config=audio_config,
-        )
-        return self._continuous_recognize(speech_recognizer)
+            self._speech_config.speech_recognition_language = self.speech_language
+            speech_recognizer = speechsdk.SpeechRecognizer(
+                speech_config=self._speech_config,
+                audio_config=audio_config,
+            )
+            return self._continuous_recognize(speech_recognizer)
+        finally:
+            if tmp_path is not None:
+                self._delete_temp_audio(tmp_path)
 
     def _run(
         self,
