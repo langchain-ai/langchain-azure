@@ -140,8 +140,9 @@ def get_username_password(
     elif isinstance(credentials, AccessToken):
         token = credentials.token
         _header, body_, _signature = token.split(".")
+        # JWT segments are base64url encoded without padding (RFC 7515).
         body = json.loads(
-            base64.b64decode(body_ + "=" * (4 - len(body_) % 4)).decode("utf-8")
+            base64.urlsafe_b64decode(body_ + "=" * (-len(body_) % 4)).decode("utf-8")
         )
         username: str | None = body.get("upn", body.get("unique_name"))
         if username is None:
