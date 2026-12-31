@@ -5,11 +5,12 @@ from __future__ import annotations
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.tools import InjectedToolCallId
 
 pytest.importorskip("azure.monitor.opentelemetry")
 pytest.importorskip("opentelemetry")
@@ -238,6 +239,24 @@ class TestToolSchemasToFoundryFormat:
 
         result = tool_schemas_to_foundry_format([search])
         assert result[0]["parameters"]["properties"]["query"]["type"] == "string"
+        result[0]["parameters"]["properties"].clear()
+        assert "query" in search.args
+
+    def test_injected_tool_call_id_is_not_a_model_parameter(self) -> None:
+        from langchain_core.tools import tool
+
+        from langchain_azure_ai.evaluation.converter import (
+            tool_schemas_to_foundry_format,
+        )
+
+        @tool
+        def search(query: str, tool_call_id: Annotated[str, InjectedToolCallId]) -> str:
+            """Search for info."""
+            return query
+
+        parameters = tool_schemas_to_foundry_format([search])[0]["parameters"]
+        assert parameters["required"] == ["query"]
+        assert set(parameters["properties"]) == {"query"}
 
     def test_empty_tools(self) -> None:
         from langchain_azure_ai.evaluation.converter import (
