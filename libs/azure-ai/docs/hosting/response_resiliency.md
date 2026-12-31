@@ -108,8 +108,12 @@ checkpoint unchanged. Shutdown exits for recovery, client cancellation reports
 `cancelled`, and steering reports `server_error`. Explicit `aclose()` preserves
 generator exit and emits no terminal events, even if cleanup times out.
 Execution errors report mapped Responses error codes (`rate_limit_exceeded`,
-`invalid_prompt`) or `server_error` with static messages (all `server_error`
-messages are `An internal error occurred.`); internal details stay in logs.
+`invalid_prompt`) or `server_error` with static messages. A model stream timeout
+(`langchain_openai.StreamChunkTimeoutError`) reports `server_error` with
+`The model stream timed out while waiting for data.` in both `response.failed`
+and the stored Response returned by GET. Other unclassified failures, including
+generic workflow timeouts, retain `An internal error occurred.`; raw provider
+details stay in logs.
 
 ### Assumptions
 
