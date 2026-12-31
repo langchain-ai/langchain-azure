@@ -9,6 +9,7 @@ format.
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, Sequence
 
@@ -19,6 +20,8 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from langchain_core.tools import BaseTool
+from langchain_core.utils.pydantic import model_json_schema
 
 
 def messages_to_foundry_format(
@@ -188,6 +191,8 @@ def tool_schemas_to_foundry_format(
 
     Returns:
         List of tool definition dicts for Foundry evaluators.
+        For LangChain tools with Pydantic schemas, parameters exclude
+        runtime-injected arguments such as ``InjectedToolCallId``.
     """
     definitions = []
     for t in tools:
@@ -201,7 +206,13 @@ def tool_schemas_to_foundry_format(
             defn["parameters"] = dict(args_schema)
         elif args_schema is not None:
             try:
-                defn["parameters"] = args_schema.model_json_schema()
+                if isinstance(t, BaseTool):
+                    schema = t.tool_call_schema
+                    if not isinstance(schema, dict):
+                        schema = model_json_schema(schema)
+                    defn["parameters"] = deepcopy(schema)
+                else:
+                    defn["parameters"] = args_schema.model_json_schema()
             except Exception:
                 pass
         elif hasattr(t, "args"):
