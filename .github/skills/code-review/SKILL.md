@@ -46,6 +46,9 @@ gotcha below.
 
 ## Review workflow
 
+Check the sections of [LESSONS.md](../../../LESSONS.md) relevant to the change
+for recurring regressions and how to verify them.
+
 1. **Identify the packages touched.** Group changed files by `libs/<package>/`.
    Treat each package as an independent review.
 2. **Load the package's rules** from the routing table below, plus any
