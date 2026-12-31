@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+from pathlib import Path
 from types import ModuleType
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -215,15 +216,17 @@ class TestSpeechToText:
         mock_sdk.AudioConfig.assert_called_once_with(filename="/tmp/test.wav")
         assert mock_config.speech_recognition_language == "en-US"
 
-    def test_remote_url_downloads_and_transcribes(self) -> None:
+    def test_remote_url_downloads_and_transcribes(self, tmp_path: Path) -> None:
         tool, _, _ = _make_tool()
+        downloaded = tmp_path / "downloaded.wav"
+        downloaded.write_bytes(b"RIFF")
 
         with (
             patch(
                 "langchain_azure_ai.tools.services.speech_to_text.speechsdk"
             ) as mock_sdk,
             patch.object(
-                tool, "_download_audio", return_value="/tmp/downloaded.wav"
+                tool, "_download_audio", return_value=str(downloaded)
             ) as mock_dl,
             patch.object(
                 tool, "_continuous_recognize", return_value="downloaded audio text"
@@ -235,7 +238,7 @@ class TestSpeechToText:
 
         assert result == "downloaded audio text"
         mock_dl.assert_called_once_with("https://example.com/audio.wav")
-        mock_sdk.AudioConfig.assert_called_once_with(filename="/tmp/downloaded.wav")
+        mock_sdk.AudioConfig.assert_called_once_with(filename=str(downloaded))
 
     def test_remote_url_deletes_downloaded_temp_file(self) -> None:
         tool, _, _ = _make_tool()
