@@ -4,6 +4,7 @@ import dataclasses
 import json
 import os
 import tempfile
+from pathlib import PurePosixPath
 from typing import Any, Literal, Tuple, Union
 from urllib.parse import urlparse
 
@@ -133,12 +134,24 @@ def detect_file_src_type(file_path: str) -> str:
     return "invalid"
 
 
+def _audio_download_suffix(audio_url: str) -> str:
+    """Return a filesystem-safe suffix from the URL path, ignoring the query."""
+    name = PurePosixPath(urlparse(audio_url).path).name
+    if "." not in name or name.endswith("."):
+        return ".audio"
+    ext = name.rsplit(".", 1)[-1]
+    if not ext or not ext.replace("-", "").replace("_", "").isalnum():
+        return ".audio"
+    return f".{ext}"
+
+
 def download_audio_from_url(audio_url: str) -> str:
     """Download audio from url to local."""
-    ext = audio_url.split(".")[-1]
     response = requests.get(audio_url, stream=True)
     response.raise_for_status()
-    with tempfile.NamedTemporaryFile(mode="wb", suffix=f".{ext}", delete=False) as f:
+    with tempfile.NamedTemporaryFile(
+        mode="wb", suffix=_audio_download_suffix(audio_url), delete=False
+    ) as f:
         for chunk in response.iter_content(chunk_size=8192):
             f.write(chunk)
 
