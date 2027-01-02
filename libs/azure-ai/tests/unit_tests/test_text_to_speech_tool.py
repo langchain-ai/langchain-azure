@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
+from pathlib import Path
 from types import ModuleType
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -203,6 +205,135 @@ class TestTextToSpeech:
             msg = tool._text_to_speech("hello")
 
         assert msg == "Speech synthesis canceled."
+
+    def test_text_to_speech_closes_temp_file_before_saving(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tool, _, _ = _make_tool()
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+        mock_result = MagicMock()
+        mock_result.reason = "SynthesizingAudioCompleted"
+
+        opened_files: list[Any] = []
+        opened_fds: list[int] = []
+        real_named_temp_file = tempfile.NamedTemporaryFile
+        real_mkstemp = tempfile.mkstemp
+
+        def tracking_named_temp_file(*args: Any, **kwargs: Any) -> Any:
+            file_obj = real_named_temp_file(*args, **kwargs)
+            opened_files.append(file_obj)
+            return file_obj
+
+        def tracking_mkstemp(*args: Any, **kwargs: Any) -> tuple[int, str]:
+            fd, path = real_mkstemp(*args, **kwargs)
+            opened_fds.append(fd)
+            return fd, path
+
+        def save_to_wav_file(path: str) -> None:
+            for file_obj in opened_files:
+                assert file_obj.closed, (
+                    "Temp file must be closed before save_to_wav_file"
+                )
+            for fd in opened_fds:
+                with pytest.raises(OSError):
+                    os.fstat(fd)
+            staged = tmp_path / "staged.wav"
+            staged.write_bytes(b"RIFF")
+            os.replace(staged, path)
+
+        with (
+            patch(
+                "langchain_azure_ai.tools.services.text_to_speech.speechsdk"
+            ) as mock_sdk,
+            patch(
+                "langchain_azure_ai.tools.services.text_to_speech.tempfile.NamedTemporaryFile",
+                side_effect=tracking_named_temp_file,
+            ),
+            patch(
+                "langchain_azure_ai.tools.services.text_to_speech.tempfile.mkstemp",
+                side_effect=tracking_mkstemp,
+            ),
+        ):
+            mock_stream = MagicMock()
+            mock_stream.save_to_wav_file.side_effect = save_to_wav_file
+            mock_sdk.ResultReason.SynthesizingAudioCompleted = (
+                "SynthesizingAudioCompleted"
+            )
+            mock_sdk.ResultReason.Canceled = "Canceled"
+            mock_sdk.AudioDataStream.return_value = mock_stream
+            mock_synthesizer = MagicMock()
+            mock_synthesizer.speak_text.return_value = mock_result
+            mock_sdk.SpeechSynthesizer.return_value = mock_synthesizer
+
+            output_path = tool._text_to_speech("hello")
+
+        assert output_path.endswith(".wav")
+        assert Path(output_path).read_bytes() == b"RIFF"
+
+    def test_text_to_speech_deletes_temp_file_when_save_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tool, _, _ = _make_tool()
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+        mock_result = MagicMock()
+        mock_result.reason = "SynthesizingAudioCompleted"
+        saved_paths: list[str] = []
+
+        def failing_save(path: str) -> None:
+            saved_paths.append(path)
+            raise OSError("disk full")
+
+        with patch(
+            "langchain_azure_ai.tools.services.text_to_speech.speechsdk"
+        ) as mock_sdk:
+            mock_stream = MagicMock()
+            mock_stream.save_to_wav_file.side_effect = failing_save
+            mock_sdk.ResultReason.SynthesizingAudioCompleted = (
+                "SynthesizingAudioCompleted"
+            )
+            mock_sdk.ResultReason.Canceled = "Canceled"
+            mock_sdk.AudioDataStream.return_value = mock_stream
+            mock_synthesizer = MagicMock()
+            mock_synthesizer.speak_text.return_value = mock_result
+            mock_sdk.SpeechSynthesizer.return_value = mock_synthesizer
+
+            with pytest.raises(OSError, match="disk full"):
+                tool._text_to_speech("hello")
+
+        assert len(saved_paths) == 1
+        assert not os.path.exists(saved_paths[0])
+
+    def test_text_to_speech_save_failure_ignores_missing_temp_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tool, _, _ = _make_tool()
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+        mock_result = MagicMock()
+        mock_result.reason = "SynthesizingAudioCompleted"
+
+        def unlink_and_fail(path: str) -> None:
+            os.unlink(path)
+            raise RuntimeError("write failed")
+
+        with patch(
+            "langchain_azure_ai.tools.services.text_to_speech.speechsdk"
+        ) as mock_sdk:
+            mock_stream = MagicMock()
+            mock_stream.save_to_wav_file.side_effect = unlink_and_fail
+            mock_sdk.ResultReason.SynthesizingAudioCompleted = (
+                "SynthesizingAudioCompleted"
+            )
+            mock_sdk.ResultReason.Canceled = "Canceled"
+            mock_sdk.AudioDataStream.return_value = mock_stream
+            mock_synthesizer = MagicMock()
+            mock_synthesizer.speak_text.return_value = mock_result
+            mock_sdk.SpeechSynthesizer.return_value = mock_synthesizer
+
+            with pytest.raises(RuntimeError, match="write failed"):
+                tool._text_to_speech("hello")
 
     def test_run_wraps_exception(self) -> None:
         tool, _, _ = _make_tool()

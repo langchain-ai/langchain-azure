@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import tempfile
 from typing import Optional
 
@@ -81,6 +82,15 @@ class AzureAITextToSpeechTool(BaseTool, AIServicesService):
             )
         return self
 
+    def _delete_temp_audio(self, tmp_path: str) -> None:
+        """Delete a temporary audio file, ignoring a missing path."""
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            return
+        except OSError as ex:
+            logger.warning("Failed to delete temporary file %s: %s", tmp_path, ex)
+
     def _text_to_speech(self, text: str) -> str:
         """Synthesize *text* into a WAV file and return the output path."""
         self._speech_config.speech_synthesis_language = self.speech_language
@@ -92,11 +102,14 @@ class AzureAITextToSpeechTool(BaseTool, AIServicesService):
 
         if result.reason == speechsdk.ResultReason.SynthesizingAudioCompleted:
             stream = speechsdk.AudioDataStream(result)
-            with tempfile.NamedTemporaryFile(
-                mode="wb", suffix=".wav", delete=False
-            ) as f:
-                stream.save_to_wav_file(f.name)
-                return f.name
+            fd, tmp_path = tempfile.mkstemp(suffix=".wav")
+            os.close(fd)
+            try:
+                stream.save_to_wav_file(tmp_path)
+            except BaseException:
+                self._delete_temp_audio(tmp_path)
+                raise
+            return tmp_path
 
         if result.reason == speechsdk.ResultReason.Canceled:
             cancellation_details = result.cancellation_details
